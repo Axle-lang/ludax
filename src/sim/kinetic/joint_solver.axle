@@ -2,12 +2,13 @@
 //
 // Same scheme as the contact solver: every joint is a set of velocity constraints visited in a fixed order,
 // each iteration correcting the relative velocity at the joint and keeping the impulse applied so far. The
-// position error left by integration is fed back as a velocity (Baumgarte), a fraction `jointBeta` of it per
-// step, so a pendulum's length is held without a visible kick.
+// position error left by integration is removed by a separate position pass that works on pseudo velocities
+// (split impulse), a fraction `jointBeta` of it per step, so a pendulum's length is held without a visible kick.
 
-use crate::core::math::dmat3::DMat3;
-use crate::core::math::dvec3::DVec3;
-use crate::core::math::trig::atan2D;
+use calx::Mat3d;
+use calx::Vec3d;
+use calx::{PureTrig64};
+
 use crate::sim::kinetic::body_store::BodyStore;
 use crate::sim::kinetic::joint_set::{
     JOINT_DISTANCE, JOINT_HINGE, JOINT_LIMIT_LOWER, JOINT_LIMIT_NONE, JOINT_LIMIT_UPPER, Joint, JointSet
@@ -20,8 +21,8 @@ use crate::sim::kinetic::solver_state::SolverState;
 struct JointEnds {
     ia : i32 = 0;
     ib : i32 = 0;
-    pA : DVec3 = DVec3 { x: 0.0, y: 0.0, z: 0.0 };
-    pB : DVec3 = DVec3 { x: 0.0, y: 0.0, z: 0.0 };
+    pA : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+    pB : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
 }
 
 /** The joint half of the constraint solver. */
@@ -60,12 +61,12 @@ pub(crate) class JointSolver {
     // A distance joint: a rod along the line between the anchors, with the length error fed back at speed `k`.
     static fn prepareRod(jin : Joint, mut st : SolverState, e : JointEnds, k : f64) : Joint {
         let mut j : Joint = jin;
-        let d : DVec3 = e.pB.minus(e.pA);
+        let d : Vec3d = e.pB.minus(e.pA);
         let len : f64 = d.length();
-        j.rod = d.normalizedOr(DVec3::unitY());
-        j.bias = DVec3 { x: (len - j.length) * k, y: 0.0, z: 0.0 };
-        let ra : DVec3 = j.rA.cross(j.rod);
-        let rb : DVec3 = j.rB.cross(j.rod);
+        j.rod = normalizedOrD(d, Vec3d::unitY());
+        j.bias = Vec3d { x: (len - j.length) * k, y: 0.0, z: 0.0 };
+        let ra : Vec3d = j.rA.cross(j.rod);
+        let rb : Vec3d = j.rB.cross(j.rod);
         let linearPart : f64 = st.invMass(e.ia) + st.invMass(e.ib);
         let angularA : f64 = ra.dot(st.invInertia(e.ia, ra));
         let angularB : f64 = rb.dot(st.invInertia(e.ib, rb));
@@ -74,7 +75,7 @@ pub(crate) class JointSolver {
         if (invEffectiveMass > 0.0) {
             j.rodMass = 1.0 / invEffectiveMass;
         }
-        st.applyImpulse(e.ia, e.ib, j.rod.scale(j.lin.x), j.rA, j.rB);
+        st.applyImpulse(e.ia, e.ib, j.rod.scaled(j.lin.x), j.rA, j.rB);
         return j;
     }
 
@@ -87,7 +88,7 @@ pub(crate) class JointSolver {
         k : f64
     ) : Joint {
         let mut j : Joint = jin;
-        j.bias = e.pB.minus(e.pA).scale(k);
+        j.bias = e.pB.minus(e.pA).scaled(k);
         j.kInv = JointSolver::pointMass(st, e.ia, e.ib, j.rA, j.rB).inverse();
         st.applyImpulse(e.ia, e.ib, j.lin, j.rA, j.rB);
         if (j.kind == JOINT_HINGE) {
@@ -99,8 +100,8 @@ pub(crate) class JointSolver {
 
     // Re-applies the angular impulses the hinge's rows and limit carried over from the last step.
     static fn warmHinge(joint : Joint, mut st : SolverState, e : JointEnds) : void {
-        let rows : DVec3 = joint.t1.scale(joint.imp1).plus(joint.t2.scale(joint.imp2));
-        let carried : DVec3 = rows.plus(joint.axisW.scale(joint.impLimit));
+        let rows : Vec3d = joint.t1.scaled(joint.imp1).plus(joint.t2.scaled(joint.imp2));
+        let carried : Vec3d = rows.plus(joint.axisW.scaled(joint.impLimit));
         st.applyAngular(e.ia, e.ib, carried);
     }
 
@@ -115,14 +116,14 @@ pub(crate) class JointSolver {
         let ia : i32 = e.ia;
         let ib : i32 = e.ib;
         let mut j : Joint = jin;
-        let aw : DVec3 = JointSolver::dirWorld(bodies, j.a, j.axisA);
-        let bw : DVec3 = JointSolver::dirWorld(bodies, j.b, j.axisB);
+        let aw : Vec3d = JointSolver::dirWorld(bodies, j.a, j.axisA);
+        let bw : Vec3d = JointSolver::dirWorld(bodies, j.b, j.axisB);
 
         // The two directions across the axis are the rows that keep the bodies' axes together.
         j.axisW = aw;
         j.t1 = aw.anyPerpendicular();
         j.t2 = aw.cross(j.t1);
-        let e : DVec3 = bw.cross(aw);
+        let e : Vec3d = bw.cross(aw);
         j.bias1 = e.dot(j.t1) * k;
         j.bias2 = e.dot(j.t2) * k;
         j.mass1 = JointSolver::angularMass(st, ia, ib, j.t1);
@@ -160,16 +161,16 @@ pub(crate) class JointSolver {
             let ia : i32 = JointSolver::slotOf(j.a, world);
             let ib : i32 = JointSolver::slotOf(j.b, world);
             if (j.kind == JOINT_DISTANCE) {
-                let vrel : DVec3 = st.pointVelocity(ib, j.rB).minus(st.pointVelocity(ia, j.rA));
+                let vrel : Vec3d = st.pointVelocity(ib, j.rB).minus(st.pointVelocity(ia, j.rA));
                 let lam : f64 = -j.rodMass * vrel.dot(j.rod);
-                j.lin = DVec3 { x: j.lin.x + lam, y: 0.0, z: 0.0 };
-                st.applyImpulse(ia, ib, j.rod.scale(lam), j.rA, j.rB);
+                j.lin = Vec3d { x: j.lin.x + lam, y: 0.0, z: 0.0 };
+                st.applyImpulse(ia, ib, j.rod.scaled(lam), j.rA, j.rB);
             } else {
                 if (j.kind == JOINT_HINGE) {
                     j = JointSolver::iterateHinge(j, st, ia, ib);
                 }
-                let vrel : DVec3 = st.pointVelocity(ib, j.rB).minus(st.pointVelocity(ia, j.rA));
-                let p : DVec3 = j.kInv.transform(vrel.negated());
+                let vrel : Vec3d = st.pointVelocity(ib, j.rB).minus(st.pointVelocity(ia, j.rA));
+                let p : Vec3d = j.kInv.apply(vrel.negated());
                 j.lin = j.lin.plus(p);
                 st.applyImpulse(ia, ib, p, j.rA, j.rB);
             }
@@ -188,15 +189,15 @@ pub(crate) class JointSolver {
             let ia : i32 = JointSolver::slotOf(j.a, world);
             let ib : i32 = JointSolver::slotOf(j.b, world);
             if (j.kind == JOINT_DISTANCE) {
-                let vrel : DVec3 = st.pseudoPointVelocity(ib, j.rB).minus(st.pseudoPointVelocity(ia, j.rA));
+                let vrel : Vec3d = st.pseudoPointVelocity(ib, j.rB).minus(st.pseudoPointVelocity(ia, j.rA));
                 let lam : f64 = -j.rodMass * (vrel.dot(j.rod) + j.bias.x);
-                st.applyPseudoImpulse(ia, ib, j.rod.scale(lam), j.rA, j.rB);
+                st.applyPseudoImpulse(ia, ib, j.rod.scaled(lam), j.rA, j.rB);
             } else {
                 if (j.kind == JOINT_HINGE) {
                     j = JointSolver::positionHinge(j, st, ia, ib);
                 }
-                let vrel : DVec3 = st.pseudoPointVelocity(ib, j.rB).minus(st.pseudoPointVelocity(ia, j.rA));
-                let p : DVec3 = j.kInv.transform(vrel.plus(j.bias).negated());
+                let vrel : Vec3d = st.pseudoPointVelocity(ib, j.rB).minus(st.pseudoPointVelocity(ia, j.rA));
+                let p : Vec3d = j.kInv.apply(vrel.plus(j.bias).negated());
                 st.applyPseudoImpulse(ia, ib, p, j.rA, j.rB);
             }
             js.items.set(i, j);
@@ -223,16 +224,16 @@ pub(crate) class JointSolver {
     static fn positionHinge(jin : Joint, mut st : SolverState, ia : i32, ib : i32) : Joint {
         let mut j : Joint = jin;
         let rel1 : f64 = st.pseudoAngularSpeedAbout(ia, ib, j.t1);
-        st.applyPseudoAngular(ia, ib, j.t1.scale(JointSolver::rowImpulse(j.mass1, j.bias1, rel1)));
+        st.applyPseudoAngular(ia, ib, j.t1.scaled(JointSolver::rowImpulse(j.mass1, j.bias1, rel1)));
         let rel2 : f64 = st.pseudoAngularSpeedAbout(ia, ib, j.t2);
-        st.applyPseudoAngular(ia, ib, j.t2.scale(JointSolver::rowImpulse(j.mass2, j.bias2, rel2)));
+        st.applyPseudoAngular(ia, ib, j.t2.scaled(JointSolver::rowImpulse(j.mass2, j.bias2, rel2)));
         if (j.limitSide != JOINT_LIMIT_NONE) {
             let relA : f64 = st.pseudoAngularSpeedAbout(ia, ib, j.axisW);
             let lam : f64 = JointSolver::rowImpulse(j.massAxis, j.limitBias, relA);
             let total : f64 = JointSolver::clampToSide(j.limitSide, j.limitPos + lam);
             let delta : f64 = total - j.limitPos;
             j.limitPos = total;
-            st.applyPseudoAngular(ia, ib, j.axisW.scale(delta));
+            st.applyPseudoAngular(ia, ib, j.axisW.scaled(delta));
         }
         return j;
     }
@@ -242,28 +243,28 @@ pub(crate) class JointSolver {
         let rel1 : f64 = st.angularSpeedAbout(ia, ib, j.t1);
         let l1 : f64 = JointSolver::rowImpulse(j.mass1, 0.0, rel1);
         j.imp1 = j.imp1 + l1;
-        st.applyAngular(ia, ib, j.t1.scale(l1));
+        st.applyAngular(ia, ib, j.t1.scaled(l1));
         let rel2 : f64 = st.angularSpeedAbout(ia, ib, j.t2);
         let l2 : f64 = JointSolver::rowImpulse(j.mass2, 0.0, rel2);
         j.imp2 = j.imp2 + l2;
-        st.applyAngular(ia, ib, j.t2.scale(l2));
+        st.applyAngular(ia, ib, j.t2.scaled(l2));
         if (j.limitSide != JOINT_LIMIT_NONE) {
             let relA : f64 = st.angularSpeedAbout(ia, ib, j.axisW);
             let lam : f64 = JointSolver::rowImpulse(j.massAxis, 0.0, relA);
             let total : f64 = JointSolver::clampToSide(j.limitSide, j.impLimit + lam);
             let delta : f64 = total - j.impLimit;
             j.impLimit = total;
-            st.applyAngular(ia, ib, j.axisW.scale(delta));
+            st.applyAngular(ia, ib, j.axisW.scaled(delta));
         }
         return j;
     }
 
     /** The present angle of a hinge joint, in radians, from its reference directions. */
     pub(crate) static fn angleOf(bodies : BodyStore, joint : Joint) : f64 {
-        let aw : DVec3 = JointSolver::dirWorld(bodies, joint.a, joint.axisA);
-        let ra : DVec3 = JointSolver::dirWorld(bodies, joint.a, joint.refA);
-        let rb : DVec3 = JointSolver::dirWorld(bodies, joint.b, joint.refB);
-        return atan2D(ra.cross(rb).dot(aw), ra.dot(rb));
+        let aw : Vec3d = JointSolver::dirWorld(bodies, joint.a, joint.axisA);
+        let ra : Vec3d = JointSolver::dirWorld(bodies, joint.a, joint.refA);
+        let rb : Vec3d = JointSolver::dirWorld(bodies, joint.b, joint.refB);
+        return PureTrig64::atan2(ra.cross(rb).dot(aw), ra.dot(rb));
     }
 
     // Slot `a` of the store, or the world slot for -1.
@@ -274,28 +275,28 @@ pub(crate) class JointSolver {
         return a;
     }
 
-    static fn centre(bodies : BodyStore, a : i32) : DVec3 {
+    static fn centre(bodies : BodyStore, a : i32) : Vec3d {
         if (a < 0) {
-            return DVec3::zero();
+            return Vec3d::zero();
         }
         return bodies.position.get(a);
     }
 
-    static fn anchorWorld(bodies : BodyStore, a : i32, local : DVec3) : DVec3 {
+    static fn anchorWorld(bodies : BodyStore, a : i32, local : Vec3d) : Vec3d {
         if (a < 0) {
             return local;
         }
         return bodies.worldPoint(a, local);
     }
 
-    static fn dirWorld(bodies : BodyStore, a : i32, local : DVec3) : DVec3 {
+    static fn dirWorld(bodies : BodyStore, a : i32, local : Vec3d) : Vec3d {
         if (a < 0) {
             return local;
         }
         return bodies.rotation.get(a).rotate(local);
     }
 
-    static fn angularMass(st : SolverState, ia : i32, ib : i32, d : DVec3) : f64 {
+    static fn angularMass(st : SolverState, ia : i32, ib : i32, d : Vec3d) : f64 {
         let k : f64 = d.dot(st.invInertia(ia, d)) + d.dot(st.invInertia(ib, d));
         if (k <= 0.0) {
             return 0.0;
@@ -303,8 +304,8 @@ pub(crate) class JointSolver {
         return 1.0 / k;
     }
 
-    static fn skew(r : DVec3) : DMat3 {
-        return DMat3 {
+    static fn skew(r : Vec3d) : Mat3d {
+        return Mat3d {
             m00: 0.0,
             m01: -r.z,
             m02: r.y,
@@ -318,13 +319,13 @@ pub(crate) class JointSolver {
     }
 
     // K = (1/mA + 1/mB) I - [rA] IA [rA] - [rB] IB [rB]: how a point impulse changes the relative point velocity.
-    static fn pointMass(st : SolverState, ia : i32, ib : i32, ra : DVec3, rb : DVec3) : DMat3 {
-        let sa : DMat3 = JointSolver::skew(ra);
-        let sb : DMat3 = JointSolver::skew(rb);
-        let x : DMat3 = sa.mul(st.invInertiaMat(ia)).mul(sa);
-        let y : DMat3 = sb.mul(st.invInertiaMat(ib)).mul(sb);
+    static fn pointMass(st : SolverState, ia : i32, ib : i32, ra : Vec3d, rb : Vec3d) : Mat3d {
+        let sa : Mat3d = JointSolver::skew(ra);
+        let sb : Mat3d = JointSolver::skew(rb);
+        let x : Mat3d = sa.times(st.invInertiaMat(ia)).times(sa);
+        let y : Mat3d = sb.times(st.invInertiaMat(ib)).times(sb);
         let m : f64 = st.invMass(ia) + st.invMass(ib);
-        return DMat3 {
+        return Mat3d {
             m00: m - x.m00 - y.m00,
             m01: -x.m01 - y.m01,
             m02: -x.m02 - y.m02,
