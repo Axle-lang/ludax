@@ -54,7 +54,7 @@ that belong together, an `enum` when the argument chooses behaviour, and only th
 
 ## No out-parameters
 
-A `mut` struct parameter writes through to the caller (Axle 0.19) and an array argument is a borrowed pointer, but a
+A `mut` struct parameter writes through to the caller (the call site says `mut`, Axle 0.24) and an array argument is a borrowed pointer, but a
 function that fills its arguments hides what it computes.
 Return the value:
 

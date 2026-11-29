@@ -50,8 +50,9 @@ The path-lit picture (sky, shading, bloom, tone) is `src/render/pathlight`, shar
   return values instead of writing through parameters. the vectors, matrices, rotations, transforms and shapes are **calx's**
   (`Vec3f`, `Vec3d`, `Mat4f`, `Quatf`, `Aabb3f`, …; `doc/guide/calx.md`): `use calx::{…}` directly, ludax re-exports none. Projections
   are the `Zo` forms (`perspectiveZoFlipY`, `Frustumf::fromViewProjectionZo`); the bare ones are OpenGL.
-- **Float literals next to `f32` are `f64`** (`x * 0.5`, `1.0 / x` fail in `let`): write `(0.5 as f32)`. Float
-  division by zero traps, so every divide is guarded.
+- **Numbers never convert implicitly when they lose something** (Axle 0.24): `i64` to `i32`, `f64` to `f32`, an integer to a float
+  all need `as`. A float literal beside an `f32` takes its width, but a bare `let x = 0.5` is `f64`. Float division by zero traps, so
+  every divide is guarded.
 - **Method chains break at the dots**, one call per line; `axle fmt` keeps the layout canonical, so it is run
   on every source file.
 - **Comments say why**, not what. No commented-out code. No `TODO` without a name and a reason.
@@ -64,10 +65,12 @@ The path-lit picture (sky, shading, bloom, tone) is `src/render/pathlight`, shar
 - **No `string` elements in our generic containers** (a generic `T[]` of strings double-frees on growth in
   0.18.3): use `StringInterner`/`StringMap`, or std `ArrayList<string>`. Contract violations on a container
   (bad index, `pop` on empty) abort; ask first with `has`/`isEmpty`/`getOr`.
-- **Build for speed with `-O 3`**: `-O 1` is 3-4× slower. The game, lumen and the test packages set `[profile.dev] opt-level = 3`, so a plain `axle build` there is the fast one; a new package must do the same. Pin the compiler (`axle --version`; the code builds with 0.19.0-dev 93b6b5e).
-- **`let mut` only where the compiler asks for it**: a binding that is itself assigned (`x = …`, `x += …`, `x[i] = …`,
-  `x.field = …`: E0004). A plain `let` is enough to call a `mut self` method of a class or struct, or to pass a struct to a
-  `mut` parameter: the callee's `mut` is the permission. A `self` method may not call a `mut self` one (E0283).
+- **Build for speed with `-O 3`**: `-O 1` is 3-4× slower. The game, lumen and the test packages set `[profile.dev] opt-level = 3`, so a plain `axle build` there is the fast one; a new package must do the same. Pin the compiler (`axle --version`; the code needs Axle 0.24.0 or newer, `axle = ">=0.24"` in each manifest).
+- **`var` only where the body changes the binding** (Axle 0.24; `let mut` is gone): a binding that is itself assigned (`x = …`,
+  `x += …`, `x[i] = …`, `x.field = …`: E0004) is `var`, any other is `let`. A call that hands a variable to a `mut` parameter
+  writes `mut` before it (`fill(mut out)`), one that gives away a value to an `own` parameter writes `own` (`new Result(own x)`), and a
+  struct a body changes in part is read out with `copy` (`var a2 = copy a;`). A parameter is never reassigned or shadowed: copy it into a
+  local of another name. A `self` method may not call a `mut self` one (E0283).
 
 ## Checks
 
