@@ -6,8 +6,10 @@
 // blocked or a cascade that appears too soon can be seen at a glance. All of it is a pure function of numbers the
 // renderer already has: no buffer, no state.
 
+use calx::{PureTrig32};
+use calx::{Vec3f};
+
 use crate::core::math::scalar::{max, min, saturate};
-use crate::core::math::vec3::Vec3;
 use crate::render::lux::fluid::lux_ocean::LuxTapPlan;
 use crate::render::lux::medium::lux_interface::LuxMicrosurface;
 
@@ -31,6 +33,10 @@ pub enum LuxWaterDebug : i8 {
     Checker = 7,
     /** How much each pixel of water changes over its recent frames, blue (still) to red (most): see `luxWaterMotionColor`. */
     Motion = 8,
+    /** A random colour for each half metre of the water, fixed in the world: it must stay on its patch as the eye moves. */
+    Hash = 9,
+    /** A random colour for each direction a flat mirror sends the view to: the parallax of a mirror image as the eye moves. */
+    Echo = 10,
 
     /** The mode called `name`; `Off` for anything else. */
     static fn fromName(name : string) : LuxWaterDebug {
@@ -58,6 +64,12 @@ pub enum LuxWaterDebug : i8 {
         if (name == "motion") {
             return LuxWaterDebug::Motion;
         }
+        if (name == "hash") {
+            return LuxWaterDebug::Hash;
+        }
+        if (name == "echo") {
+            return LuxWaterDebug::Echo;
+        }
         return LuxWaterDebug::Off;
     }
 
@@ -68,7 +80,7 @@ pub enum LuxWaterDebug : i8 {
 }
 
 /** The names a debug mode may have, for a message. */
-pub const LUX_WATER_DEBUG_NAMES : string = "normal, unresolved, fresnel, blocked, span, cascades, checker, motion";
+pub const LUX_WATER_DEBUG_NAMES : string = "normal, unresolved, fresnel, blocked, span, cascades, checker, motion, hash, echo";
 
 /** What the colour of a debug mode is made from: everything the renderer knows about one water pixel. */
 pub struct LuxWaterDebugInput {
@@ -88,7 +100,10 @@ pub struct LuxWaterDebugInput {
     pub plan : LuxTapPlan = LuxTapPlan {};
 
     /** How much of each cascade the pixel keeps, as x, y, z. */
-    pub keeps : Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 };
+    pub keeps : Vec3f = Vec3f { x: 1.0, y: 1.0, z: 1.0 };
+
+    /** The unit direction the view reflects to off the flat water (`Echo` colours it). */
+    pub reflect : Vec3f = Vec3f { x: 0.0, y: 1.0, z: 0.0 };
 
     /** The water's world position, x. */
     pub x : f32 = 0.0;
@@ -104,22 +119,39 @@ const LUXD_SPAN_FULL : f32 = 3.0;
 const LUXD_MOTION_FULL : f32 = 0.5;
 
 // A ramp from blue through cyan, green and yellow to red, for `t` in 0..1.
-fn luxdHeat(t : f32) : Vec3 {
+fn luxdHeat(t : f32) : Vec3f {
     let u : f32 = saturate(t);
     let four : f32 = 4.0;
     let q : f32 = 0.25;
     let zero : f32 = 0.0;
     let one : f32 = 1.0;
     if (u < q) {
-        return Vec3 { x: zero, y: four * u, z: one };
+        return Vec3f { x: zero, y: four * u, z: one };
     }
     if (u < q + q) {
-        return Vec3 { x: zero, y: one, z: one - four * (u - q) };
+        return Vec3f { x: zero, y: one, z: one - four * (u - q) };
     }
     if (u < q + q + q) {
-        return Vec3 { x: four * (u - q - q), y: one, z: zero };
+        return Vec3f { x: four * (u - q - q), y: one, z: zero };
     }
-    return Vec3 { x: one, y: one - four * (u - q - q - q), z: zero };
+    return Vec3f { x: one, y: one - four * (u - q - q - q), z: zero };
+}
+
+// The whole number of the cell of width `width` that `v` falls in.
+fn luxdCell(v : f32, width : f32) : i32 {
+    let lift : f32 = 4096.0;
+    return (v / width + lift) as i32;
+}
+
+// A colour for the cell (a, b), the same every time and unlike its neighbours': a hash of the two numbers.
+fn luxdHashColor(a : i32, b : i32) : Vec3f {
+    let h : i64 = ((a as i64) * 73856093) ^ ((b as i64) * 19349663) ^ (((a as i64) + (b as i64)) * 83492791);
+    let m : i64 = h % 16777216;
+    let r : i64 = (m >> 16) & 255;
+    let g : i64 = (m >> 8) & 255;
+    let k : i64 = m & 255;
+    let scale : f32 = (1.0 as f32) / (255.0 as f32);
+    return Vec3f { x: (r as f32) * scale, y: (g as f32) * scale, z: (k as f32) * scale };
 }
 
 // Black or magenta by the cell of a checker of `cell` metres that (u, v) falls in.
@@ -134,11 +166,11 @@ fn luxdChecker(u : f32, v : f32, cell : f32) : f32 {
 }
 
 /** The colour of water pixel `d` in debug mode `mode`: linear, 0 to 1 a channel. `Off` gives black. */
-pub fn luxWaterDebugColor(mode : LuxWaterDebug, d : LuxWaterDebugInput) : Vec3 {
-    let n : Vec3 = d.micro.normal;
+pub fn luxWaterDebugColor(mode : LuxWaterDebug, d : LuxWaterDebugInput) : Vec3f {
+    let n : Vec3f = d.micro.normal;
     let half : f32 = 0.5;
     return match mode {
-        LuxWaterDebug::Normal => Vec3 {
+        LuxWaterDebug::Normal => Vec3f {
             x: half + half * n.x,
             y: half + half * n.y,
             z: half + half * n.z,
@@ -149,7 +181,12 @@ pub fn luxWaterDebugColor(mode : LuxWaterDebug, d : LuxWaterDebugInput) : Vec3 {
         LuxWaterDebug::Span => luxdHeat(d.plan.span / (LUXD_SPAN_FULL * max(d.across, 0.000001 as f32))),
         LuxWaterDebug::Cascades => d.keeps,
         LuxWaterDebug::Checker => luxdCheckerColor(d),
-        _ => Vec3::zero(),
+        LuxWaterDebug::Hash => luxdHashColor(luxdCell(d.x, 0.5 as f32), luxdCell(d.z, 0.5 as f32)),
+        LuxWaterDebug::Echo => luxdHashColor(
+            luxdCell(PureTrig32::atan2(d.reflect.x, d.reflect.z), 0.03 as f32),
+            luxdCell(d.reflect.y, 0.015 as f32)
+        ),
+        _ => Vec3f::zero(),
     };
 }
 
@@ -157,13 +194,13 @@ pub fn luxWaterDebugColor(mode : LuxWaterDebug, d : LuxWaterDebugInput) : Vec3 {
  * The `Motion` colour of a water pixel whose luminance deviates from its mean by `deviation` (the standard deviation of
  * the history over its mean): blue where the water holds still, red from half its brightness up.
  */
-pub fn luxWaterMotionColor(deviation : f32) : Vec3 {
+pub fn luxWaterMotionColor(deviation : f32) : Vec3f {
     return luxdHeat(deviation / LUXD_MOTION_FULL);
 }
 
 // A coarse checker (a metre a cell) over a fine one (a quarter), both read where the slope has moved the point: a ripple
 // bends the pattern like a lens, so the waves are seen without any lighting.
-fn luxdCheckerColor(d : LuxWaterDebugInput) : Vec3 {
+fn luxdCheckerColor(d : LuxWaterDebugInput) : Vec3f {
     let bend : f32 = 1.5;
     let metre : f32 = 1.0;
     let quarter : f32 = 0.25;
@@ -172,5 +209,5 @@ fn luxdCheckerColor(d : LuxWaterDebugInput) : Vec3 {
     let big : f32 = luxdChecker(u, v, metre);
     let fine : f32 = luxdChecker(u, v, quarter);
     let shade : f32 = max(big * (0.5 as f32) + fine * (0.5 as f32), 0.0 as f32);
-    return Vec3 { x: min(shade, 1.0 as f32), y: 0.0, z: min(shade, 1.0 as f32) };
+    return Vec3f { x: min(shade, 1.0 as f32), y: 0.0, z: min(shade, 1.0 as f32) };
 }
