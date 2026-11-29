@@ -157,6 +157,9 @@ Derivation: [3.10](../render/10-water.md), [3.14](../render/14-water-surface.md)
 | Cycle 8, three memories by what the pixel's rays met, a history on the edge read not refused | 0.23.0 | still shimmer 0.65 to 0.20, settle 24 to 5, edge ripple 0.130 to 0.001 | kept | |
 | Restless memory 32 while moving | 0.23.0 | -- | replaced | water reflections slid when moving |
 | Restless memory 4 while moving, 32 when still | 0.23.0 | `--flicker` with a still camera 0.20 to 0.45 | kept, a trade | a short memory moving costs a noisier still start |
+| Moving memory of the whole picture 8, of restless pixels 4 | 0.23.0 | grain of the water 2.10, of the city 1.66; change from one frame to the next 5.9 while walking | replaced | the history of a reflection was moved by the water's parallax, so it could not be kept long |
+| History of a reflecting pixel moved by the parallax of its mirror image (the pixel's place plus the image's shift between the two cameras) | 0.23.0 | a first version that read the history at the reflected object's own place broke a still picture (change after the stop 6 to 8, never settling); the differential form is identical when the camera is still | kept | with the camera still the shift is nothing |
+| Moving memory 32, restless 16, on the parallax-corrected history | 0.23.0 | grain of the water 2.10 to 1.47 (-30 %), city sharpness -4 %, change from frame to frame 5.9 to 4.2 while walking, 1.6 to 0.9 after the stop; the distance to the settled picture 9.2 to 8.0 | kept | a moving picture is nearer the still one |
 | Governor floor 0.2 of the window | 0.23.0 | 256 x 144 | replaced | a blur |
 | Governor floor 0.5 | 0.23.0 | no 256 x 144 blur at 60 a second | kept | |
 
@@ -204,6 +207,15 @@ Derivation: [4.1](../engine/01-job-pool.md).
 | `f32x8.fma` | 0.22.0-dev, 0.23.0 | 9 times slower than `a * b + c` | dropped | goes through a dispatch trampoline (F11) |
 | `axle profile` (instrumented) | 0.20 | unusable | dropped | every small function is a call; sampling needs an Administrator shell |
 | Build at `-O 1` | n/r | 3 to 4 times slower than `-O 3` | dropped | |
+
+### The vector types moved to calx (2026-11-29)
+
+The f32 and f64 vectors, matrices, quaternions, transforms and shapes of `core/math` were replaced by calx's. Result: no speed change
+that can be told from noise (`dusk --bench`: trace 11.7 and 12.3 ms before, 11.4 and 11.8 after; the paced median 15.5 against 15.4 and
+16.0); the ray walk is written on scalar fields and does not use the vector methods. Two traps cost time and are written down in
+[`guide/calx.md`](../../guide/calx.md): calx's `perspective`, `orthographic` and `Frustumf::fromViewProjection` are OpenGL where ours were
+Vulkan, and its unchecked forms answer NaN where ours answered the identity. The 8-bit pictures did not change; the HDR hashes of the
+pins did, in the last bit.
 
 ## 11. Measuring: what each method found
 

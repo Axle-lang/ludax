@@ -27,7 +27,7 @@ The vocabulary of Ludax: one word per concept, in every file. Each area appends 
   better than `count`; a number of items is `count()` (`NameTable.count`, `ZipReader.count`). `has(index)` asks before
   `name(index)` or `get(index)` aborts.
 
-## src/sim (kinetic, fluid, animation, audio, navigation)
+## src/sim (kinetic, fluid, animation, audio, navigation, particles)
 
 - A file is named for the type it holds, snake_case, one job per file: `physics_world`, `physics_settings`,
   `physics_query`, `physics_measure`, `broad_phase`, `kinetic_geometry`, `kinetic_sort`; `audio_engine`,

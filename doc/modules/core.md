@@ -2,7 +2,7 @@
 
 Layer 1. Maths, memory, containers (packed and paletted ones included), ids, random numbers, time, log, jobs, profiler, test harness.
 
-54 files in 11 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
+37 files in 11 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
 
 Read more: [the determinism chapter](../handbook/concepts/02-determinism.md); [hot-loop rules](../handbook/standards/01-hot-loop-rules.md); [problems: core, world, runtime](../handbook/problems/core-world-runtime.md).
 
@@ -70,32 +70,15 @@ Levelled logging to sinks, with records and an in-memory sink for tests.
 
 ## `src/core/math`
 
-Vectors, matrices, quaternions, transforms, geometry and intersection tests, frustum culling and deterministic trigonometry, in f32 with generated f64 twins (the files starting with `d`).
+Scalar helpers, ray and shape intersection tests, the guarded square root and arc functions, and the narrowing between f64 world and f32 renderer. The vectors, matrices, quaternions, transforms and shapes are calx's (`doc/guide/calx.md`).
 
 | File | What it does |
 |---|---|
 | `convert.axle` | between the f64 world and the f32 renderer. |
-| `dgeom.axle` | the shapes of space queries: box, sphere, ray and plane. |
 | `dintersect.axle` | rays and shapes against each other. |
-| `dmat3.axle` | a 3x3 f64 matrix: rotations, scales and normal transforms. |
-| `dmat4.axle` | a 4x4 f64 matrix: model, view and projection transforms. |
-| `dquat.axle` | a unit quaternion: a rotation in three dimensions. |
-| `dtransform.axle` | translation, rotation and scale as separate parts. |
-| `dvec2.axle` | a two-component f64 vector. |
-| `dvec3.axle` | a three-component f64 vector. |
-| `dvec4.axle` | a four-component f64 vector. |
-| `frustum.axle` | the six planes of a camera, for culling. |
-| `geom.axle` | the shapes of space queries: box, sphere, ray and plane. |
 | `intersect.axle` | rays and shapes against each other. |
-| `mat3.axle` | a 3x3 f32 matrix: rotations, scales and normal transforms. |
-| `mat4.axle` | a 4x4 f32 matrix: model, view and projection transforms. |
-| `quat.axle` | a unit quaternion: a rotation in three dimensions. |
 | `scalar.axle` | constants and one-number helpers, in f32 and f64. |
-| `transform.axle` | translation, rotation and scale as separate parts. |
-| `trig.axle` | deterministic sin, cos, tan, atan2, acos and sqrt. |
-| `vec2.axle` | a two-component f32 vector. |
-| `vec3.axle` | a three-component f32 vector. |
-| `vec4.axle` | a four-component f32 vector. |
+| `trig.axle` | what calx's trigonometry does not do: the guarded square root, the clamped inverse functions and the quick pair. |
 
 ## `src/core/mem`
 

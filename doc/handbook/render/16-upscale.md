@@ -6,8 +6,9 @@
 picture computed each frame with every sample shifted by the same sub-pixel offset. It knows nothing of cameras: the
 program gives, per computed pixel, its previous screen position, its distance to the previous and present eye, and the
 most samples its output pixels may keep (`LUX_MOTION_STRIDE` floats, written by `luxMotionWrite`). How it is fed is a
-`LuxUpscalePolicy`: a cycle of 16 Halton offsets (`luxUpscaleOffsetX/Y`) and the caps, 8 samples while the view changes,
-48 still, 4 where the surface moves by itself (water). dusk uses it in the window (`--no-upscale` turns
+`LuxUpscalePolicy`: a cycle of 8 Halton offsets (`luxUpscaleOffsetX/Y`) and the caps: 32 samples while the view changes,
+192 still; a pixel whose rays met only what it reflects moving keeps 96, one whose own light moves (water) keeps 32 still
+and 4 while the view changes. dusk uses it in the window (`--no-upscale` turns
 it off; `--upscale` for `--frame` and `--bench`).
 
 ## 2. Why
@@ -20,13 +21,16 @@ when the view is still and keeps most of it moving.
 ## 3. Mathematics
 
 ```
-offset    (jx, jy) = Halton(2, 3) point k of 16, centred: sample (i, j) is taken at (i + 1/2 + jx, j + 1/2 + jy)
+offset    (jx, jy) = Halton(2, 3) point k of 8 (the cycle), centred: sample (i, j) is taken at (i + 1/2 + jx, j + 1/2 + jy)
 history   H = history at X + (previous position - present position of the nearest sample), bilinear; refused when the
-          distance stored there differs from the sample's distance to the previous eye by more than 6 % + 0.2 m
+          distance stored there differs from the sample's distance to the previous eye by more than 6 % + 0.2 m, unless
+          the sample has not moved on the screen (within 5 % of a computed pixel), whose history is always kept
 gather    c = Σ wᵢ Lᵢ / Σ wᵢ over the 2 × 2 samples round X, wᵢ = (1 - d²/r²)²,
           r² = 1 + (r_n² - 1) min(n / 8, 1),  r_n = max(1.6 · computed px per output px, 0.55)
-clamp     H into the 3 × 3 colour box of the nearest sample, widened by 15 % (boxes computed once per computed pixel)
-blend     n' = min(n + Σ wᵢ, cap),  out = H + (c - H) Σ wᵢ / n'          cap 8 moving, 48 still, 4 for water
+clamp     H into the 3 × 3 colour box of the nearest sample, widened by 15 % (boxes computed once per computed pixel);
+          a still pixel with a long memory (at least 64 samples) is widened by 1000 times its span: no clamp in practice
+blend     n' = min(n + Σ wᵢ, cap),  out = H + (c - H) Σ wᵢ / n'     cap by the policy: 32 moving, 192 still, 96 slow,
+          32 restless still and 16 restless moving
 ```
 
 The kernel narrows as the history fills (FSR 2's rule): wide while a pixel holds little (no hole), once full `LUXU_NARROW = 1.6` computed
@@ -42,11 +46,13 @@ pixel, a governor at 480 × 272 washed the waves out whenever the view moved.
 
 ## 4. Algorithm
 
-Per frame: trace with the frame's offset, write the motion buffer; `Upscale` (per output row: each job first computes
-the 3 × 3 colour boxes of the band of computed rows its output rows read, then rebuilds its rows); particles drawn into the output (`splat`); the display composes the output, its bloom taken from the
-computed picture (`LumenPost.fitUpscaled`), straight into the window's pixels. Because the particles are drawn into the output and `swap` makes the output the
-history, they **do** reach the upscaler's history: a sprite that moves leaves a faint trail, bounded by the next frame's
-3 × 3 colour-box clamp (the sprite is not in the computed picture, so the box cuts it back at once, as it cuts any ghost).
+Per frame: `unsplat` gives back the particles drawn into the last shown picture; trace with the frame's offset, write the
+motion buffer; `Upscale` (`LuxUpscale.rows`: each job first computes the 3 × 3 colour boxes of the band of computed rows
+its output rows read, then rebuilds its rows); `finish` makes the output the history (`swap`); particles are drawn into
+the finished picture (`splat`, `luxDrawSprites`), and the display composes it, its bloom taken from the computed picture
+(`LumenPost.fitUpscaled`), straight into the window's pixels. The particles are written down (`LuxSpriteUndo`) and given
+back by `unsplat` at the top of the next frame, before the picture is read as the history: they **never** reach the
+upscaler's history, so a moving sprite leaves no trail (`src/render/lux/sprite/lux_sprites.axle`, dusk's `session.axle`).
 A change of the computed size keeps the
 output history (the view keeps converging); a change of the output size starts it again.
 
@@ -74,7 +80,7 @@ pixel by pixel, two causes:
    matched the nearest sample's. On a silhouette the nearest sample is the tower on one frame and the sky on the next as
    the sub-pixel offset moves; on a wall seen edge on, an offset moves the distance by tens of metres (118, 111, 135,
    156 m on successive frames of one pixel). The history's count was 0 on every frame there, and the pixel showed each
-   frame's samples alone, the same values every 16 frames (the offset cycle). A sample that has not moved on the
+   frame's samples alone, the same values every 8 frames (the offset cycle). A sample that has not moved on the
    screen cannot have revealed anything: its history is now kept whatever its distance, and the colour clamp still
    cuts what the present no longer supports. A sample that moved keeps the test. Checked by `lxtStillWall`, which
    failed before (mean change 0.18 a frame) and passes after.
@@ -126,8 +132,10 @@ so the ripple falls as `1 / cap` and a shorter cycle ripples less and faster (le
 2. **The memory has three tiers**, chosen per pixel by `LumenWorker.gChange` from what its rays met: *steady* (nothing
    moves with the time) keeps 192 samples; *slow* (only what the pixel reflects moves: a window onto the sea) 96;
    *restless* (the pixel's own light moves: water, a portal, a lantern's texels, a surface a flickering lamp reaches) 32
-   still and **4 moving**. A moving sea must keep a short memory: its reflection is a virtual image that does not move
-   with the surface the history is reprojected by, so a longer memory made the buildings' reflection slide behind the
+   still and **16 moving**. A moving sea keeps a shorter memory than the rest because its waves change from frame to
+   frame, and the history of a pixel that mostly reflects is moved by the parallax of the reflected image
+   (`LumenFrame.motionOf`: the pixel keeps its place and is shifted by what the mirror image moved between the two
+   cameras), not by the water's: with the water's own motion the buildings' reflection slid behind the
    camera until it stopped. The cloud shade drifts 0.012 cells a second, so a long memory costs it no lag; the colour
    clamp bounds the lag of everything flat (`lxsFlatFollows`).
 3. **A bug on the picture's edge**: a history whose place was on the last row or column, or a hair off the first by
@@ -167,3 +175,78 @@ Measured against the first version of the day (the half-blend, caps 8/4, cycle 1
 | 2026-11-26 | the governor's floor 0.5 of the window (was 0.2) | no 256 × 144 blur at 60 a second | yes |
 | 2026-11-26 | a still sample keeps its history whatever its distance; a still view's bloom from the shown picture | a still view's silhouettes and walls stop blinking (steady 0.48 to 0.06) | yes |
 | 2026-11-26 | cycle 8; three memories by what the pixel's rays met; a history on the picture's edge is read, not refused | still shimmer 0.65 to 0.20, settle 24 to 5, edge ripple 0.130 to 0.001 | yes |
+
+## Memory that falls with the shift, and a mirror that follows by degrees
+
+A history read between pixels is blurred a little more by each frame, so the memory a moving pixel keeps is
+`floor + (cap - floor) · h / (h + shift)` samples (`luxuMemory`), `shift` being how far its history moved in output pixels
+(the sum of the two offsets), `h` = 0.75 and the floor 2: the whole cap when still, about 2 samples when it moved far.
+Measured on a lateral walk with a turn (480 × 270 shown at 960 × 540), edge energy against the same run without any
+history: city 0.924 and water 0.859 with `h` 1.5 and floor 4, city 0.950 and water 0.876 with `h` 0.75 and floor 2;
+a still view keeps its whole memory and is unchanged. The water stays about 12 % softer than the no-history picture
+while moving: what is left is the bilinear read of the history.
+
+A water pixel that mostly shows a reflection moves with the mirror image of what it reflects (a virtual image whose
+parallax differs from the surface's), a pixel that mostly shows what is below moves with the surface. The weight between
+the two is `smoothstep(0.2, 0.5, Fresnel)`: a hard threshold drew an arc on the water where one rule gave way to the
+other, and the waves moved at two speeds on either side of it. Not measured on a window: the resolution governor
+(floor 0.5 of the window) lowers the computed size when frames run long, and a moving frame costs more than a still one.
+
+**The history is read with a Catmull-Rom cubic, not bilinear.** A bilinear read blurs the history by up to half a pixel each
+frame; a slow sideways move (a strafe of 2 to 15 cm a frame) repeats that for the whole memory, and the water lost a fifth
+of its detail until the player stopped and the picture sharpened with a visible pop. Measured on a pure strafe (no turn),
+edge energy of the near water over the settled picture, bilinear then cubic: low view at 2 cm a frame 0.79 then 0.92, at
+15 cm 0.92 then 0.97; high view at 2 cm 0.81 then 1.00. A still view is bit-identical (the fraction is 0 and the cubic
+is the texel). The negative lobes can undershoot a bright edge: the read is held at 0 and the colour box still clamps it.
+
+**The sea's moving memory is 64, not 16.** The demo `examples/rendering/glint` (one sea, one light, a camera, the engine's
+own upscaler) measures a straight move against the settled picture: grain and edge energy of the moving water over the
+settled water's, for a strafe of 6 cm a frame, memory of a moving restless pixel 16: 2.15 and 1.97; 32: 1.43 and 1.39; 64:
+1.04 and 1.04 (at 96 it is 1.00 and 1.01). With 16 samples the ripples show as crisp streaks that the settled picture
+does not have, and the water changed its look when the view stopped; the shift of the history already cuts the memory
+back as the eye moves, so the base must start above the still memory (`LuxUpscalePolicy.restlessMoving`, which no longer
+has `moving` as its ceiling). On dusk, near-water edge energy over the settled picture on a slow strafe: high view
+1.00 to 0.91 at 2 cm a frame, 1.27 to 1.05 at 15 cm, 1.54 to 1.37 at 40 cm. `glint --check` holds the bound.
+
+**Reflections of solid things keep 8 samples while the eye moves.** The demo `glint` has a row of posts (`--posts`) whose
+reflection is bent by ripples that belong to the surface, not to the image: no single motion vector fits both, and a long
+history smears the reflected edge sideways. Horizontal detail of the water under the posts, over a picture with no
+history (`smear`), for a strafe of 30 cm a frame: 0.76 with the water's 64 samples, 0.89 with 8 (`LuxUpscalePolicy.struck`,
+set by the worker when the reflection struck the world and the Fresnel reflectance is above 0.2); at 80 cm a frame 0.52
+and 0.69. The grain of the reflecting pixels is not higher (1.37 and 1.32 times the settled picture's at 30 cm; 2.49 and
+1.90 at 80 cm). The reflection of the sky and of far lights keeps the long memory. The widening of the water's filter with
+the move (`luxWaterWiden`) is the engine's, used by the game and the demo alike: forward or backward at 5 to 80 cm a
+frame the streak index (change across the lines out of the point the eye heads for over the change along them) is the
+settled picture's, +/- 5 %.
+
+**The sky was recorded at 500 m (2026-11-28).** A pixel that shows the sky, and the sky in a reflection, was recorded for the
+reprojection at 500 m along its ray (`WORKER_SKY_DIST`). The sky is at infinity and does not move when the eye translates;
+recorded at 500 m it did, by 0.0006 rad for a step of 30 cm (half a pixel a frame; 2.8 pixels at the sprint's 1.8 m), so its
+history, and the history of every reflection of it, was read from the wrong place and smeared along the move. It is now
+`LUX_MOTION_FAR` (100 000 m), shared by the game and the demo. It was found with the hashed colours (`--debug-water echo`:
+a random colour for each direction a flat mirror sends the view to, moved by the real mirror-follow rule), which show where
+a picture is going as a picture that does not follow shows as a smear of pastel: the distance in the rows near the horizon
+between the moving upscaled picture and the truth drawn at the shown size, dusk, in a strafe of 30 cm a frame: 25.0 of 255
+with the sky at 500 m, 12.7 with it far (the settled picture's 8.4); 17 % of the pixels off by more than 40, then 6 %.
+`glint --check` holds it (1.27 times the settled picture's distance with the old value, under 1.15 now), and it also
+caught the smear of the posts' reflection (0.81 of no history's with the old value). The demo had not shown it because it
+recorded its sky at 4000 m: a demo that is not faithful to the game finds nothing. It now takes the engine's constant and
+mirrors the game's motion rules, and `--debug hash` (a random colour for each half metre of the water) checks the surface's
+own motion: 2 to 4 of 255 from the truth.
+
+**Far water keeps 8 samples (2026-11-28).** The water of the second plane looked frozen next to the foreground's. Measured as
+the mean change of a pixel from one still frame to the next over the band's detail (the mean step between pixels two
+apart), as a share of the foreground's (`glint --dynamics`): 0.18, 0.26, 0.32 for the three bands under the horizon with
+the sea's 32 samples, 0.47, 0.43, 0.37 with 8. The change a long history removes is the sea's own: the pixel's value is
+the mean of the last 32 frames of a signal that changes every one. Where the pixel cannot resolve the waves (`unresolved`
+of the microsurface, near 1 far away) the memory now goes from its own cap to `LuxUpscalePolicy.far`, 8, as that share
+rises, still or moving, so the picture does not change its look when the view stops. The price, far-band grain in the demo
+0.94 to 1.15 and the settled picture's flicker 0.08 to 0.19; with 4 samples the far band is 0.83 of the foreground's but
+the grain is 1.26. In dusk the same cap raises the bands nearest the horizon from 0.09 and 0.12 to 0.16 and 0.15 of the
+foreground's; the bands in between hold the static reflection of the shore and the city, and the change of the waves on
+them is hidden by it: that is not measured by this and was not changed. `glint --check` holds it.
+
+**Not found: the grille while turning (2026-11-28).** A screenshot taken while turning shows rows of small dark marks on
+the water along lines out of the horizon. Pure rotation, hashed colours: the picture of the mirror image (`echo`) is
+10.7 to 12.5 of 255 from the truth at 0.01 to 0.06 rad a frame; with the features cut to waves, reflection and sky the
+turning picture shows no grille. Not reproduced.

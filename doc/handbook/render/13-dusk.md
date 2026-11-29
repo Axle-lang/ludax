@@ -179,11 +179,11 @@ asked, and the history starts again. The finished picture is the window's own si
 computed at (the post's last pass resamples to any size). The first version built a new frame and pool per resize and
 leaked each old frame (history below).
 
-The window (`src/app/window.axle`) asks for it in two cases:
+The window (`examples/rendering/dusk/src/app/window.axle`) asks for it in two cases:
 
 ```
 base      = window size / display scale (2)
-share     = LuxBudget.scaleNow()          from 0.4 to 1, steps of 1/16
+share     = LuxBudget.scaleNow()          from 0.5 (`GOVERNOR_FLOOR`) to 1, steps of 1/16
 picture   = round16(base · share)          both sides
 ```
 
@@ -191,7 +191,9 @@ picture   = round16(base · share)          both sides
   screen, which Windows places at the corner). smalt's `present` stretches the picture to the window in between.
 - **The governor moved the share.** It reads only frames that drew (pass and display, without the pacer's wait); a
   converged still picture draws nothing and would otherwise pull the share up. It steps down after 3 frames in a row
-  above 95 % of 16.7 ms and up after 30 frames below 75 %. Falling fast and rising slowly is what keeps resizes rare. It
+  above 95 % of 16.7 ms, and up after a patience of 30 frames in a row whose cost, scaled to the next step's pixels, would
+  stay under 85 % of 16.7 ms (the patience doubles, to 480, after each step down that follows a step up). Falling fast
+  and rising slowly is what keeps resizes rare (`src/render/lux/graph/lux_budget.axle`). It
   starts at the share where the picture has about 640 × 360 pixels, the size known to hold 60 a second here, so a
   1080p screen does not begin at four times the work.
 

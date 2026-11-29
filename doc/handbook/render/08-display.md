@@ -43,7 +43,8 @@ want  = (key / mean)^follow                          key = 0.17, follow = 0.78
 
 `follow < 1` makes up only most of the difference: a cave stays darker than noon, so a lamp in it still glows.
 The exposure moves toward `want` in log space, `blend = saturate(9 dt)`: about a tenth of a second to settle.
-The game caps it at 4 so that night stays dark.
+The blockland game caps it at 4 (`exposureCap`, `games/blockland/src/app/mc_session.axle`) so that night stays dark; the
+post itself bounds it at 0.04..90 (`POST_EXPOSURE_MIN/MAX`).
 
 **Sampling.** The mean of a logarithm over one pixel in 16 (57 600 pixels) differs from the mean over all by less
 than the third digit, and this runs on the thread that waits for the frame: 0.7 ms a frame, measured (it read one
@@ -147,7 +148,11 @@ At another scale the general path runs: `compose` writes encoded values, `pack` 
 
 ## 5. Complexity
 
-| Pass | Work | ms a frame, one thread |
+This table is the first version of the display, with its square roots in `compose` (`pathlight_post.axle:661`, the path
+for a picture not shown at its own size). The picture at its own size runs `composeWords` (`:506`), which has no square
+root; the current figures are in the ledger (§5 row 4: display 21 ms, compose 17 ms).
+
+| Pass | Work | ms a frame, one thread (first version) |
 |---|---|---|
 | Meter | `P / 16` logarithms | 0.7 |
 | Bright, two blurs, coarse levels, fold | `P / 4 * (4 + 10)` + smaller | 4.2 |
@@ -160,9 +165,9 @@ in the raw view), `out` (3.7 MB).
 
 ## 6. Observations
 
-- The composition is 42 ns a pixel and is now the largest single loop after the ray walk. What is left in it: twelve
-  neighbour loads for the sharpen, eight for the bloom, three square roots, one division.
-- The square roots keep the loop from vectorising. `axle/tests/bench/game_numerics/tonemap_srgb` measures exactly
+- The first version's composition was 42 ns a pixel: twelve neighbour loads for the sharpen, eight for the bloom, three
+  square roots, one division. The loop at scale 1 (`composeWords`) has no square root (ledger §5 row 4).
+- The square roots kept the first version's loop from vectorising. `axle/tests/bench/game_numerics/tonemap_srgb` measures exactly
   this: 810 ms in Axle against 92 ms in C, where the loop is vectorised. This loop would gain the most from the
   compiler.
 - Bloom is cheap (4 ms): it was assumed to be the cost of the display, and was not.

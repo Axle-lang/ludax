@@ -112,7 +112,7 @@ atan(q) ≈ q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)        for 0 <= q <= 1
 a1 = 0.9998660, a3 = -0.3302995, a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351
 ```
 
-(Abramowitz and Stegun 4.4.47; error below `1e-5` radian.) The rest is folding:
+(Abramowitz and Stegun 4.4.47; error below `1.2e-5` radian.) The rest is folding:
 
 ```
 q = min(|x|, |y|) / max(|x|, |y|)
@@ -123,7 +123,7 @@ asinQuick(s) = atan2Quick(s, sqrt(1 - s^2))
 | | Exact (`atan2`) | Quick |
 |---|---|---|
 | Arithmetic | `f64`, minimax with argument reduction | `f32`, one division, five multiplications |
-| Error | 1.3e-7 | 2e-5 (checked by `tests/src/math_trig.axle`) |
+| Error | 1.3e-7 | 1.2e-5 (checked by `tests/src/math_trig.axle`) |
 | Use | anything that integrates or accumulates | a table lookup by direction |
 
 `1e-5` radian is 1/5000 of a grid cell. Both are deterministic: only IEEE additions, multiplications and divisions.
@@ -134,7 +134,7 @@ asinQuick(s) = atan2Quick(s, sqrt(1 - s^2))
 sun:   if d . sunDir > cos(0.012):  sunIrr * scale * smoothstep(limit, limit + 0.00002, d . sunDir)
 moon:  if d . moonDir > cos(0.017): moonIrr * (1 - seas - craters) / (pi sin^2(0.017))       two value-noise lookups
 stars: cell = floor(260 d);  h = hash(cell);  a star when h > 0.9975
-       brightness k^2 (0.75 + 0.25 sin(3 t + 40 warm)),  k = (h - 0.9975) / 0.0025
+       brightness k^2 (0.9 + 0.1 sin(3 t + 40 warm)),  k = (h - 0.9975) / 0.0025
 ```
 
 A star is one direction cell, so it is one or two pixels: it must be evaluated per pixel and must not be averaged

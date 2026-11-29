@@ -102,7 +102,8 @@ whose values on opposite edges agree. One bilinear read replaces a three-octave 
 **The footprint.** A pixel at distance `t` covers `a = t · θ_px` metres across the view (`θ_px` the angle of a pixel;
 a mirror ray of depth `d` multiplies it by `1 + d`) and `a / cos v` along it, where `cos v = -d_y` (floored at 0.08)
 is the cosine of the view against the vertical: at a grazing angle the pixel's patch of water is a long ellipse. The
-fade uses the side of the square of the same area, the geometric mean:
+first version faded by the side of the square of the same area, the geometric mean (superseded by the anisotropic
+filter of §3.6.2, whose fade is `max(across, span / 4)`; `luxTapPlan` in `lux_ocean.axle`):
 
 ```
 f = sqrt(a · a / cos v) = a / sqrt(cos v)
@@ -247,9 +248,9 @@ in place into its slope arrays. Each water pixel (`examples/rendering/dusk/src/r
 
 | Part | Time | Memory |
 |---|---|---|
-| construction | `O(3 N²)` draws + 16 384 noise evaluations | — |
-| update a frame | `3 (N² trig + N² log N butterflies)`: 0.25 ms measured | 3 cascades × 7 × 64² floats = 344 KB |
-| sample | 3 turned bilinear reads + 1 gust read: 46 ns measured | gust table 64 KB |
+| construction | `O(3 N²)` draws + 65 536 fBm noise evaluations (four per cell of the 128 × 128 gust table) | — |
+| update a frame | `3 (N² trig + N² log N butterflies)`: 0.26 ms measured | 3 cascades × 7 × 64² floats = 344 KB |
+| sample, one tap | 3 turned bilinear reads + 1 gust read: 46 ns measured; a pixel takes four taps (§3.6.2) | gust table 64 KB |
 
 ## 6. Observations
 
@@ -303,3 +304,71 @@ shaded by the slope towards the sun), and only to the eye: nothing reflects it.
   `examples/rendering/dusk/src/app/options.axle`.
 - Tests: `tests/src/lux_ocean.axle` (the transform against the plain sum, the inverse, the Cox-Munk scale, the wind's
   direction, no period at 97.3 m, the footprint fade, determinism, the time; a `measured:` line).
+
+### 3.19 The gust and the regions of the sea
+
+`glint --debug unresolved` painted the share of waves a pixel cannot resolve over a patch of sea, and it was not smooth
+with the distance: red and yellow regions a hundred metres across, from the gust field (§3.5), whose factor of 0.45 to
+1.55 on the finest cascade gave patches of unresolved variance up to twelve times apart (it enters `lost` squared, and
+far from the eye, where the finest cascade is out of reach, the whole of its variance is still scaled by the gust).
+Removing the gust (every read of it) made the map uniform; the variance between the four taps and the cascades'
+keeps were not the cause. Seen from above, the gust is now averaged by the long axis of the pixel's footprint (all of it
+up to 8 m, none from 32 m) and cut to 0.45 of its departure from 1 (`LUXO_GUST_SHARE`): the variance varies by under a
+factor of 3 at a footprint of 2 m and is the same everywhere from 200 m (`lxoGustEven`). The view from under the
+surface keeps the field whole: its picture is pinned.
+
+### 3.20 The glow of a far window, and the waves filtered wider while the eye moves
+
+**Far glow.** A lit window a long way across the bay covers a sliver of the patch a pixel of the reflection sees, so one
+ray per pixel finds it or misses it: the facade shows as scattered orange points that change with every sample, and only
+a long history averages them away. A reflected ray (`depth > 0`) now reads the glow of the wall it strikes as the mean of
+the blocks round the struck one in the plane of the wall, over a patch as wide as the ray's cone at that distance
+(`hit.t` times the pixel's angle plus 0.05 rad, the angle the rippled water scatters a ray through), at most 7 by 7
+blocks, scaled by 0.6, the share of a lit block's texture that glows; the exact glow is blended in over the first two
+metres of patch (`LumenWorker.farGlow`). Measured on the bay from the bridge, flying (frames 46 to 54 of a move), the mean
+luminance of the reflection band is unchanged (56.76 against 56.79) and its edge energy falls from 2.67 to 2.27;
+`LumenSelfTest.farGlow` holds the variance of the glow read along a row of rays at the city to a third of the exact
+one's (0.0002 against 0.016) and its mean within half to one and a half of it (it is 0.61: the patch reaches over the
+edge of a facade). The view from under the water reads the exact glow.
+
+**Wider filter while moving.** The waves' fade is sized by the pixel's footprint. A moving picture keeps a short history
+(`luxuMemory` cuts it back with the shift), and the ripples near the pixel's size are noise that only a long history
+averages away. While the view moves, the footprint of the water seen from above is widened (`LumenFrame.waterWiden`): 1
+for a still view, rising to 2 with the eye's travel (0.3 m a frame) or the turn (0.03 rad a frame), whichever is larger,
+smoothly; a reset (`dirty`) and the view from under the water use 1. Water grain (distance of a pixel from the mean of its
+3 x 3 neighbours) over frames 46 to 54 of a fast move over the bay: 0.88 without both, 0.65 with. On the demo `glint`
+(`--widen`, forward 1.8 m a frame, grain of the moving picture over the settled one's): 2.26 at 1, 1.55 at 1.5, 1.22 at 2.
+
+**The pin under the water.** The pinned underwater picture carried what the picture before it left in the history (the
+camera jumps there), so any change above the water moved it. The test now starts that view from an empty history, and the
+frozen view is checked by the picture alone: rendered from scratch (`--x 200 --z 120 --altitude 6 --yaw 4.2 --down -0.6
+--size 640x360 --samples 24`), the pixels that differ between the build with these two features and the build without
+them are 0.
+
+### 3.21 The waves' motion from place to place
+
+Near the eye the water seemed to run fast one way, and further out slower and another way, with a line between. `glint
+--waves` measures it: the surface is read on a patch at two instants at the footprint of a band, and the shift that
+brings the two readings into agreement is the band's motion (speed and direction). Undrifted, the motion is the same at
+three places of the sea (footprint 0.9 m: 1.80 to 1.87 m/s; 2.7 m: 3.4 to 3.6 m/s, directions within 10 degrees of each
+other), and grows with the band as dispersion says (1.0, 1.3, 1.8, 3.5 m/s for footprints 0.1, 0.3, 0.9, 2.7 m: the
+longer waves are faster, so far water, seen at a grazing angle, seems slower). With the drift of the lattices at 15 % of
+a tile (§3.18), the same bands read 0.90 to 1.47 times the undrifted speed and, at one place, 168 degrees away from it:
+the drift squeezes and stretches the waves where it changes, and their phase speed with it. At 7 % the speeds are within
+5 % and the directions within 10 degrees of the undrifted ones; `glint --check` holds 20 % and 25 degrees, and fails
+with the old share. The tiles still do not repeat (`lxoNoRepeat`).
+
+### 3.22 The water seen from the air: clearer and less green (2026-11-28)
+
+The bay's water was opaque and green. Its medium was Pope and Fry's red 0.40 with green 0.07 and blue 0.05 a metre and a
+scatter of 0.05 to 0.07: blue and green went out together, a bed of sand under it (warm, red and green) came out turquoise,
+and nothing was seen deeper than eight metres. Absorption alone cannot make it blue: with the bed's colour, a clearer water
+is greener (green over blue of the mean colour of the water rows, same view: 1.18 with the old medium, 1.38 with half its
+extinction, 1.53 with a quarter). The view from the air has its own medium now (`LumenEnv.waterAir`): red 0.17, green 0.11,
+blue 0.006, scatter 0.01, 0.0125, 0.0175, so that after ten metres 79 % of the blue, 29 % of the green and 17 % of the red
+are left (the under-water medium keeps 30 %, 27 % and 1 %). Green over blue falls to 0.93 and 0.98 in the two views tried and
+the mean brightness rises from 47 to 56 and 42 to 47. `--clarity K` divides its extinction by K (2 sees twice as far), and
+the scene's own settings carry it (`LumenSettings.waterClarity`). The view from under the water keeps the old medium, its
+picture being approved as it is (`pinned underwater` is unchanged), and `LumenSelfTest.waterAir` holds both. Not measured:
+how it reads in a window; the deep colour (`deepAir`) shifts only the glow of water with no bed in reach, which these views
+barely show.

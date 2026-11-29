@@ -2,7 +2,7 @@
 
 Layer 5. Scene extraction, render graph, command stream, CPU backend, the lighting library, the path-lit picture (`pathlight`) and the layered light (`lux`).
 
-76 files in 14 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
+77 files in 14 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
 
 Read more: [the frame](../handbook/render/01-frame.md); [problems: classic rendering](../handbook/problems/render-classic.md); [problems: light and display](../handbook/problems/render-light.md).
 
@@ -62,7 +62,7 @@ Read more: [the lighting contract](../spec/lighting.md); [the lighting mathemati
 | `light_explain.axle` | why a pixel has its colour (doc/spec/lighting.md §9). |
 | `light_irradiance.axle` | how much light a source puts on a surface point, exactly (doc/spec/lighting-math.md §2). |
 | `light_material.axle` | a glTF metallic-roughness material and the surface point it is shaded at. |
-| `light_math.axle` | deterministic exp2, log2 and pow, and the rules of the shading subset. |
+| `light_math.axle` | the exp2, log2 and pow of the lighting, and the rules of the shading subset. |
 | `light_quadrature.axle` | Gauss-Legendre nodes and weights, computed, never typed in. |
 | `light_sh.axle` | second-order spherical harmonics (SH9) of an environment, and irradiance from them. |
 | `light_shade.axle` | shading one surface point: one light's contribution, the ambient term, and their separable sum. |
@@ -79,6 +79,7 @@ Read more: [the water surface](../handbook/render/14-water-surface.md).
 
 | File | What it does |
 |---|---|
+| `lux_caustic.axle` | the sun's light focused by the waves onto what lies under them, computed from the waves themselves. |
 | `lux_fft.axle` | the fast Fourier transform of a square grid, for the ocean's waves. |
 | `lux_ocean.axle` | a wind-driven water surface without a visible pattern: Tessendorf's spectral ocean in three cascades. |
 | `lux_water_debug.axle` | colours that show what the water's rendering computes, instead of how it looks. |

@@ -47,8 +47,10 @@ linearised pipe model because it is the cheapest scheme that has all of:
 - **robust**: Manning friction is semi-implicit (`q / (1 + dt g n^2 |u| / h^(4/3))`), viscosity is a conservative
   momentum flux limited to its explicit bound, speed is capped, momentum under `restSpeed` is dropped.
 
-Substep: `dt = cfl * cellSize / max(|u| + sqrt(g h))` (cfl 0.25; the unsplit scheme is positive below 0.5), cut
-evenly so a step is a whole number of equal substeps. It is deterministic: it depends on the state only.
+Substep: `dt = cfl * cellSize / max(fastest, 1 m/s)`, where `fastest` is the largest `|u| + sqrt(g h)` over the active
+tiles (cfl 0.25; the unsplit scheme is positive below 0.5). The 1 m/s floor (`HYDRO_QUIET_SPEED`, `hydro_world.axle`)
+bounds the substep of a world with only sources and no motion yet. The remaining step is cut evenly so a step is a
+whole number of equal substeps. It is deterministic: it depends on the state only.
 
 Known cost of the scheme: a sudden step in the bed loses head (hydrostatic reconstruction does not conserve
 energy across a discontinuity). A broad-crested weir with a sharp upstream edge passes 0.78 of the ideal

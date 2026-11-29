@@ -31,7 +31,8 @@ and the upscaled picture, and the engine's 78 `regress_*` checks held through ev
 footprint    a = t θ_px (1 + depth),  along = a / max(facing, graze)            facing = -d_y above, d_y below
 micro        n = normalize(-s_x, 1, -s_z),  u = sat(lost / max(σ²_total, floor)),  r = lost^(1/4) (0 without slopes)
 reflect      r = reflect(d, n), held at r_y ≥ max(riseShare · (-d_y), riseMin)
-fresnel      F = f0 + (1 - f0)(1 - max(-n·d, 0.001))^5
+fresnel      F = exact dielectric reflectance of f0 (s and p polarisations averaged, `luxViewFresnel`), cosine ≥ 0.001;
+             Schlick's f0 + (1 - f0)(1 - cos)^5 is 6 to 10 % high at grazing views and was replaced
 sky          lerp(traced, sky_prefiltered(r), u)      only for a reflection that reached the sky
 mix          F · reflection + (1 - F) · transmitted
 medium       T(d) L + (σ_s / σ_t)(1 - T(d)) J,  J = deep σ_t / σ_s,  J(depth) = J T(depth)

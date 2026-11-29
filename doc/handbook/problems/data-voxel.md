@@ -77,8 +77,8 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Mathematics:** `value = (-1)^s * (frac + 2^23) * 2^(e - 150)` for a normal number (`e` the 8-bit exponent), `frac * 2^-149` for a subnormal; all steps are exact in `f64`, so the narrowing to `f32` is exact. `bitsOf` finds `e` with `2^e <= |x| < 2^(e+1)` by stepping, then `frac = (|x| / 2^e - 1) * 2^23`.
 - **Instructions:** `pow2` by square-and-multiply on `f64`; `isFinite` tests the exponent field `== 255`; infinities and NaNs read as 0.
 - **Cost:** `toF32` O(log |e|) (about 5 squarings); `bitsOf` O(|e|) loop iterations each calling `pow2` (near 1.0 it is 0-2 iterations; a value near `2^-17` takes about 17). No measured figure.
-- **Why this and not another:** the header says "Axle has no reinterpreting cast" (see Doubts: `NbtReader.readFloat` uses one).
-- **Where:** `src/data/model/ieee.axle:25`, `:44`, `:49`, `:68`.
+- **Why this and not another:** safe Axle has no reinterpreting cast, as the header says (the NBT reader uses an `unsafe` one; see Doubts 1).
+- **Where:** `src/data/model/ieee.axle:26`, `:45`, `:50`, `:69`.
 - **Docs:** MISSING.
 
 ### D-08. I want to read or write a part of a big file without loading it
@@ -1016,12 +1016,12 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 
 ## Doubts
 
-1. `src/data/model/ieee.axle:3-5` says "Axle has no reinterpreting cast", but `src/data/serial/nbt_reader.axle:425-440` (`readFloat`, `readDouble`) reinterprets bits with an `unsafe` pointer cast. One of the two is stale or the second path was added later; `Ieee::bitsOf` also costs a loop of `pow2` calls per value (`ieee.axle:68-93`) where a cast would be O(1).
-2. `src/voxel/light/flood.axle:431-433` describes leaving "the cells in `touched`, the lengths in `reached` and the shares in `through`"; no `reached` or `through` field exists (the path state is in the packed `path` plane).
-3. `src/voxel/world/region.axle:71` and `:138` use the bit-at-a-time `Inflater` (D-09) for every chunk read, although `FastInflater` exists and `doc/handbook/history/core-review.md:285-291` already names this site as pending migration.
+1. Resolved in the comment: `src/data/model/ieee.axle:3-5` now says safe Axle has no reinterpreting cast and that the NBT reader's `unsafe` pointer cast (`src/data/serial/nbt_reader.axle:425-440`, `readFloat`, `readDouble`) is the exception. `Ieee::bitsOf` also costs a loop of `pow2` calls per value (`ieee.axle:69-94`) where a cast would be O(1).
+2. Resolved in the comment: `src/voxel/light/flood.axle:431-433` named `reached` and `through`, which do not exist; it now says the cells are left in `touched` and each cell's length and share are in the packed `path` plane (`pathLen`, `pathMult`).
+3. `src/voxel/world/region.axle:71` and `:141` use the bit-at-a-time `Inflater` (D-09) for every chunk read, although `FastInflater` exists and `doc/handbook/history/core-review.md:285-291` already names this site as pending migration.
 4. `src/voxel/light/grid.axle:170-198`: a cell id is `slot * 4096 + local` in an `i32` (so at most 524 288 slots) while the chunk key allows 21 bits per axis; `ensureChunk` does not guard the slot count, so a grid past 2^31 cells would wrap silently.
-5. `src/voxel/world/world.axle:281-308` (`applyRegion`) re-reads loaded chunks from a region and marks them edited, but records no journal entry, so `VoxLightBridge::sync` (`bridge.axle:165-188`) never sees those changes in the light (the mesh is marked dirty by `restore`, `chunk.axle:439`).
-6. `src/voxel/world/region.axle:132-147` (`VoxRegion::read`) appends to `out` (`pushRange`) without clearing it, unlike the other readers that "replace" the output; callers must pass an empty buffer (`world.axle:287` does).
+5. A code bug, reported in the final report (not a comment): `src/voxel/world/world.axle:281-308` (`applyRegion`) re-decodes loaded chunks from a region and marks them edited, but records no journal entry, so `VoxLightBridge::sync` (`bridge.axle:165-188`) does not see those changes unless a rebuild happens for another reason (the mesh is marked dirty by `restore`, `chunk.axle:439`).
+6. Resolved in the comment: `src/voxel/world/region.axle:135-150` (`VoxRegion::read`) appends to `out` (`pushRange`) and does not clear it; the doc comment now says so. Callers must pass an empty buffer (`world.axle:287` does).
 7. `src/data/image/inflate_fast.axle:389-433`: `construct` rejects only an over-subscribed code; an incomplete code (which `Inflater` refuses unless it has a single symbol, `inflate.axle:438-449`) is accepted and fails only when an unassigned bit pattern is met. The two inflaters therefore disagree on some invalid streams.
 8. `src/data/archive/zip_reader.axle:128` refuses an archive whose directory says 65 535 entries as zip64, although 65 535 is a legal non-zip64 count; conservative, but a valid archive of exactly that size is refused.
 9. `src/data/vfs/vfs_archive.axle:177-179`: `remove` drops only the index entry; the bytes stay in `files` (and `put` always appends), so an archive that is written and removed repeatedly grows until it is freed.
@@ -1029,7 +1029,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 11. `src/voxel/world/terrain.axle:299-330` computes the temperature and humidity noises before the early returns for Ocean, Mountain and Beach, and `columnsOf` is recomputed by each of the 8 vertical chunks of a column (D-73): redundant work, not a wrong result.
 12. `src/data/bytes.axle:224-231` (`grow`) copies byte by byte in a scalar loop although `bytesCopy` exists in the same file; `adler32` (`:265`) takes two `%` per byte without deferring the reduction. Both are unmeasured and could matter for large buffers (UNVERIFIED).
 13. `doc/spec/lighting-math.md:30` documents a finite-range window `sat(1 - (d/R)^4)^2` "off by default for voxel flood calibration"; the voxel curve uses a different window (`curve.axle:8-9`). The document does not say which window the flood uses.
-14. `src/voxel/world/codec.axle:3-4` says "a uniform chunk is five bytes"; by the layout in the same comment and by `decode` (`:46`, `5 + 4 * count + packedLen`) a uniform chunk is 9 bytes (5-byte head + one 4-byte entry).
+14. Resolved in the comment: `src/voxel/world/codec.axle:3-4` said a uniform chunk is five bytes; by the layout and by `decode` (`:46`, `5 + 4 * count + packedLen`) it is 9 bytes (5-byte head + one 4-byte entry). The comment now says nine.
 15. The memory comment `src/voxel/light/world.axle:190-191` ("eight planes ... 315 MB for 9.8 million cells") equals `32 * 9.8e6 = 313.6 MB`, so it is consistent within rounding; the eight planes are red, green, blue, skySeed, path, stamp, emitters, passMasks (`flood.axle:150-155`), not the grid (1 further byte per cell).
 
 ## Summary

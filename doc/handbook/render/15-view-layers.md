@@ -95,9 +95,10 @@ particles bit for bit (checked over 300 ticks).
 
 **Drawing** (`LumenFrame.splat` in dusk): after the resolve and the shafts, into the picture the display reads. Without the upscaler that
 picture is the frame's own and is rebuilt every frame, so sprites never smear. With it the picture is the upscaler's output,
-which becomes the history at `swap` (handbook 3.16): the sprites reach the history, and the next frame's neighbourhood
-clamp bounds the trail they leave. Bloom takes the bright ones. A
-sprite is a 4 × 4 diamond of texels (whole in the middle, half on the rim), hidden where the pixel's surface is nearer.
+which becomes the history at `swap` (handbook 3.16); the sprites are written down (`LuxSpriteUndo`) and given back by
+`unsplat` before the next frame reads that history, so they never reach it and leave no trail. Bloom takes the bright
+ones. A sprite is a 4 × 4 diamond of texels (whole in the middle, half on the rim), hidden where the pixel's surface is
+nearer.
 
 ## 4. Algorithm
 

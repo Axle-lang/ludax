@@ -1,6 +1,6 @@
 # `src/data`
 
-Layer 2. Virtual file system, asset database, importers (glTF, `.bbmodel`, images, audio), serialisation (NBT, name tables), codecs (LZ4, inflate/deflate), sector region files, zip archives, random-access files.
+Layer 2. Virtual file system, asset database, importers (glTF, `.bbmodel`, images, audio), serialisation (NBT, name tables), codecs (LZ4, inflate/deflate), sector region files, zip archives, whole-file reads and writes (`files.axle`).
 
 40 files in 10 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
 

@@ -152,6 +152,6 @@ the cubes stop at the faces of a section and most open water lies near one.
 ## 8. Source
 
 `games/blockland/src/app/mc_worker.axle` (`water`, `fromBelow`, `wet`, `wetUnder`, `settle`, `fogUnder`, `reach`),
-`mc_frame.axle` (`fill`, `waterBlend`, `sharedLight`), `render/render_trace.axle` (the fluid branch of `trace`,
+`mc_frame.axle` (`fill`, `waterBlend`; the sharing is `LumenSparse.blendNear`), `render/render_trace.axle` (the fluid branch of `trace`,
 `hitFluid`), `render/render_view.axle` (`fillCache`, `cubeSide`), `src/render/pathlight/pathlight_sky.axle`
 (`mirrored`).

@@ -36,11 +36,12 @@ What it cannot do (and Ludax must):
 2. **Direct and indirect stay separate** until the final sum (voxel's best idea), and *each light's* contribution is
    kept separable so it can be explained (§9).
 3. **One shading function.** BRDF, attenuation, tone map exist once. They are written in a restricted Axle subset
-   (pure functions over `f32`/`Vec3`, no allocation) and compiled to GLSL by `tools/axle2glsl` — parity by
-   construction, never "line for line". Fallback if the transpiler proves too costly: GLSL is the source and a CPU
-   mirror is checked against golden vectors on real hardware.
-4. **Every approximation has a reference.** A CPU path tracer (`render/ref`) renders the same `LightingScene`; fast
-   paths are tested against it with stated error bounds.
+   (pure functions over `f32`/`Vec3`, no allocation) and, planned, compiled to GLSL by `tools/axle2glsl` (not in the
+   repository yet) — parity by construction, never "line for line". Fallback if the transpiler proves too costly: GLSL
+   is the source and a CPU mirror is checked against golden vectors on real hardware.
+4. **Every approximation has a reference.** Planned: a CPU path tracer (`render/ref`) renders the same `LightingScene`;
+   fast paths are tested against it with stated error bounds. Today the reference is the CPU backend's own picture,
+   and `LightingScene` is not a type in the code.
 5. **Lighting is data.** A `LightingScene` (lights, probes, volumes, environment, settings) is extracted from the
    world each frame; the renderer is a function of it. No light state hides in a renderer.
 6. **Deterministic.** The same scene, seed and settings give the same pixels on the CPU backend, bit for bit.
@@ -49,17 +50,19 @@ What it cannot do (and Ludax must):
 
 - Radiance in linear sRGB primaries, `1.0` = diffuse white lit by the reference sun (illuminance 100 000 lux →
   scene value π·k; the constant lives in `LightUnits` and is the *only* place the scale is defined).
-- **Exposure** is explicit (EV100, manual or auto from a luminance histogram); tone map = filmic curve with a
-  documented knee; debug view `NoTonemap` shows raw HDR.
-- Light types (`LightKind`, an enum matched exhaustively):
+- **Exposure** is explicit (EV100, `LightUnits`), manual or auto (the post's log-mean meter, `pathlight_post.axle`,
+  not a histogram); tone map = filmic curve with a documented knee (`light_color.axle`). A `NoTonemap` debug view is
+  planned; there is no such view in the code.
+- Light types (`LightKind`, an enum matched exhaustively, `light_source.axle`):
   `Directional` (angular diameter ⇒ penumbra), `Point` (radius ⇒ no singularity, inverse-square with a smooth
-  window to a finite range), `Spot` (inner/outer cone, smooth), `Area` (sphere/disc/rect, later via LTC),
-  `Emissive` (a mesh/voxel face that emits), `Sky` (analytic atmosphere → SH9 irradiance + prefiltered specular).
+  window to a finite range), `Spot` (inner/outer cone, smooth), `Emissive` (a small one-sided disc: a lit window, a
+  screen, an emissive voxel face). Not implemented: `Area` (rect/disc, via LTC). The sky is not a light kind: the
+  analytic atmosphere (`light_sky.axle`) is baked into SH9 irradiance, and the sun and the moon are directional lights.
 - Per light: colour, intensity (lux / candela / lumens converted at the API edge), range, **shadow mode**, **layer
   mask**, **include/exclude lists**, `static`/`dynamic`.
 
 *Proved by:* inverse-square law (distance ×2 ⇒ ¼), cosine law, window reaches exactly 0 at range, spot cone
-monotone, unit-conversion round trips.
+monotone, unit-conversion round trips (`doc/spec/lighting-math.md` §§2, 9 for the formulas and their checks).
 
 ## 3. Materials
 
@@ -70,13 +73,14 @@ diffuse/specular. Extensions added behind flags: clearcoat, transmission/glass t
 so a voxel block next to a glTF prop is lit by the same sun with the same colour.
 
 *Proved by:* **white-furnace** (albedo 1, any roughness, uniform environment ⇒ pixel = environment, within ε);
-BRDF energy ≤ 1 by Monte Carlo integration; reciprocity; Fresnel → 1 at grazing.
+BRDF energy ≤ 1 by deterministic quadrature (`light_dfg.axle`, not Monte Carlo); reciprocity; Fresnel → 1 at grazing.
 
 ## 4. Shadows
 
-Per-light `ShadowMode`: `None`, `Baked` (voxel ray visibility / lightmap), `Map` (cascaded for sun, atlas tiles for
-spot, cube for point), `Ray` (CPU reference, voxel DDA), plus optional `Contact` screen-space. Soft edges from the
-light's physical size (PCSS-style on maps, disc sampling on rays). The bias policy is one function with a test,
+Per-light `LightShadowMode` (`light_source.axle`): `None`, `Baked` (voxel ray visibility / lightmap), `Map` (planned:
+cascades for the sun, atlas tiles for spots, cubes for points), `Ray` (CPU reference, voxel DDA). Planned: a `Contact`
+screen-space mode and soft edges from the light's physical size (PCSS-style on maps, disc sampling on rays). The CPU
+backend's rays are hard: one ray to the light's centre (`doc/spec/rendering.md`). The bias policy is one function with a test,
 not tuned constants scattered in shaders. Dynamic objects **cast** onto voxel terrain (the map path) and
 **receive** the baked field (§6) — voxel's one-way entity sampling becomes two-way.
 
@@ -97,6 +101,9 @@ contact edge, no acne on a flat plane at grazing angle), penumbra width = analyt
 *Proved by:* each layer renders alone in a debug view; flood invariants (monotone decay, remove-then-add is the
 identity, no light through opaque cells); probe irradiance at a point equals a brute-force hemisphere integral.
 
+*Status:* layers 1 (the SH9 sky, `light_sh.axle`) and 2 (the voxel flood, `src/voxel/light/flood.axle`) have code;
+probes (4), lightmaps (5), screen-space (6) and reflection probes (7) have none in `src/render`.
+
 ## 6. How voxel drives the lighting (the integration contract)
 
 Voxel does not own a lighting engine; it **supplies fields** to Ludax's:
@@ -107,6 +114,7 @@ trait LightField     { blockLight(cell) : Vec3;  skyAccess(cell) : f32;  sunVisi
                        bounceTint(cell) : Vec3 }       // sampled at face corners or at any world point (trilinear)
 ```
 
+- *Status:* planned. Neither trait exists in the code; the shading takes concrete values (`light_shade.axle`).
 - The **voxel module implements them** over its chunk ring; Ludax's `render/light` calls them. Nothing in
   `src/render` imports `src/voxel` (the layer lint enforces it); the voxel module registers its providers.
 - Lamps/torches are **ECS entities** with a `LightSource` component: the same component feeds the flood (static,
@@ -124,12 +132,12 @@ grading LUT, optional TAA. All through one `PostChain` that records its passes (
 
 ## 8. Backends
 
-- **Reference (CPU, deterministic)**: rasteriser + `PathTracer` sharing the lighting library. Source of truth for
-  tests and golden images. Slow, and it is the oracle.
-- **Software fast**: smalt's `SoftDevice` can't do this (one directional light, Blinn-Phong): Ludax brings its own
-  tile rasteriser using the same library.
-- **Vulkan** (via smalt 0.2): clustered forward, shadow atlas, post chain. Needs upstream: offscreen colour/depth
-  targets, depth sampling, larger uniform/storage buffers, instancing. This is the critical path.
+- **Reference (CPU, deterministic)**: the tile rasteriser of `src/render/cpu` sharing the lighting library, with hard
+  shadow rays; it is the oracle for tests. A path-tracer reference is planned and not in the code.
+- **Software fast**: smalt's `SoftDevice` can't do this (one directional light, Blinn-Phong): the same tile rasteriser
+  serves as the software backend.
+- **Vulkan** (via smalt 0.2): planned, not in the code. Clustered forward, shadow atlas, post chain. Needs upstream:
+  offscreen colour/depth targets, depth sampling, larger uniform/storage buffers, instancing. This is the critical path.
 
 ## 9. Observability (a requirement, not a debug extra)
 
@@ -141,6 +149,8 @@ grading LUT, optional TAA. All through one `PostChain` that records its passes (
 - Debug views: normals, albedo, roughness/metal, direct only / indirect only / per light, AO, shadow cascade index,
   light count per tile, overdraw, flood levels, probe cells, NoTonemap.
 - Rays: draw the shadow ray for a pixel and what it hit.
+- *Status:* `LightExplain` and `CpuExplain` exist (`light_explain.axle`, `cpu_explain.axle`); the views, the
+  highlights and the drawn rays above are planned.
 - Per pass: CPU time, GPU time, draw calls, triangles, lights, shadow-map texels; the textures, materials and
   shaders each pass used (render graph records them).
 

@@ -1043,7 +1043,7 @@ Mechanisms with a formula or a rule in the code and no, or only a passing, sente
 | Sky baker thread protocol (L-20) | `src/render/pathlight/pathlight_sky.axle:172-301` | the gate's states, who writes what when, the memory-ordering argument, why `stop` waits |
 | Caustic pattern (L-29) | `src/render/pathlight/pathlight_shade.axle:71-97` | the function, its constants and why it is a two-train sine pattern; handbook 14 §3.8 only names `caustic(x, z, t)` |
 | Cost meter of the governor (L-52) | `src/render/lux/graph/lux_budget.axle:33,61-69` | the running mean of weight 1/8 and what it feeds |
-| Compile complexity of the lux graph (L-49) | `src/render/lux/graph/lux_graph.axle:225-313` | an honest bound (the file says "quadratic in the edges", handbook 12 says `O(L^2 E)`; the loop nest is higher) |
+| Compile complexity of the lux graph (L-49) | `src/render/lux/graph/lux_graph.axle:225-313` | an honest bound (the file and handbook 12 now both say `O(L^3 E^2)` worst case, from the fixed point `findLive` -> `feedsLiveLayer` -> `layerReads`) |
 | YCoCg history clip (L-82) | `src/render/lux/temporal/lux_clip.axle:1-124` | its law (reach along the line to the mean), and that the upscaler does not call it (only handbook 13 §3.6 mentions the withdrawn use) |
 | Hash primes and quality (L-40) | `src/render/pathlight/pathlight_noise.axle:10-33`, `src/core/field/lux_noise.axle:20-29` | why these constants and the statistical quality of the 24 bits; handbook 02 §2.1 gives the policy only |
 | Face cache slot hash and eviction (L-33) | `src/render/pathlight/pathlight_facecache.axle:63-67` | the slot function (`(h * 40503) & mask`) and the expected collision rate; handbook 11 §4 was not read for it (`UNVERIFIED`) |
@@ -1055,7 +1055,11 @@ Mechanisms with a formula or a rule in the code and no, or only a passing, sente
 
 ## Doubts
 
-Comments or chapters that look stale, wrong or contradicting. Nothing here was changed.
+Comments or chapters that look stale, wrong or contradicting. Status after the reconciliation of 2026-11-26: items 1-6,
+8, 9, 10, 12-20 are settled (the chapter or the comment named in each was corrected). Still open: item 7 (the header of
+`src/render/lux/medium/lux_interface.axle` still says Schlick; that file belongs to another owner, so only its chapter,
+`17-media-and-interfaces.md` §3, was corrected), item 11 (`src/render/lux/fluid/lux_ocean.axle`, another owner's file),
+and item 21 (the world size is not in the code read; unverified).
 
 1. `doc/handbook/render/08-display.md` §3.1: "The game caps it at 4 so that night stays dark"; `pathlight_post.axle:48-49` bounds the exposure at `0.04..90` and the cap, if any, is in a program outside this zone (`UNVERIFIED`).
 2. `doc/handbook/render/08-display.md` §5 table ("Display 44 ms", compose and pack 39 ms with 3 `sqrt`) against ledger §5 row 4 (21 ms, no `sqrt`) and the code (`pathlight_post.axle:506-658`): the chapter's table describes an older step.

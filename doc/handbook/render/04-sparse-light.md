@@ -106,6 +106,10 @@ Renormalising by the weights present is what keeps an edge sharp: a sample on th
 
 ### 2.3 Kinship, when `M` is empty
 
+*Superseded.* The engine has no kinship test now (no `sid & 7` or distance rule in `src/render`): a pixel with no sample
+of its key within reach takes the caller's fallback (§1.0, §1.1). The rule below is the first one, kept for its
+reasoning.
+
 The pixel may lie on a plane none of its four samples hit (a single leaf, a stair's riser). Then it takes the light
 of the sample with the largest weight among those that
 
@@ -148,7 +152,7 @@ plain = worker.plain(eye, q)                             the primary ray only: a
 if open sky and the four samples are open sky:           (3.6 §3)
     L = bilinear(lightGrid) + bodies(q) * bilinear(veilGrid)
 elif plain:
-    E = sharedLight(four samples, sid, pos)              §2.2, then §2.3
+    E = blendNear(four samples, key, pos, reach)         §2.2, the key and reach of §1.1 (§2.3 is superseded)
     if E exists:  L = E * alb
     else:         L = full shade from the hit already found
 else:                                                    water, a glowing block, a mirror, the sky beside something
@@ -195,5 +199,5 @@ s = 4, f = 0.25:   P * (22 + 148) = 157 ms         measured 166 ms at the horizo
 
 ## 7. Source
 
-`games/blockland/src/app/mc_frame.axle` (`trace`, `fill`, `sharedLight`, `kin`, `mcfSimilar`),
+`games/blockland/src/app/mc_frame.axle` (`trace`, `fill`; the sharing is `LumenSparse.blendNear`),
 `mc_worker.axle` (`plain`, `finish`, `settle`, `wet`, `skyFrom`).

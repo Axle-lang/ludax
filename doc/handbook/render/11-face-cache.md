@@ -123,7 +123,7 @@ average, against a full frame 8 times a second before (80 % of the pool with the
 | Miss | 9 shadings (or 1), once a face an epoch | — |
 | Publish | the new entries of 360 batches, serial | — |
 | Cache | — | 131 072 faces x 124 bytes = 16.3 MB |
-| Batches | — | 360 chunks x 256 faces x 124 bytes = 11.4 MB |
+| Batches | — | 360 chunks x 256 faces x 129 bytes (124 plus `pending`, 4 B, and `queued`, 1 B) = 11.9 MB |
 
 Measured on 12 workers, 1280 x 720, head turning (machine also running the game):
 

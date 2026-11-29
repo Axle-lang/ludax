@@ -119,7 +119,7 @@ Every frame:
 
 | Step | Cost |
 |---|---|
-| `compile` | `O(L^2 E)` for `L` layers and `E` edges; tens of layers, once |
+| `compile` | `O(L^3 E^2)` worst case for `L` layers and `E` edges (the live set is a fixed point: `findLive` -> `feedsLiveLayer` -> `layerReads`); tens of layers, once |
 | `plan` | `O(L + sum of feeds)` integer operations a frame |
 | `endFrame`, `swapIfDue` | `O(runs)`; a swap is two integer stores |
 | `LuxCache.carry` | `O(size)`, only for partial refreshes |
@@ -128,9 +128,9 @@ The SIMD lanes (`src/render/lux/simd/lux_simd.axle`), measured on 2026-11-23, on
 
 | Loop | Scalar | `f32x8` |
 |---|---|---|
-| exposure, 3x3 matrix, `x / (1 + x)`, planar buffers | 0.29 ns/px (vectorised by the compiler) | 0.29 ns/px |
+| exposure, 3x3 matrix, `x / (1 + x)`, planar buffers | 0.32 ns/px (vectorised by the compiler) | 0.32 ns/px |
 | the same, writing interleaved RGB | 1.31 ns/px (left scalar) | — |
-| Beer-Lambert fog, `light * e^(-k d)` | 13.2 to 14.0 ns/px with `lightExp` | 0.53 ns/px with `luxExpNeg8` |
+| Beer-Lambert fog, `light * e^(-k d)` | 14.0 ns/px with `lightExp` | 0.53 ns/px with `luxExpNeg8` |
 | `f32x8` with `.fma()` (F11) | — | 3.77 ns/px, 9 times slower than `*` and `+` |
 
 ## 6. Observations

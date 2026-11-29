@@ -13,7 +13,7 @@ graph_report 153, graph_types 196; `light/` light_brdf 170, light_color 102, lig
 light_material 120, light_math 165, light_quadrature 87, light_sh 223, light_shade 237, light_sky 449, light_source 196,
 light_units 119, light_vndf 71; `scene/` scene_assets 114, scene_camera 192, scene_extract 240, scene_frame 184, scene_light 153,
 scene_material 92, scene_mesh 170, scene_shapes 267; `texture/` texture 276. Not read (called from the zone): `core/math`
-(Mat3/Mat4, Frustum, Aabb, DQuat, trig `sin`/`cos`/`sqrt`), `data/bytes` (`Crc32`, `ByteBuf`), `core/jobs`, `core/profile`,
+(Mat3/Mat4, Frustum, Aabb, Quatd, trig `sin`/`cos`/`sqrt`), `data/bytes` (`Crc32`, `ByteBuf`), `core/jobs`, `core/profile`,
 `data/image`.
 
 Existing prose: `doc/spec/rendering.md` (94 lines: data flow, command stream table, graph rules, backend contract, one paragraph on the
@@ -448,7 +448,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 
 ### R-44. I want instances outside the camera's view dropped before they reach any backend
 - **Means:** the mesh's local AABB is transformed by the camera-relative model matrix and tested against the frustum built from the view-projection product; "wholly outside" instances are dropped and counted (`considered`, `rejected`). A dead entity, or an unknown mesh or material id, is skipped.
-- **Mathematics:** frustum planes from the view-projection matrix and the box-versus-planes test live in `core/math/frustum` and `core/math/geom` (not read: `UNVERIFIED`).
+- **Mathematics:** frustum planes from the view-projection matrix and the box-versus-planes test live in calx `Frustumf` and `Aabb3f` (not read: `UNVERIFIED`).
 - **Instructions:** one `Aabb::transformed` and one `testAabb` per instance.
 - **Cost:** O(M) per frame; the frustum is built once.
 - **Why this and not another:** not documented. No spatial index is used (RENDERING.md "Not done" lists "culling of lights"; ROADMAP.md:18 notes no BVH or octree for the world).
@@ -474,7 +474,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 - **Docs:** `doc/spec/rendering.md:30-31`.
 
 ### R-47. I want a camera that is placed in f64, looks along -Z and projects to Vulkan clip space
-- **Means:** `Camera`: position DVec3, rotation DQuat, perspective or orthographic; `lookAt` builds a basis and converts it to a quaternion; `viewProjection = projection * view`.
+- **Means:** `Camera`: position Vec3d, rotation Quatd, perspective or orthographic; `lookAt` builds a basis and converts it to a quaternion; `viewProjection = projection * view`.
 - **Mathematics:** forward = normalize(target - position); side = normalize(forward x up) (a perpendicular when the cross product vanishes); upward = side x forward; basis columns (side, upward, -forward) -> quaternion. Orthographic box: half height = orthoHeight / 2, half width = half height * aspect. The perspective and orthographic matrices are `Mat4::perspective/ortho` (not read: `UNVERIFIED`); the file states depth 0 near to 1 far and +Y down in NDC.
 - **Instructions:** all in f64 until `narrowMat4`.
 - **Cost:** O(1) per matrix; per frame once.
@@ -769,6 +769,11 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 | Procedural mesh counts and layouts | `scene/scene_shapes.axle` | nothing |
 
 ## Doubts
+
+Status after the reconciliation of 2026-11-26: items 1-11, 14, 15 and 16 are settled (the spec `doc/spec/lighting-math.md`,
+the handbook, or the stale comment in `src/render`, as each says); item 17 is harmless and kept. Still open: item 12 (the
+`lookAt` guard in `scene/scene_camera.axle` cannot be taken, since `normalizedOr` returns unit length: a code change, to
+be decided) and item 13 (the same constants in three files: a code change).
 
 - `light/light_sky.axle:15` says the view ray uses "a fixed Gauss-Legendre rule (32 nodes, cubic spacing)", but `LSKY_VIEW_SAMPLES` is 24 (`:68`) and the method doc says "order 24" (`:391`) and "16..48" (`:369`); 32 is not the default.
 - `light/light_irradiance.axle:55-71` documents `LightReason` as "Tested in this order" with the enum order None, Range, Mask, Excluded, Backface, Cone, Shadow; the code tests excluded, mask, range (`:224-236`), then cone, then backface (`:278-293`), and the doc of `lightIncidence` (`:245-249`) says "excluded, mask, range, cone, backface". The enum comment is stale (range, mask and excluded are in the wrong order and cone and backface are swapped).

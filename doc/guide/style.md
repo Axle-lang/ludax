@@ -28,7 +28,7 @@ contract — not the implementation. Where the contract has a trap, the doc stat
  * A vector shorter than `VEC_EPSILON` has no meaningful direction, and dividing by its length would trap.
  * It answers the zero vector, which every consumer treats as "no contribution".
  */
-pub fn normalized(self) : Vec3 {
+pub fn normalized(self) : Vec3f {
 ```
 
 A `pub` item with no doc is a review failure even when the name is obvious.
@@ -45,11 +45,11 @@ When the value is built inline and the call would nest two literals, bind it on 
 short:
 
 ```axle
-let ray : Ray = Ray::make(Vec3::make(ox, oy, oz), dir);
+let ray : Ray3f = Ray3f::make(Vec3f::make(ox, oy, oz), dir);
 let hit : LumenHit = scene.trace(ray, 60.0, true, 0);
 ```
 
-Prefer, in this order: an existing value type (`Vec2`, `Vec3`, `Ray`, `Rect`), a small `struct` of the values
+Prefer, in this order: an existing value type (`Vec2f`, `Vec3f`, `Ray3f`, `Rect`), a small `struct` of the values
 that belong together, an `enum` when the argument chooses behaviour, and only then positional numbers.
 
 ## No out-parameters

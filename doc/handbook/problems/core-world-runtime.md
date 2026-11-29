@@ -91,6 +91,11 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 
 ## Vectors
 
+> **Moved to calx.** The ludax files named in the `Where` lines of C-09 to C-26 (`vec2/3/4`, `mat3/4`, `quat`, `transform`, `geom`, `frustum`,
+> `dvec*`, `dmat*`, `dquat`, `dtransform`, `dgeom`, `gen_math_f64.sh`) were removed in favour of calx (`vendor/smalt/vendor/calx/src/core`,
+> `geometry/shape`); the line numbers are those of commit `aea3b79`. The mathematics and costs below still hold. What differs is in
+> `doc/guide/calx.md`, "Where calx's contract differs".
+
 ### C-09. I want dot, cross, length, distance and normalisation of 2/3/4-vectors
 - **Means:** value-type `struct`s (`Vec2`, `Vec3`, `Vec4`) with named methods; no operator overloading.
 - **Mathematics:** `a.b = sum a_i b_i = |a||b| cos(theta)`; `a x b = (ay bz - az by, az bx - ax bz, ax by - ay bx)` (right-handed, length = parallelogram area); `Vec2.cross` is the scalar z-component; `normalized = v * (1 / sqrt(|v|^2))`. `lengthSquared`/`distanceSquared` avoid the root for comparisons. A vector with squared length not above `V3_TINY = 1e-20` has no direction: `normalized` returns zero, `normalizedOr(fallback)` returns the fallback.
@@ -191,7 +196,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** 2 normalisations (2 sqrt, 2 reciprocals), 2 crosses, 3 dots.
 - **Cost:** O(1).
 - **Why this and not another:** not documented; the degenerate fallbacks avoid NaNs.
-- **Where:** `src/core/math/mat4.axle:237-266`.
+- **Where:** `src/core/math/mat4.axle:238-267`.
 - **Docs:** MISSING.
 
 ### C-20. I want the determinant and general inverse of a 4x4 (projection matrices, picking)
@@ -200,7 +205,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** 12 two-term minors (24 multiplies), 6 for the determinant, 48 multiplies for the entries plus 16 for the scale; one reciprocal. Derived by counting.
 - **Cost:** O(1). Roughly 94 multiplies in total (12 + 12 + 6 + 48 + 16, derived). The singular test is the absolute value `|det| > 1e-30` (see Doubts).
 - **Why this and not another:** `inverseAffine` (C-21) is the cheaper path for non-projection matrices (doc comment `mat4.axle:362`).
-- **Where:** `src/core/math/mat4.axle:338-399`.
+- **Where:** `src/core/math/mat4.axle:339-400`.
 - **Docs:** MISSING.
 
 ### C-21. I want to invert a rigid or affine transform cheaply
@@ -243,19 +248,18 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Means:** keep world positions in f64; subtract the camera in f64, then narrow to f32 ("camera-relative").
 - **Mathematics:** `p_local = float( p_world_f64 - camera_f64 )`. The comment gives the motivation: narrowing an absolute position directly "would lose centimetres at ten kilometres from the origin". `narrowQuat` renormalises; `widen*` is exact.
 - **Instructions:** three f64 subtractions and three narrowing conversions per vector.
-- **Cost:** O(1); an f64 `DVec3` is 24 bytes vs 12 (derived).
+- **Cost:** O(1); an f64 `Vec3d` is 24 bytes vs 12 (derived).
 - **Why this and not another:** the project rule "f32 on hot paths, f64 for positions in the world" (CLAUDE.md) and `terrain.axle` ("a position 100 km from the origin keeps its millimetres").
 - **Where:** `src/core/math/convert.axle:1-83`.
 - **Docs:** MISSING.
 
 ### C-26. I want the same vector/matrix/geometry library in f64 without maintaining two copies
-- **Means:** source-to-source generation: the f32 files are the source and `tools/gen_math_f64.sh` rewrites them to `d*.axle` (f32 -> f64, `T -> DT`, scalar functions to `D` twins, private constants prefixed).
+- **Means:** calx has both: `Vec3f` / `Vec3d`, `Mat4f` / `Mat4d`, `Quatf` / `Quatd`, `Aabb3f` / `Aabb3d` and so on, written once each. The generator `tools/gen_math_f64.sh` and its `d*.axle` outputs are gone.
 - **Mathematics:** none: plain arithmetic.
-- **Instructions:** n/a (a build-time script). Modules: vec2, vec3, vec4, mat3, mat4, quat, transform, geom, intersect (`gen_math_f64.sh:13`).
-- **Cost:** none at run time. `frustum`, `trig`, `scalar` and `convert` are not generated (UNVERIFIED for scalar/trig: they hold their own f64 versions).
-- **Why this and not another:** the script header: Axle "has no generics over number types".
-- **Where:** `tools/gen_math_f64.sh:1-20`; outputs `src/core/math/dvec2.axle` ... `dintersect.axle`.
-- **Docs:** CLAUDE.md and `doc/guide/architecture.md` mention the rule; the mechanism chapter is MISSING.
+- **Cost:** none at run time. `scalar`, `trig` and `convert` stay in ludax, with their own f64 twins.
+- **Why this and not another:** Axle has no generics over number types; calx is the one place the pair is kept in step.
+- **Where:** `vendor/smalt/vendor/calx/src/core/vector`, `core/matrix`, `core/rotation`, `core/transform`, `geometry/shape`.
+- **Docs:** `doc/guide/calx.md`.
 
 ---
 
@@ -950,14 +954,14 @@ Nothing of this zone is covered by a dedicated handbook chapter except the job p
 
 ## Doubts
 
-1. **A hash seed that is not what its comment says.** `src/runtime/input_state.axle:32-33` says the seed `1469598103934665603` is "the FNV-1a 64-bit offset basis", and `src/openworld/mission_book.axle:38-39` calls its seed an FNV-1a fingerprint start. The real basis is `14695981039346656037` (`0xcbf29ce484222325`), which is `-3750763034362895579` as the signed constant in `src/core/id/hash.axle:10`. The seed in the two files has 19 digits: it is the real one with its last digit dropped. It only seeds a fold of `hashCombine`, so nothing breaks, but the comment is wrong, and changing the constant would change saved fingerprints (`MissionBook.fingerprint`) and input hashes.
-2. **`Scene.find` after the newest same-name entity dies.** `src/world/scene.axle:10-11` (header) and `:105` say `find` answers "the most recently created living entity of that name". `add` overwrites the name entry (`:81`) and `forgetName` removes it when the entity goes (`:145-147`); an older living entity with the same name is not restored, so `find` then answers the none id.
-3. **Profiler reads the clock when disabled.** `src/core/profile/profiler.axle:14-15` says that with the profiler disabled "no clock is read", but `beginFrame` and `endFrame` call `nowNanos()` unconditionally (`:106-108`, `:180-182`) before checking the flag. `src/runtime/game_loop.axle:7-8` ("only the optional profiler reads real time") is still true in effect (no simulation reads it), but one clock read a frame happens with profiling off.
+1. **A hash seed that is not what its comment said (resolved in the comments).** The seed `1469598103934665603` was called "the FNV-1a 64-bit offset basis" at `src/runtime/input_state.axle:32-33` and an FNV-1a start at `src/openworld/mission_book.axle:38-39`; both comments now say it is the basis with its last digit dropped. The real basis is `14695981039346656037` (`0xcbf29ce484222325`), which is `-3750763034362895579` as the signed constant in `src/core/id/hash.axle:10`. The seed in the two files has 19 digits: it is the real one with its last digit dropped. It only seeds a fold of `hashCombine`, so nothing breaks; the constant is kept, because changing it would change saved fingerprints (`MissionBook.fingerprint`) and input hashes.
+2. **`Scene.find` after the newest same-name entity dies (a code bug, not a comment: the doc contract is kept, the behaviour is not).** `src/world/scene.axle:10-11` (header) and `:105` say `find` answers "the most recently created living entity of that name". `add` overwrites the name entry (`:81`) and `forgetName` removes it when the entity goes (`:145-147`); an older living entity with the same name is not restored, so `find` then answers the none id.
+3. **Profiler reads the clock when disabled (resolved in the comment).** `src/core/profile/profiler.axle:14-15` now says a scope reads no clock when the profiler is off, and that `beginFrame` and `endFrame` read the clock once each regardless (they call `nowNanos()` before the flag is checked, `:106-108`, `:180-182`). `src/runtime/game_loop.axle:7-8` ("only the optional profiler reads real time") is still true in effect (no simulation reads it).
 4. **Unguarded divisions despite the "every divide is guarded" rule.** `VehicleParams.torqueAt` divides by `peakRpm - idleRpm` and `redlineRpm - peakRpm` (`src/openworld/vehicle_params.axle:202-213`); equal values trap. `VehicleModel.turning` divides by `cosD(angle)` (`vehicle_model.axle:520-548`), which is zero at `maxSteer = pi/2`. `VehicleModel.loads` divides by `h` (`:333-355`), guarded only by the `dt <= 0` test in `step` (`:275-282`). `Mat4.perspective` and the other constructors are guarded; these are not.
-5. **Singular tests are absolute, not relative.** `Mat4.inverse` treats `|det| <= 1e-30` as singular (`mat4.axle:28-29`, `:378`); `Mat3` the same (`mat3.axle:10-11`). A uniform scale of `1e-8` has a 4x4 determinant of `1e-32` and would be treated as non-invertible (derived). The vector guard `V3_TINY = 1e-20` is on a squared length, so vectors shorter than `1e-10` normalise to zero.
-6. **`SpatialGrid.query` clears a map every call.** `spatial.axle:145` calls `seen.clear()`, and `Map.clear` walks `used` entries and the whole probe table (`map.axle:147-155`); the table only ever grows, so after one very large query every later query pays for it. Also the comment at `spatial.axle:42` ("wider than this many cells") disagrees with the test `span >= 12`, where `span = x1 - x0` is the width minus one cell (`:105`): a box 12 cells wide is already "big". Cell keys alias beyond about +-1,048,576 cells (`:49-53`).
+5. **Singular tests are absolute, not relative.** `Mat4.inverse` treats `|det| <= 1e-30` as singular (`mat4.axle:30`, `:379`); `Mat3` the same (`mat3.axle:11-12`). A uniform scale of `1e-8` has a 4x4 determinant of `1e-32` and would be treated as non-invertible (derived). The vector guard `V3_TINY = 1e-20` is on a squared length, so vectors shorter than `1e-10` normalise to zero.
+6. **`SpatialGrid.query` clears a map every call (resolved: it does not).** Each query takes a stamp of its own and writes it beside the entities it meets (`beginQuery` at `spatial.axle:134`, `firstSight` at `:143-149`); `seen.clear()` runs only when the stamps run out (`:136`). The comment at `spatial.axle:42` said "wider than this many cells" while the test is `span >= 12`, where `span = x1 - x0` is the last cell minus the first (`:27`, `cellsOf` at `:200`): a box 13 cells across is the first "big" one. The comment now says so. Cell keys alias beyond about +-1,048,576 cells (`:50-54`).
 7. **Streamer despawn is quadratic in members.** `streamer.axle:252-264` scans every member for each released cell and then sweeps all members; releasing `k` cells costs O(k x members). `activeKeyAt` (`:284-295`) is O(active).
-8. **Scheduler failure message.** `scheduler.axle:123-126` says after a failed `resolve` "the old order (if any) stays", but `resolved` was cleared by `add`/`before` (`:87`, `:115`), so `run` returns false while `orderAt` still returns the stale order.
+8. **Scheduler failure message (resolved in the comment).** After a failed `resolve`, `orderAt` still answers the previous order, while `run` returns false, because `resolved` was cleared by `add`/`before` (`:87`, `:115`). `scheduler.axle:123-126` now says exactly that.
 9. **`settings_text` and `mission_text` read quadratically.** Both call `TextScan.lineAt(text, n)` per line (`settings_text.axle:56`, `mission_text.axle:380`), and `lineAt` scans from the start (`text.axle:139-153`). Harmless for small files.
 10. **Exponent overflow in the number parser.** `TextScan.readExponent` accumulates `e = e * 10 + digit` in an `i32` with no limit (`text.axle:356-378`); a long exponent wraps. Also `toDecimal` is exact only for up to 15 significant digits (its own doc comment, `:304-307`).
 11. **Stale statements in `doc/handbook/history/core-review.md`.** Lines 191-195 describe `PackedCells.get/set` as three divisions with a reciprocal exact "for `i < 4096`"; the code now has `PackedLayout` exact below `2^26` (`packed_cells.axle:15-19`) and the measured table at `doc/handbook/history/core-review.md:300` shows it. Line 241 says `Arena` is used only by its test: still true (a search finds it only in `src/core/mem`, `src/lib.axle` and `tests/src/mem.axle`), so the recommendation to delete it is open.
