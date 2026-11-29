@@ -1,0 +1,425 @@
+// audit_fixes — one check for each defect that reading the code against its documentation turned up: a name that fell
+// out of the scene's map, divisions that trap, a decoder more lenient than its twin, a bank read out of range, a texture
+// that dropped its last column, a rotation that went the long way round.
+//
+// A check that divides by zero or reads out of range cannot fail politely: the program aborts. The suite is the last to
+// run so that every other suite has reported by then.
+
+use calx::{PureTrig64, Quatf, Vec3f, Vec4f};
+use ludax::{
+    AudioMath, ByteBuf, Checks, EntityId, FastInflater, GroundHeight, Ieee, Image, Inflater,
+    LIGHT_TONE_KNEE, PalettedPool, PngCodec, QuatTrack, Scene, ShapeBank, Texture, TextureWrap,
+    TrackInterpolation, Vec, VehicleInput, VehicleModel, VehicleParams, VehicleState,
+    VoxLightBridge, VoxRegion, VoxWorld, VW_STONE, acosD, lightToneMap
+};
+
+/** Checks the repaired defects. */
+pub class AuditFixesSuite {
+    /** Runs every check of the suite. */
+    pub static fn run(mut c : Checks) : void {
+        auditSceneNames(c);
+        auditFastInflateIncomplete(c);
+        auditTextureOddLevel(c);
+        auditQuatShortestArc(c);
+        auditShapeBankRange(c);
+        auditEngineTorque(c);
+        auditVehicleTurning(c);
+        auditVehicleDivisors(c);
+        auditAtan2Nan(c);
+        auditPngChunkLength(c);
+        auditIeeeInfinity(c);
+        auditAudioLnInfinity(c);
+        auditPalettedWidth(c);
+        auditToneMapInfinity(c);
+        auditRegionJournal(c);
+        auditBridgeSwap(c);
+    }
+}
+
+// --- Scene.find ------------------------------------------------------------------------------------------------------
+
+// `find` answers the most recently created living entity of a name: when the newest dies, the one before it answers.
+fn auditSceneNames(mut c : Checks) : void {
+    let scene : Scene = new Scene();
+    let first : EntityId = scene.add("buoy");
+    let second : EntityId = scene.add("buoy");
+    let third : EntityId = scene.add("buoy");
+    c.that("scene: the newest of three same-name entities answers", scene.find("buoy").same(third));
+    scene.destroy(third);
+    c.that(
+        "scene: ... and when it dies the one before it answers",
+        scene.find("buoy").same(second)
+    );
+    scene.destroy(first);
+    c.that("scene: ... an older one dying changes nothing", scene.find("buoy").same(second));
+    scene.destroy(second);
+    c.that("scene: ... and the last one dying leaves no answer", scene.find("buoy").isNone());
+}
+
+// --- FastInflater ----------------------------------------------------------------------------------------------------
+
+// Bits of a deflate stream: fields least significant bit first, Huffman codes most significant bit first.
+class AuditBits {
+    bits : Vec<i32>;
+
+    constructor() {
+        self.bits = new Vec<i32>();
+    }
+
+    pub(file) fn lsb(mut self, value : i32, n : i32) : void {
+        for (i of 0..n) {
+            self.bits.push((value >> i) & 1);
+        }
+    }
+
+    pub(file) fn huff(mut self, code : i32, n : i32) : void {
+        for (i of 0..n) {
+            self.bits.push((code >> (n - 1 - i)) & 1);
+        }
+    }
+
+    pub(file) fn pack(self, mut into : ByteBuf) : void {
+        let mut byte : i32 = 0;
+        let mut k : i32 = 0;
+        for (i of 0..self.bits.len()) {
+            byte = byte | (self.bits.get(i) << k);
+            k = k + 1;
+            if (k == 8) {
+                into.push(byte);
+                byte = 0;
+                k = 0;
+            }
+        }
+        if (k > 0) {
+            into.push(byte);
+        }
+    }
+}
+
+// A zlib stream of one dynamic block that holds nothing, with a literal/length code of two symbols: complete (both of
+// length 1) or incomplete (lengths 1 and 2, a quarter of the code space unused). Its distance code is one symbol of
+// length 1, which both decoders accept.
+fn auditStream(complete : bool) : ByteBuf {
+    let bits : AuditBits = new AuditBits();
+    bits.lsb(1, 1);
+    bits.lsb(2, 2);
+    bits.lsb(0, 5);
+    bits.lsb(0, 5);
+    bits.lsb(14, 4);
+    // The 18 code-length code lengths, in the order 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15: symbol 18 has length
+    // 1, symbol 0 length 2, symbols 1 and 2 length 3 (a complete code: 18 = 0, 0 = 10, 1 = 110, 2 = 111).
+    let lens : i32[] = [0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 3];
+    for (i of 0..18) {
+        bits.lsb(lens[i], 3);
+    }
+    if (complete) {
+        bits.huff(6, 3);
+    } else {
+        bits.huff(7, 3);
+    }
+    // 255 zero lengths: 138 and 117 of them, each a symbol 18 and seven bits for the count less 11.
+    bits.huff(0, 1);
+    bits.lsb(127, 7);
+    bits.huff(0, 1);
+    bits.lsb(106, 7);
+    // The length of symbol 256 (1), then the one distance code (length 1).
+    bits.huff(6, 3);
+    bits.huff(6, 3);
+    // The end of the block: symbol 256, which is the code 1 when the other symbol has length 1, else 0.
+    if (complete) {
+        bits.huff(1, 1);
+    } else {
+        bits.huff(0, 1);
+    }
+    let out : ByteBuf = new ByteBuf(64);
+    out.push(120);
+    out.push(1);
+    bits.pack(out);
+    out.pushBe32(1);
+    return out;
+}
+
+// The two decoders must agree on a code that does not fill its space: only a single symbol may leave room.
+fn auditFastInflateIncomplete(mut c : Checks) : void {
+    let good : ByteBuf = auditStream(true);
+    let slowOk : Inflater = new Inflater(1000);
+    let slowGood : bool = slowOk.zlib(good, 0, good.len());
+    let fastOk : FastInflater = new FastInflater(1 << 20);
+    let intoGood : ByteBuf = new ByteBuf(16);
+    let fastGood : bool = fastOk.zlib(good, 0, good.len(), intoGood);
+    c.that(
+        "inflate: a complete two-symbol code is accepted by the slow decoder (the control)",
+        slowGood
+    );
+    c.that("inflate: ... and by the fast one (the control)", fastGood);
+
+    let bad : ByteBuf = auditStream(false);
+    let slowBad : Inflater = new Inflater(1000);
+    let slowRefused : bool = !slowBad.zlib(bad, 0, bad.len());
+    let fastBad : FastInflater = new FastInflater(1 << 20);
+    let intoBad : ByteBuf = new ByteBuf(16);
+    let fastRefused : bool = !fastBad.zlib(bad, 0, bad.len(), intoBad);
+    c.that("inflate: an incomplete two-symbol code is refused by the slow decoder", slowRefused);
+    c.that("inflate: ... and by the fast one (it must refuse)", fastRefused);
+}
+
+// --- Texture ---------------------------------------------------------------------------------------------------------
+
+// A level built from a texture of odd width keeps its last column: five texels make three, the last one's pair repeating it.
+fn auditTextureOddLevel(mut c : Checks) : void {
+    let img : Image = new Image(5, 1);
+    img.fill(Image::pack(0, 0, 0, 255));
+    img.set(4, 0, Image::pack(255, 255, 255, 255));
+    let tex : Texture = new Texture(img, TextureWrap::Clamp);
+    c.sameInt("texture: five texels make a level three wide", tex.width(1), 3);
+    let last : Vec4f = tex.texel(1, 2, 0);
+    c.that(
+        "texture: ... whose last texel is the white one it was made from (${last.x})",
+        last.x > 0.9
+    );
+}
+
+// --- QuatTrack -------------------------------------------------------------------------------------------------------
+
+// A cubic track between two keys that are the same rotation with opposite signs goes the short way, as the linear one does.
+fn auditQuatShortestArc(mut c : Checks) : void {
+    let track : QuatTrack = new QuatTrack(TrackInterpolation::Cubic, 2);
+    let none : Quatf = Quatf { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
+    let half : f32 = 0.7071068;
+    let zero : f32 = 0.0;
+    // 90 degrees about z, and the same rotation written with every sign flipped.
+    track.setCubicKey(0, 0.0, none, Quatf::identity(), none);
+    track.setCubicKey(1, 1.0, none, Quatf { x: 0.0, y: 0.0, z: zero - half, w: zero - half }, none);
+    let mid : Quatf = track.sample(0.5);
+    // Halfway is 45 degrees about z: z = sin(22.5 degrees) = 0.3827, w = cos(22.5 degrees) = 0.9239.
+    c.near(
+        "quaternion track: the cubic midpoint of 0 and 90 degrees (the second key negated) is 45 degrees: z",
+        mid.z,
+        0.3827,
+        0.01
+    );
+    c.near("... w", mid.w, 0.9239, 0.01);
+}
+
+// --- ShapeBank -------------------------------------------------------------------------------------------------------
+
+// A block id outside the bank has no shape: it fills its cell and lets no diffuse light through, as `shaped` already says.
+fn auditShapeBankRange(mut c : Checks) : void {
+    let bank : ShapeBank = new ShapeBank(4);
+    c.near(
+        "shape bank: a block id below the table fills its cell",
+        bank.volumeOf(0 - 1),
+        1.0,
+        0.000001
+    );
+    c.near("... and one above it", bank.volumeOf(99), 1.0, 0.000001);
+    c.near(
+        "shape bank: ... lets no diffuse light through (below)",
+        bank.openOf(0 - 1),
+        0.0,
+        0.000001
+    );
+    c.near("... (above)", bank.openOf(99), 0.0, 0.000001);
+}
+
+// --- Vehicles --------------------------------------------------------------------------------------------------------
+
+class AuditGround : GroundHeight {
+    constructor() {}
+
+    /** A flat plain. */
+    pub fn heightAt(self, x : f64, z : f64) : f64 {
+        return 0.0;
+    }
+}
+
+// An engine whose torque curve has no ramp (the peak at idle) still answers: the ramp's length is held above zero.
+fn auditEngineTorque(mut c : Checks) : void {
+    let mut p : VehicleParams = VehicleParams::arcade();
+    p.peakRpm = p.idleRpm;
+    let t : f64 = p.torqueAt(p.idleRpm);
+    c.that(
+        "vehicle: an engine with its peak at idle makes finite torque at idle (${t})",
+        t == t && t > 0.0
+    );
+}
+
+// A car with no wheelbase, or no speed to scale its steering by, still steers: the divisors are held above zero.
+fn auditVehicleTurning(mut c : Checks) : void {
+    let g : AuditGround = new AuditGround();
+    let mut p : VehicleParams = VehicleParams::arcade();
+    p.wheelBase = 0.0;
+    p.steerSpeedRef = 0.0;
+    let mut s : VehicleState = VehicleModel::placeAtRest(p, 0.0, 0.0, 0.0, g);
+    s.vf = 10.0;
+    s.gear = 3;
+    let input : VehicleInput = VehicleInput {
+        throttle: 0.5,
+        brake: 0.0,
+        steer: 1.0,
+        reverse: false,
+        handbrake: false,
+    };
+    for (i of 0..30) {
+        s = VehicleModel::step(p, s, input, g, 0.016666666666666666);
+    }
+    c.that(
+        "vehicle: a car with no wheelbase and no steering speed reference steers without trapping (${s.x})",
+        s.x == s.x
+    );
+}
+
+// A public wheel radius or spring rate of zero is a bad setting, not a reason for the program to stop.
+fn auditVehicleDivisors(mut c : Checks) : void {
+    let g : AuditGround = new AuditGround();
+    let mut p : VehicleParams = VehicleParams::arcade();
+    p.wheelRadius = 0.0;
+    let rpm : f64 = p.rpmAt(1, 10.0);
+    let force : f64 = p.engineForce(1, 10.0);
+    c.that(
+        "vehicle: a wheel of radius 0 gives a finite rpm and force (${rpm}, ${force})",
+        rpm == rpm && force == force
+    );
+    let mut soft : VehicleParams = VehicleParams::arcade();
+    soft.springK = 0.0;
+    let s : VehicleState = VehicleModel::placeAtRest(soft, 0.0, 0.0, 0.0, g);
+    c.that("vehicle: a spring rate of 0 places the car at a finite height (${s.y})", s.y == s.y);
+}
+
+// --- Trigonometry ----------------------------------------------------------------------------------------------------
+
+// A NaN reaching acos or atan2 neither traps nor loops: `acosD` (guarded) answers a number, calx's atan2 answers NaN as IEEE says.
+fn auditAtan2Nan(mut c : Checks) : void {
+    let zero : f64 = 0.0;
+    let nan : f64 = zero / zero;
+    let a : f64 = PureTrig64::atan2(0.0, nan);
+    let b : f64 = acosD(nan);
+    c.that("trig: PureTrig64::atan2(0, NaN) returns, and is NaN as IEEE says (${a})", a != a);
+    c.that("trig: acosD(NaN) answers a number (${b})", b == b);
+}
+
+// --- PNG -------------------------------------------------------------------------------------------------------------
+
+// A chunk length that would carry the end of the chunk past the largest i32 is a damaged file, not an index out of range.
+fn auditPngChunkLength(mut c : Checks) : void {
+    let file : ByteBuf = new ByteBuf(64);
+    file.push(137);
+    file.push(80);
+    file.push(78);
+    file.push(71);
+    file.push(13);
+    file.push(10);
+    file.push(26);
+    file.push(10);
+    file.pushBe32(2147483632);
+    file.pushText("IHDR");
+    for (i of 0..21) {
+        file.push(0);
+    }
+    let codec : PngCodec = new PngCodec();
+    let image : Image = codec.decode(file);
+    c.that(
+        "png: a chunk of length 2^31 - 16 is refused (${codec.error()})",
+        image.width() == 0 && codec.error() != ""
+    );
+}
+
+// --- Ieee ------------------------------------------------------------------------------------------------------------
+
+// The bits of an infinity are those of infinity; the search for an exponent used to run for ever.
+fn auditIeeeInfinity(mut c : Checks) : void {
+    let big : f32 = 1.0e30 as f32;
+    let inf : f32 = big * big;
+    let minus : f32 = (0.0 as f32) - inf;
+    c.sameInt("ieee: the bits of +infinity", Ieee::bitsOf(inf) as i64, 2139095040);
+    c.sameInt("ieee: the bits of -infinity", Ieee::bitsOf(minus) as i64, -8388608);
+    c.sameInt("ieee: the bits of 1.0 are unchanged", Ieee::bitsOf(1.0 as f32) as i64, 1065353216);
+}
+
+// --- Audio -----------------------------------------------------------------------------------------------------------
+
+// The logarithm of an infinity is that of the largest finite number; halving it used to go on for ever.
+fn auditAudioLnInfinity(mut c : Checks) : void {
+    let inf : f64 = 1.0e308 * 10.0;
+    c.near(
+        "audio: ln of infinity is the logarithm of the largest finite f64",
+        AudioMath::ln(inf),
+        709.196,
+        0.001
+    );
+    c.near("audio: ln of 1e308 agrees", AudioMath::ln(1.0e308), 709.196, 0.001);
+    c.near("audio: ln(1) is 0", AudioMath::ln(1.0), 0.0, 0.000001);
+    c.near("audio: ln(e) is 1", AudioMath::ln(2.718281828459045), 1.0, 0.000001);
+}
+
+// --- PalettedPool ----------------------------------------------------------------------------------------------------
+
+// A container whose states are 4 bits wide never opens a palette that is 4 bits wide: that width reads as direct states.
+fn auditPalettedWidth(mut c : Checks) : void {
+    let pool : PalettedPool = new PalettedPool(1, 16, 1, 4);
+    let mut states : i32[] = new i32[8];
+    states[0] = 5;
+    states[1] = 3;
+    states[2] = 7;
+    states[3] = 1;
+    states[4] = 9;
+    states[5] = 2;
+    states[6] = 8;
+    states[7] = 4;
+    for (i of 0..8) {
+        pool.set(0, i, states[i as i64]);
+    }
+    let mut ok : bool = true;
+    for (i of 0..8) {
+        if (pool.get(0, i) != states[i as i64]) {
+            ok = false;
+        }
+    }
+    c.that("paletted: eight distinct 4-bit states read back as written", ok);
+}
+
+// --- Tone map --------------------------------------------------------------------------------------------------------
+
+// A colour with an infinite channel (a sun hit head on) maps to white, not to NaN.
+fn auditToneMapInfinity(mut c : Checks) : void {
+    let big : f32 = 1.0e30 as f32;
+    let inf : f32 = big * big;
+    let out : Vec3f = lightToneMap(Vec3f { x: inf, y: 1.0 as f32, z: 1.0 as f32 }, LIGHT_TONE_KNEE);
+    c.that(
+        "tone map: an infinite channel gives finite values within 0..1 (${out.x}, ${out.y}, ${out.z})",
+        out.x == out.x && out.x <= 1.0 && out.y == out.y && out.y <= 1.0 && out.z == out.z
+            && out.z <= 1.0
+    );
+}
+
+// --- Voxel world -----------------------------------------------------------------------------------------------------
+
+// A region applied over a loaded chunk journals the cells it changes, so the light follows.
+fn auditRegionJournal(mut c : Checks) : void {
+    let a : VoxWorld = new VoxWorld(1, 60, 0);
+    a.loadChunk(0, 7, 0);
+    c.that("voxel: a block is placed high in the first world", a.setBlock(3, 120, 3, VW_STONE));
+    let region : VoxRegion = a.editRegion();
+    let b : VoxWorld = new VoxWorld(1, 60, 0);
+    b.loadChunk(0, 7, 0);
+    let before : i32 = b.journal.end();
+    c.that("voxel: the region is applied", b.applyRegion(region));
+    c.sameInt(
+        "voxel: applying it journals the one changed cell",
+        (b.journal.end() - before) as i64,
+        1
+    );
+}
+
+// The light window rebuilds when its set of loaded chunks changes, even when their number does not.
+fn auditBridgeSwap(mut c : Checks) : void {
+    let w : VoxWorld = new VoxWorld(1, 60, 0);
+    w.loadChunk(0, 0, 0);
+    w.loadChunk(1, 0, 0);
+    let bridge : VoxLightBridge = new VoxLightBridge(1, 24, 0);
+    bridge.rebuild(w, 0, 0);
+    w.unloadChunk(0, 0, 0);
+    w.loadChunk(-1, 0, 0);
+    bridge.sync(w);
+    c.sameInt("voxel: one chunk out and another in rebuilds the window", bridge.rebuilds(), 2);
+}

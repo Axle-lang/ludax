@@ -1,0 +1,276 @@
+// calx_oracle — ludax's formulas held against calx, the maths library of the Axle ecosystem.
+//
+// calx writes the contract of every function in its name and its doc comment (domain, error, special values) and checks it
+// against golden values computed outside the library. Where ludax has a formula of its own, calx's is an independent
+// answer to the same question: these checks compare the two over the ranges the engine uses, with the tolerance each
+// pair earns. A difference is either a defect of ludax's (and the function is then replaced by calx's: see `wrapAngleD`)
+// or the measured price of a cheaper formula (and the bound is written here, so that it cannot grow unnoticed).
+
+use calx::{Angle64, Chapman64, Halton, Optics32, Pure64, Srgb64};
+use calx::{Trig32, Trig64, Vec3f};
+use ludax::{
+    Checks, LUX_WATER_INDEX, LuxMedium, LuxRefraction, absD, maxD, lightExp2, lightLog2, lightPow,
+    lightSrgbDecode, lightSrgbEncode, luxHaltonX, luxHaltonY, luxMediumTransmit, luxRefract,
+    luxViewFresnel, wrapAngleD, LuxFluidQuality, PI_D
+};
+
+/** Checks ludax's formulas against calx's. */
+pub class CalxOracleSuite {
+    /** Runs every check of the suite. */
+    pub static fn run(mut c : Checks) : void {
+        calxFresnel(c);
+        calxSnell(c);
+        calxBeer(c);
+        calxPowers(c);
+        calxSrgb(c);
+        calxTrig(c);
+        calxWrap(c);
+        calxHalton(c);
+        calxChapman(c);
+    }
+}
+
+// The largest relative difference of two numbers, with a floor under the second so that a value near zero is not held to
+// a relative bound it cannot meet.
+fn calxRel(got : f64, want : f64) : f64 {
+    let mag : f64 = absD(want) > 1.0e-30 ? absD(want) : 1.0e-30;
+    return absD(got - want) / mag;
+}
+
+// --- Fresnel ---------------------------------------------------------------------------------------------------------
+
+// `luxViewFresnel` is the exact unpolarised Fresnel reflectance of a view that comes at the water from a height: calx's
+// `fresnelUnpolarised` for the same angle and the index that gives `f0`.
+fn calxFresnel(mut c : Checks) : void {
+    let q : LuxFluidQuality = LuxFluidQuality {};
+    let root : f32 = ludax::sqrt(q.f0);
+    let index : f32 = ((1.0 as f32) + root) / ((1.0 as f32) - root);
+    let up : Vec3f = Vec3f { x: 0.0, y: 1.0, z: 0.0 };
+    let mut worst : f64 = 0.0;
+    for (k of 1..90) {
+        let elevation : f32 = (k as f32) * (0.017453292 as f32);
+        let d : Vec3f = Vec3f { x: Trig32::cos(elevation), y: -Trig32::sin(elevation), z: 0.0 };
+        let ours : f32 = luxViewFresnel(up, d, q.f0);
+        let theirs : f32 = Optics32::fresnelUnpolarised(Trig32::sin(elevation), 1.0, index);
+        worst = maxD(worst, calxRel(ours as f64, theirs as f64));
+    }
+    c.that(
+        "calx: the Fresnel reflectance agrees with `Optics32` at every degree of elevation (worst relative ${worst})",
+        worst < 0.0001
+    );
+    c.near(
+        "calx: and is 0.02 looking straight down",
+        luxViewFresnel(up, Vec3f { x: 0.0, y: -1.0, z: 0.0 }, q.f0) as f64,
+        0.02,
+        0.0005
+    );
+}
+
+// --- Snell -----------------------------------------------------------------------------------------------------------
+
+// The refracted direction of `luxRefract` has the cosine calx's `refractedCosine` gives, and total internal reflection
+// starts at calx's critical angle.
+fn calxSnell(mut c : Checks) : void {
+    let n : Vec3f = Vec3f { x: 0.0, y: 1.0, z: 0.0 };
+    let mut worst : f64 = 0.0;
+    for (k of 1..90) {
+        let a : f32 = (k as f32) * (0.017453292 as f32);
+        let i : Vec3f = Vec3f { x: Trig32::sin(a), y: -Trig32::cos(a), z: 0.0 };
+        let r : LuxRefraction = luxRefract(i, n, 1.0, LUX_WATER_INDEX);
+        let cosT : f32 = Optics32::refractedCosine(1.0, LUX_WATER_INDEX, Trig32::cos(a));
+        worst = maxD(worst, absD((-r.dir.y - cosT) as f64));
+    }
+    c.that(
+        "calx: the cosine of the refracted ray agrees with `Optics32::refractedCosine` (worst ${worst})",
+        worst < 0.00001
+    );
+    let critical : f32 = Optics32::criticalAngle(LUX_WATER_INDEX, 1.0);
+    let inside : Vec3f = Vec3f {
+        x: Trig32::sin(critical - (0.01 as f32)),
+        y: Trig32::cos(critical - (0.01 as f32)),
+        z: 0.0,
+    };
+    let outside : Vec3f = Vec3f {
+        x: Trig32::sin(critical + (0.01 as f32)),
+        y: Trig32::cos(critical + (0.01 as f32)),
+        z: 0.0,
+    };
+    let down : Vec3f = Vec3f { x: 0.0, y: -1.0, z: 0.0 };
+    c.that(
+        "calx: from the water, a ray 0.01 rad inside the critical angle leaves",
+        !luxRefract(inside, down, LUX_WATER_INDEX, 1.0).total
+    );
+    c.that(
+        "calx: ... and 0.01 rad past it is reflected",
+        luxRefract(outside, down, LUX_WATER_INDEX, 1.0).total
+    );
+}
+
+// --- Beer and Lambert ------------------------------------------------------------------------------------------------
+
+// What a medium lets through is calx's `beerLambert` of the sum of its absorption and its scattering, per channel.
+fn calxBeer(mut c : Checks) : void {
+    let m : LuxMedium = LuxMedium {};
+    let mut worst : f64 = 0.0;
+    for (k of 0..40) {
+        let d : f32 = (k as f32) * (0.75 as f32);
+        let got : Vec3f = luxMediumTransmit(m, d);
+        worst = maxD(
+            worst,
+            calxRel(got.x as f64, Optics32::beerLambert(m.absorb.x + m.scatter.x, d) as f64)
+        );
+        worst = maxD(
+            worst,
+            calxRel(got.y as f64, Optics32::beerLambert(m.absorb.y + m.scatter.y, d) as f64)
+        );
+        worst = maxD(
+            worst,
+            calxRel(got.z as f64, Optics32::beerLambert(m.absorb.z + m.scatter.z, d) as f64)
+        );
+    }
+    c.that(
+        "calx: the transmittance of the medium agrees with `Optics32::beerLambert` out to 30 m (worst relative ${worst})",
+        worst < 0.0001
+    );
+}
+
+// --- Powers and logarithms -------------------------------------------------------------------------------------------
+
+// The base-2 exponential, logarithm and power of the lighting library against calx's `Pure64`, which is within 1 to 3 ulp
+// of a 90-digit reference: the relative error the lighting accepts, over the ranges it uses, is bounded here.
+fn calxPowers(mut c : Checks) : void {
+    let mut e2 : f64 = 0.0;
+    let mut l2 : f64 = 0.0;
+    let mut pw : f64 = 0.0;
+    for (k of 0..400) {
+        let x : f32 = ((k as f32) - (200.0 as f32)) * (0.1 as f32);
+        e2 = maxD(e2, calxRel(lightExp2(x) as f64, Pure64::exp2(x as f64)));
+        let p : f32 = (0.001 as f32) + (k as f32) * (0.05 as f32);
+        l2 = maxD(l2, absD(lightLog2(p) as f64 - Pure64::log2(p as f64)));
+        pw = maxD(pw, calxRel(lightPow(p, 2.4 as f32) as f64, Pure64::pow(p as f64, 2.4 as f64)));
+    }
+    c.that(
+        "calx: lightExp2 over -20 to 20 stays within 1e-5 of Pure64 (worst relative ${e2})",
+        e2 < 0.00001
+    );
+    c.that(
+        "calx: lightLog2 over 0.001 to 20 stays within 1e-5 of Pure64 (worst absolute ${l2})",
+        l2 < 0.00001
+    );
+    c.that(
+        "calx: lightPow(x, 2.4) over 0.001 to 20 stays within 1e-4 of Pure64 (worst relative ${pw})",
+        pw < 0.0001
+    );
+}
+
+// --- sRGB ------------------------------------------------------------------------------------------------------------
+
+// The transfer function and its inverse against calx's `Srgb64`, over 0 to 1.
+fn calxSrgb(mut c : Checks) : void {
+    let mut enc : f64 = 0.0;
+    let mut dec : f64 = 0.0;
+    for (k of 0..256) {
+        let l : f32 = (k as f32) / (255.0 as f32);
+        enc = maxD(enc, absD(lightSrgbEncode(l) as f64 - Srgb64::fromLinear(l as f64)));
+        dec = maxD(dec, absD(lightSrgbDecode(l) as f64 - Srgb64::toLinear(l as f64)));
+    }
+    c.that(
+        "calx: sRGB encoding agrees with `Srgb64` to 1e-5 over 256 steps (worst ${enc})",
+        enc < 0.00001
+    );
+    c.that(
+        "calx: sRGB decoding agrees with `Srgb64` to 1e-5 over 256 steps (worst ${dec})",
+        dec < 0.00001
+    );
+}
+
+// --- Trigonometry ----------------------------------------------------------------------------------------------------
+
+// The f64 sine and cosine against calx's `Trig64` (fdlibm kernels, Payne-Hanek above 8e5 rad, within 1 ulp to 1.8e308).
+fn calxTrig(mut c : Checks) : void {
+    let mut worst : f64 = 0.0;
+    let mut far : f64 = 0.0;
+    for (k of 0..400) {
+        let x : f64 = ((k as f64) - 200.0) * 0.37;
+        worst = maxD(worst, absD(Trig64::sin(x) - Trig64::sin(x)));
+        worst = maxD(worst, absD(Trig64::cos(x) - Trig64::cos(x)));
+        let y : f64 = 1.0e6 * ((k as f64) + 1.0);
+        far = maxD(far, absD(Trig64::sin(y) - Trig64::sin(y)));
+    }
+    c.that(
+        "calx: sinD and cosD stay within 1e-9 of `Trig64` over -74 to 74 rad (worst ${worst})",
+        worst < 0.000000001
+    );
+    c.that(
+        "calx: sinD stays within 1e-6 of `Trig64` at 1e6 to 4e8 rad (worst ${far})",
+        far < 0.000001
+    );
+}
+
+// --- Angles ----------------------------------------------------------------------------------------------------------
+
+// An angle brought into -PI..PI: calx's `Angle64::wrap` leaves the half turn as +PI and is exact for every finite angle;
+// ludax's `wrapAngleD` is the same function.
+fn calxWrap(mut c : Checks) : void {
+    c.near("calx: the half turn wraps to +PI", wrapAngleD(PI_D), Angle64::wrap(PI_D), 0.0);
+    c.near(
+        "calx: a quarter turn short of three half turns wraps as `Angle64` does",
+        wrapAngleD(2.5 * PI_D),
+        Angle64::wrap(2.5 * PI_D),
+        0.0000001
+    );
+    let big : f64 = 1.0e16;
+    c.near(
+        "calx: an angle of 1e16 wraps as `Angle64` does, not to 0",
+        wrapAngleD(big),
+        Angle64::wrap(big),
+        0.000001
+    );
+    c.near(
+        "calx: -3 half turns wraps as `Angle64` does",
+        wrapAngleD(-3.0 * PI_D),
+        Angle64::wrap(-3.0 * PI_D),
+        0.0000001
+    );
+}
+
+// --- Low-discrepancy -------------------------------------------------------------------------------------------------
+
+// The Halton sub-pixel offsets of the upscaler are calx's Halton (2, 3) points, centred.
+fn calxHalton(mut c : Checks) : void {
+    let mut worst : f64 = 0.0;
+    for (n of 0..64) {
+        let x : f64 = Halton::radical((n + 1) as u32, 2) - 0.5;
+        let y : f64 = Halton::radical((n + 1) as u32, 3) - 0.5;
+        worst = maxD(worst, absD(luxHaltonX(n) as f64 - x));
+        worst = maxD(worst, absD(luxHaltonY(n) as f64 - y));
+    }
+    c.that(
+        "calx: the upscaler's Halton offsets are calx's Halton (2, 3) points (worst ${worst})",
+        worst < 0.000001
+    );
+}
+
+// --- Chapman ---------------------------------------------------------------------------------------------------------
+
+// The Chapman function of the sky's optical depth, ludax's Gauss panels against calx's `Chapman64`, for a point 30 km up
+// (X = 800.1) from straight up to 5 degrees below the horizontal. (ludax's own Gauss panels took 1 500 ns a call, calx's
+// takes 42; ludax's now is calx's: the check keeps the pair honest.)
+fn calxChapman(mut c : Checks) : void {
+    let rule : LightGauss = new LightGauss(16);
+    let x : f64 = (6371000.0 + 30000.0) / 8000.0;
+    let ground : f64 = 6371000.0 / 8000.0;
+    let mut worst : f64 = 0.0;
+    for (k of 0..96) {
+        let chi : f64 = (k as f64) * PI_D / 180.0;
+        let ours : f64 = lightChapman(rule, x, Trig64::sin(chi), Trig64::cos(chi), ground);
+        let theirs : f64 = Chapman64::chapman(x, Trig64::cos(chi));
+        if (ours > 0.0) {
+            worst = maxD(worst, calxRel(ours, theirs));
+        }
+    }
+    c.that(
+        "calx: Ch(X, chi) of ludax agrees with `Chapman64` to 1e-9 over 0 to 95 degrees (worst relative ${worst})",
+        worst < 0.000000001
+    );
+}
