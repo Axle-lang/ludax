@@ -4,7 +4,12 @@
 // fixed Huffman tables of RFC 1951: no table to transmit, and on the flat or repeating runs of pixel data it
 // gets most of what dynamic coding would. Data that does not shrink is written as stored blocks instead, so the
 // output is never much larger than the input. The same input always gives the same bytes.
+//
+// The codes are tables built once: every literal and length symbol of the fixed code with its bits already in stream
+// order, the code of each match length and distance, so a symbol is one table read and one `put`. Bits gather in a
+// 64-bit accumulator that is written out four bytes at a time.
 
+use crate::core::math::scalar::{minI};
 use crate::data::bytes::{ByteBuf, adler32};
 use crate::data::image::deflate_tables::{
     DEFLATE_DISTANCE_CODES, DEFLATE_END_OF_BLOCK, DEFLATE_FIRST_LENGTH, DEFLATE_LENGTH_CODES,
@@ -35,6 +40,16 @@ const DEFLATE_FIXED_LIT_BITS : i32 = 8;
 const DEFLATE_FIXED_BYTE_BITS : i32 = 9;
 const DEFLATE_FIXED_SHORT_BITS : i32 = 7;
 const DEFLATE_FIXED_DISTANCE_BITS : i32 = 5;
+
+// The literal/length symbols of the fixed code (0..287; 286 and 287 are never written), the accumulator is written out
+// once it holds this many bits, and the table of distance codes: one entry for each of the first 256 distances, then
+// one for each run of 128.
+const DEFLATE_FIXED_SYMBOLS : i32 = 288;
+const DEFLATE_FLUSH_BITS : i32 = 32;
+const DEFLATE_DIST_NEAR : i32 = 256;
+const DEFLATE_DIST_FAR : i32 = 256;
+const DEFLATE_DIST_SPAN : i32 = 128;
+const DEFLATE_DIST_SHIFT : i32 = 7;
 
 // A block header is the final-block bit and two bits naming the kind; 1 is the fixed-Huffman kind.
 const DEFLATE_BLOCK_FIXED : i32 = 1;
@@ -83,25 +98,30 @@ class DeflateIndex {
     }
 
     // Three bytes folded into the 16-bit hash that selects a chain.
-    static fn hash(data : ByteBuf, at : i32) : i32 {
-        let v : i64 = ((data.get(at) << 16) | (data.get(at + 1) << 8) | data.get(at + 2)) as i64;
+    pub(file) fn hash(self, raw : u8[], at : i32) : i32 {
+        let v : i64 = (((raw[at as i64] as i32) << 16) | ((raw[(at + 1) as i64] as i32) << 8)
+            | (raw[(at + 2) as i64] as i32)) as i64;
         return (((v * DEFLATE_HASH_MULTIPLIER) >>> DEFLATE_HASH_SHIFT) & DEFLATE_HASH_MASK) as i32;
     }
 
-    // The longest match for the bytes of `data` at `at`, walking the chain of earlier positions that share its three-byte
-    // hash; a length of 0 when there is none.
-    pub(file) fn longest(self, data : ByteBuf, at : i32) : DeflateMatch {
+    // The longest match for the bytes at `at`, whose chain is `slot`, walking the chain of earlier positions that share
+    // its three-byte hash; a length of 0 when there is none. A candidate wins only by being longer than the best so
+    // far, so one that differs from `at` at the byte just past the best is passed over without being measured.
+    pub(file) fn longest(self, raw : u8[], at : i32, slot : i32) : DeflateMatch {
         var best : DeflateMatch = DeflateMatch { length: 0, dist: 0 };
         if (at + DEFLATE_MIN_MATCH > self.to) {
             return best;
         }
 
-        var cand : i32 = self.head[DeflateIndex::hash(data, at)];
+        var cand : i32 = self.head[slot];
         var tries : i32 = 0;
         while (cand >= self.from && at - cand <= DEFLATE_WINDOW && tries < DEFLATE_CHAIN) {
-            let len : i32 = self.matchLength(data, cand, at);
-            if (len > best.length) {
-                best = DeflateMatch { length: len, dist: at - cand };
+            let past : i32 = best.length;
+            if (at + past >= self.to || raw[(cand + past) as i64] == raw[(at + past) as i64]) {
+                let len : i32 = self.matchLength(raw, cand, at);
+                if (len > best.length) {
+                    best = DeflateMatch { length: len, dist: at - cand };
+                }
             }
 
             // The chain is a walk back in time: a link to a later position would loop, so stop.
@@ -117,22 +137,27 @@ class DeflateIndex {
     }
 
     // How many bytes from `cand` and from `at` agree, up to the longest match deflate can code.
-    fn matchLength(self, data : ByteBuf, cand : i32, at : i32) : i32 {
+    fn matchLength(self, raw : u8[], cand : i32, at : i32) : i32 {
         var len : i32 = 0;
-        while (len < DEFLATE_MAX_MATCH && at + len < self.to && data.get(cand + len) == data.get(at + len)) {
+        let most : i32 = minI(DEFLATE_MAX_MATCH, self.to - at);
+        while (len < most && raw[(cand + len) as i64] == raw[(at + len) as i64]) {
             len = len + 1;
         }
         return len;
     }
 
-    // Enters `count` positions starting at `at` into the chains; the last two bytes of the range have no
+    // Enters the position `at`, whose chain is `slot`, into the chains; the last two bytes of the range have no
     // three-byte hash and are skipped.
-    pub(file) fn insert(mut self, data : ByteBuf, at : i32, count : i32) : void {
+    pub(file) fn insertAt(mut self, at : i32, slot : i32) : void {
+        self.prev[at & DEFLATE_WINDOW_MASK] = self.head[slot];
+        self.head[slot] = at;
+    }
+
+    // Enters `count` positions starting at `at` into the chains.
+    pub(file) fn insert(mut self, raw : u8[], at : i32, count : i32) : void {
         for (k of 0..count) {
             if (at + k + DEFLATE_MIN_MATCH <= self.to) {
-                let h : i32 = DeflateIndex::hash(data, at + k);
-                self.prev[(at + k) & DEFLATE_WINDOW_MASK] = self.head[h];
-                self.head[h] = at + k;
+                self.insertAt(at + k, self.hash(raw, at + k));
             }
         }
     }
@@ -140,15 +165,78 @@ class DeflateIndex {
 
 /** One compression: `zlib` gives the whole stream. */
 pub class Deflater {
-    out     : ByteBuf;
-    acc     : i32 = 0;
-    accBits : i32 = 0;
-    tables  : DeflateTables;
+    out      : ByteBuf;
+    acc      : i64 = 0;
+    accBits  : i32 = 0;
+    tables   : DeflateTables;
+    litCode  : i32[];
+    litBits  : i32[];
+    lenSlot  : i32[];
+    distSlot : i32[];
+    distCode : i32[];
 
     /** A compressor ready for use. */
     constructor() {
         self.out = new ByteBuf(1024);
         self.tables = new DeflateTables();
+        self.litCode = new i32[DEFLATE_FIXED_SYMBOLS as i64];
+        self.litBits = new i32[DEFLATE_FIXED_SYMBOLS as i64];
+        for (sym of 0..DEFLATE_FIXED_SYMBOLS) {
+            self.fixedCode(sym);
+        }
+        self.lenSlot = new i32[(DEFLATE_MAX_MATCH + 1) as i64];
+        for (len of DEFLATE_MIN_MATCH..(DEFLATE_MAX_MATCH + 1)) {
+            var ls : i32 = DEFLATE_LENGTH_CODES - 1;
+            while (self.tables.lenBase[ls] > len) {
+                ls = ls - 1;
+            }
+            self.lenSlot[len] = ls;
+        }
+        // Distances up to 256 have a code each; above that a code covers 128 distances, so the table is read at the
+        // distance less one over 128.
+        self.distSlot = new i32[(DEFLATE_DIST_NEAR + DEFLATE_DIST_FAR) as i64];
+        for (k of 0..(DEFLATE_DIST_NEAR + DEFLATE_DIST_FAR)) {
+            var dist : i32 = k + 1;
+            if (k >= DEFLATE_DIST_NEAR) {
+                dist = (k - DEFLATE_DIST_NEAR) * DEFLATE_DIST_SPAN + DEFLATE_DIST_NEAR + 1;
+            }
+            var ds : i32 = DEFLATE_DISTANCE_CODES - 1;
+            while (self.tables.dstBase[ds] > dist) {
+                ds = ds - 1;
+            }
+            self.distSlot[k] = ds;
+        }
+        self.distCode = new i32[DEFLATE_DISTANCE_CODES as i64];
+        for (ds of 0..DEFLATE_DISTANCE_CODES) {
+            self.distCode[ds] = Deflater::reversed(ds, DEFLATE_FIXED_DISTANCE_BITS);
+        }
+    }
+
+    // Stores the fixed code of literal/length symbol `sym`, its bits reversed so that `put` writes the most significant
+    // first, as Huffman codes go.
+    fn fixedCode(mut self, sym : i32) : void {
+        var code : i32 = DEFLATE_FIXED_LONG_FIRST + sym - DEFLATE_FIXED_SHORT_END;
+        var bits : i32 = DEFLATE_FIXED_LIT_BITS;
+        if (sym < DEFLATE_FIXED_LIT_END) {
+            code = DEFLATE_FIXED_LIT_FIRST + sym;
+        } else if (sym < DEFLATE_FIXED_BYTE_END) {
+            code = DEFLATE_FIXED_BYTE_FIRST + sym - DEFLATE_FIXED_LIT_END;
+            bits = DEFLATE_FIXED_BYTE_BITS;
+        } else if (sym < DEFLATE_FIXED_SHORT_END) {
+            code = sym - DEFLATE_FIXED_BYTE_END;
+            bits = DEFLATE_FIXED_SHORT_BITS;
+        }
+        self.litCode[sym] = Deflater::reversed(code, bits);
+        self.litBits[sym] = bits;
+    }
+
+    // The low `n` bits of `v` in reverse order.
+    static fn reversed(v : i32, n : i32) : i32 {
+        var r : i32 = 0;
+        for (i of 0..n) {
+            r = (r << 1) | ((v >>> i) & 1);
+        }
+        return r;
     }
 
     /** The zlib stream (header, deflate data, Adler-32) of bytes `from..to` of `data`. */
@@ -196,9 +284,7 @@ pub class Deflater {
             }
 
             self.storedHeader(last, n);
-            for (i of 0..n) {
-                self.out.push(data.get(at + i));
-            }
+            self.out.pushRange(data, at, at + n);
             at = at + n;
         }
     }
@@ -213,66 +299,55 @@ pub class Deflater {
         self.out.push(complement >>> DEFLATE_BYTE_BITS);
     }
 
-    // Accumulates one bit; a full byte goes to the stream.
-    fn bit(mut self, b : i32) : void {
-        self.acc = self.acc | (b << self.accBits);
-        self.accBits = self.accBits + 1;
-        if (self.accBits == DEFLATE_BYTE_BITS) {
-            self.out.push(self.acc);
-            self.acc = 0;
-            self.accBits = 0;
-        }
-    }
-
-    // `n` bits of `v`, least significant first (header fields, extra bits).
+    // `n` bits of `v` (at most 24), least significant first: header fields, extra bits and Huffman codes in stream order.
+    // They gather in the accumulator, which is written out a word at a time.
     fn put(mut self, v : i32, n : i32) : void {
-        for (i of 0..n) {
-            self.bit((v >>> i) & 1);
-        }
-    }
-
-    // A Huffman code of `n` bits, most significant first.
-    fn code(mut self, v : i32, n : i32) : void {
-        var i : i32 = n - 1;
-        while (i >= 0) {
-            self.bit((v >>> i) & 1);
-            i = i - 1;
+        self.acc = self.acc | (((v as i64) & ((1 << n) - 1)) << self.accBits);
+        self.accBits = self.accBits + n;
+        if (self.accBits >= DEFLATE_FLUSH_BITS) {
+            self.out.push(self.acc as i32);
+            self.out.push((self.acc >>> 8) as i32);
+            self.out.push((self.acc >>> 16) as i32);
+            self.out.push((self.acc >>> 24) as i32);
+            self.acc = self.acc >>> DEFLATE_FLUSH_BITS;
+            self.accBits = self.accBits - DEFLATE_FLUSH_BITS;
         }
     }
 
     // A literal or length symbol of the fixed Huffman table.
     fn symbol(mut self, sym : i32) : void {
-        if (sym < DEFLATE_FIXED_LIT_END) {
-            self.code(DEFLATE_FIXED_LIT_FIRST + sym, DEFLATE_FIXED_LIT_BITS);
-        } else if (sym < DEFLATE_FIXED_BYTE_END) {
-            self.code(DEFLATE_FIXED_BYTE_FIRST + sym - DEFLATE_FIXED_LIT_END, DEFLATE_FIXED_BYTE_BITS);
-        } else if (sym < DEFLATE_FIXED_SHORT_END) {
-            self.code(sym - DEFLATE_FIXED_BYTE_END, DEFLATE_FIXED_SHORT_BITS);
-        } else {
-            self.code(DEFLATE_FIXED_LONG_FIRST + sym - DEFLATE_FIXED_SHORT_END, DEFLATE_FIXED_LIT_BITS);
-        }
+        self.put(self.litCode[sym], self.litBits[sym]);
     }
 
     // A length/distance pair: the length code and its extra bits, then the distance code and its extra bits.
     fn emitMatch(mut self, len : i32, dist : i32) : void {
-        let t : DeflateTables = self.tables;
-        var ls : i32 = DEFLATE_LENGTH_CODES - 1;
-        while (t.lenBase[ls] > len) {
-            ls = ls - 1;
-        }
+        let ls : i32 = self.lenSlot[len];
         self.symbol(DEFLATE_FIRST_LENGTH + ls);
-        self.put(len - t.lenBase[ls], t.lenExtra[ls]);
+        self.put(len - self.tables.lenBase[ls], self.tables.lenExtra[ls]);
 
-        var ds : i32 = DEFLATE_DISTANCE_CODES - 1;
-        while (t.dstBase[ds] > dist) {
-            ds = ds - 1;
+        var near : i32 = dist - 1;
+        if (dist > DEFLATE_DIST_NEAR) {
+            near = DEFLATE_DIST_NEAR + ((dist - 1) >>> DEFLATE_DIST_SHIFT) - 2;
         }
-        self.code(ds, DEFLATE_FIXED_DISTANCE_BITS);
-        self.put(dist - t.dstBase[ds], t.dstExtra[ds]);
+        let ds : i32 = self.distSlot[near];
+        self.put(self.distCode[ds], DEFLATE_FIXED_DISTANCE_BITS);
+        self.put(dist - self.tables.dstBase[ds], self.tables.dstExtra[ds]);
+    }
+
+    // Writes out the bits still gathered, to a whole byte.
+    fn finish(mut self) : void {
+        while (self.accBits > 0) {
+            self.out.push(self.acc as i32);
+            self.acc = self.acc >>> DEFLATE_BYTE_BITS;
+            self.accBits = self.accBits - DEFLATE_BYTE_BITS;
+        }
+        self.acc = 0;
+        self.accBits = 0;
     }
 
     fn compress(mut self, data : ByteBuf, from : i32, to : i32) : void {
         let index : DeflateIndex = new DeflateIndex(from, to);
+        let raw : u8[] = data.raw();
 
         // One final block, coded with the fixed Huffman tables.
         self.put(1, 1);
@@ -280,26 +355,31 @@ pub class Deflater {
 
         var at : i32 = from;
         while (at < to) {
-            let best : DeflateMatch = index.longest(data, at);
+            // The chain of this position, which the search reads and the insertion then extends.
+            var slot : i32 = 0;
+            let hashed : bool = at + DEFLATE_MIN_MATCH <= to;
+            if (hashed) {
+                slot = index.hash(raw, at);
+            }
+            let best : DeflateMatch = index.longest(raw, at, slot);
 
             var step : i32 = 1;
             if (best.length >= DEFLATE_MIN_MATCH) {
                 self.emitMatch(best.length, best.dist);
                 step = best.length;
             } else {
-                self.symbol(data.get(at));
+                self.symbol(raw[at as i64] as i32);
             }
 
             // Every byte the match covered now enters the hash chains for later positions.
-            index.insert(data, at, step);
+            if (hashed) {
+                index.insertAt(at, slot);
+            }
+            index.insert(raw, at + 1, step - 1);
             at = at + step;
         }
 
         self.symbol(DEFLATE_END_OF_BLOCK);
-        if (self.accBits > 0) {
-            self.out.push(self.acc);
-            self.acc = 0;
-            self.accBits = 0;
-        }
+        self.finish();
     }
 }

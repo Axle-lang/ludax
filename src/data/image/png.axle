@@ -6,6 +6,7 @@
 // `error()`, never an abort. Writing produces an RGB image when no pixel is translucent and RGBA otherwise,
 // one adaptive filter per row (the one with the smallest sum of magnitudes), deflated by `Deflater`.
 
+use crate::core::math::scalar::minI;
 use crate::data::bytes::{ByteBuf, Crc32};
 use crate::data::image::deflate::Deflater;
 use crate::data::image::image::Image;
@@ -69,14 +70,12 @@ const PNG_PALETTE_ENTRY : i32 = 3;
 const PNG_CHANNEL_MAX : i32 = 0xFF;
 const PNG_BYTE_RANGE : i32 = 256;
 
-// The row filters: 0 none, 1 the left byte, 2 the byte above, 3 their mean, 4 the Paeth choice. A filter's cost
-// starts from the largest i32.
+// The row filters: 0 none, 1 the left byte, 2 the byte above, 3 their mean, 4 the Paeth choice.
 const PNG_FILTER_SUB : i32 = 1;
 const PNG_FILTER_UP : i32 = 2;
 const PNG_FILTER_AVERAGE : i32 = 3;
 const PNG_FILTER_PAETH : i32 = 4;
 const PNG_FILTER_COUNT : i32 = 5;
-const PNG_FILTER_COST_MAX : i32 = 2147483647;
 
 // A residual byte of 128 or more stands for a small negative difference (a signed byte).
 const PNG_RESIDUAL_NEGATIVE : i32 = 128;
@@ -121,13 +120,6 @@ struct PngChunks {
     trns    : ByteBuf;
     idat    : ByteBuf;
     error   : string;
-}
-
-// The unfiltered rows of an image being filtered: the bytes, how long a row is, and the bytes per pixel.
-struct PngScan {
-    plain    : ByteBuf;
-    rowBytes : i32;
-    step     : i32;
 }
 
 /** Everything a pixel's samples are read from: the unfiltered rows, their format, and the colour tables. */
@@ -322,33 +314,80 @@ pub class PngCodec {
     static fn unfilter(mut raw : ByteBuf, header : PngHeader) : bool {
         let rowBytes : i32 = header.rowBytes();
         let step : i32 = header.step();
+        let data : u8[] = raw.raw();
         for (y of 0..header.h) {
             let start : i32 = y * (rowBytes + 1);
-            let ft : i32 = raw.get(start);
+            let ft : i32 = data[start as i64] as i32;
             if (ft >= PNG_FILTER_COUNT) {
                 return false;
             }
+            PngCodec::unfilterRow(mut data, start + 1, rowBytes, step, ft, y > 0);
+        }
+        return true;
+    }
 
-            // For each byte: a is the pixel to the left, b the one above, c the one above-left.
-            let row : i32 = start + 1;
-            let up : i32 = row - rowBytes - 1;
+    // Undoes filter `ft` on the row of `rowBytes` bytes at `row`; `above` says whether a row precedes it (its bytes sit
+    // `rowBytes + 1` earlier). For each byte, a is the pixel to the left, b the one above, c the one above-left, each 0
+    // where there is none.
+    static fn unfilterRow(
+        mut data : u8[],
+        row : i32,
+        rowBytes : i32,
+        step : i32,
+        ft : i32,
+        above : bool
+    ) : void {
+        let lead : i32 = minI(step, rowBytes);
+        let up : i32 = row - rowBytes - 1;
+        if (ft == PNG_FILTER_SUB) {
+            for (i of lead..rowBytes) {
+                let at : i64 = (row + i) as i64;
+                data[at] = ((data[at] as i32 + data[at - (step as i64)] as i32) & PNG_CHANNEL_MAX) as u8;
+            }
+            return;
+        }
+        if (ft == PNG_FILTER_UP) {
+            if (above) {
+                for (i of 0..rowBytes) {
+                    let at : i64 = (row + i) as i64;
+                    data[at] = ((data[at] as i32 + data[(up + i) as i64] as i32) & PNG_CHANNEL_MAX) as u8;
+                }
+            }
+            return;
+        }
+        if (ft == PNG_FILTER_AVERAGE) {
+            for (i of 0..rowBytes) {
+                var a : i32 = 0;
+                var b : i32 = 0;
+                if (i >= step) {
+                    a = data[(row + i - step) as i64] as i32;
+                }
+                if (above) {
+                    b = data[(up + i) as i64] as i32;
+                }
+                let at : i64 = (row + i) as i64;
+                data[at] = ((data[at] as i32 + (a + b) / 2) & PNG_CHANNEL_MAX) as u8;
+            }
+            return;
+        }
+        if (ft == PNG_FILTER_PAETH) {
             for (i of 0..rowBytes) {
                 var a : i32 = 0;
                 var b : i32 = 0;
                 var c : i32 = 0;
                 if (i >= step) {
-                    a = raw.get(row + i - step);
+                    a = data[(row + i - step) as i64] as i32;
                 }
-                if (y > 0) {
-                    b = raw.get(up + i);
+                if (above) {
+                    b = data[(up + i) as i64] as i32;
                     if (i >= step) {
-                        c = raw.get(up + i - step);
+                        c = data[(up + i - step) as i64] as i32;
                     }
                 }
-                raw.set(row + i, raw.get(row + i) + PngCodec::predict(ft, a, b, c));
+                let at : i64 = (row + i) as i64;
+                data[at] = ((data[at] as i32 + PngCodec::paeth(a, b, c)) & PNG_CHANNEL_MAX) as u8;
             }
         }
-        return true;
     }
 
     // What filter `ft` subtracts: nothing, the left byte, the byte above, their mean, or the Paeth choice.
@@ -443,14 +482,39 @@ pub class PngCodec {
         return Image::pack(src.palette.get(at), src.palette.get(at + 1), src.palette.get(at + 2), alpha);
     }
 
+    // One row of 8-bit RGB or RGBA samples, from `row` in `data`, as the pixels of row `y`.
+    static fn directRow(mut img : Image, data : u8[], row : i32, y : i32, w : i32, alpha : bool) : void {
+        var at : i64 = row as i64;
+        for (x of 0..w) {
+            let r : i32 = data[at] as i32;
+            let g : i32 = data[at + 1] as i32;
+            let b : i32 = data[at + 2] as i32;
+            var a : i32 = PNG_CHANNEL_MAX;
+            at = at + (PNG_RGB_CHANNELS as i64);
+            if (alpha) {
+                a = data[at] as i32;
+                at = at + 1;
+            }
+            img.set(x, y, Image::pack(r, g, b, a));
+        }
+    }
+
     // Assembles the unfiltered rows into an image, one pixel at a time.
     static fn toImage(src : PngPixels) : Image {
         let w : i32 = src.header.w;
         let h : i32 = src.header.h;
         let rowBytes : i32 = src.header.rowBytes();
         let img : Image = new Image(w, h);
+        let kind : i32 = src.header.kind;
+        let direct : bool = src.header.depth == PNG_ENCODE_DEPTH && (kind == PNG_RGB || kind == PNG_RGBA);
+        let data : u8[] = src.raw.raw();
         for (y of 0..h) {
             let row : i32 = y * (rowBytes + 1) + 1;
+            if (direct) {
+                // The common case, 8-bit colour: the bytes are the channels, in order.
+                PngCodec::directRow(mut img, data, row, y, w, kind == PNG_RGBA);
+                continue;
+            }
             for (x of 0..w) {
                 img.set(x, y, PngCodec::pixel(src, row, x));
             }
@@ -535,27 +599,74 @@ pub class PngCodec {
     // Filters each row with the type whose residuals are smallest in magnitude, and writes type byte then row.
     static fn filteredRows(plain : ByteBuf, rowBytes : i32, h : i32, step : i32) : ByteBuf {
         let filtered : ByteBuf = new ByteBuf((rowBytes + 1) * h + PNG_SMALL_ROOM);
-        let scan : PngScan = PngScan { plain: plain, rowBytes: rowBytes, step: step };
+        filtered.resize((rowBytes + 1) * h);
+        let src : u8[] = plain.raw();
+        let dst : u8[] = filtered.raw();
         for (y of 0..h) {
-            var best : i32 = 0;
-            var bestCost : i32 = PNG_FILTER_COST_MAX;
-            for (ft of 0..PNG_FILTER_COUNT) {
-                var cost : i32 = 0;
-                for (i of 0..rowBytes) {
-                    cost = cost + PngCodec::residualMagnitude(PngCodec::residual(scan, ft, y, i));
-                }
-                if (cost < bestCost) {
-                    bestCost = cost;
-                    best = ft;
-                }
-            }
-
-            filtered.push(best);
+            let best : i32 = PngCodec::bestFilter(src, y * rowBytes, rowBytes, step, y > 0);
+            let at : i32 = y * (rowBytes + 1);
+            dst[at as i64] = best as u8;
             for (i of 0..rowBytes) {
-                filtered.push(PngCodec::residual(scan, best, y, i));
+                dst[(at + 1 + i) as i64] = PngCodec::residual(
+                    src,
+                    y * rowBytes,
+                    rowBytes,
+                    step,
+                    y > 0,
+                    best,
+                    i
+                ) as u8;
             }
         }
         return filtered;
+    }
+
+    // The filter whose residuals over the row at `row` add up smallest (the lowest number on a tie). All five are
+    // costed in one walk, each byte and its neighbours read once.
+    static fn bestFilter(src : u8[], row : i32, rowBytes : i32, step : i32, above : bool) : i32 {
+        var none : i32 = 0;
+        var sub : i32 = 0;
+        var up : i32 = 0;
+        var avg : i32 = 0;
+        var paeth : i32 = 0;
+        for (i of 0..rowBytes) {
+            var a : i32 = 0;
+            var b : i32 = 0;
+            var c : i32 = 0;
+            if (i >= step) {
+                a = src[(row + i - step) as i64] as i32;
+            }
+            if (above) {
+                b = src[(row - rowBytes + i) as i64] as i32;
+                if (i >= step) {
+                    c = src[(row - rowBytes + i - step) as i64] as i32;
+                }
+            }
+            let x : i32 = src[(row + i) as i64] as i32;
+            none = none + PngCodec::residualMagnitude(x);
+            sub = sub + PngCodec::residualMagnitude((x - a) & PNG_CHANNEL_MAX);
+            up = up + PngCodec::residualMagnitude((x - b) & PNG_CHANNEL_MAX);
+            avg = avg + PngCodec::residualMagnitude((x - (a + b) / 2) & PNG_CHANNEL_MAX);
+            paeth = paeth + PngCodec::residualMagnitude((x - PngCodec::paeth(a, b, c)) & PNG_CHANNEL_MAX);
+        }
+        var best : i32 = 0;
+        var bestCost : i32 = none;
+        if (sub < bestCost) {
+            bestCost = sub;
+            best = PNG_FILTER_SUB;
+        }
+        if (up < bestCost) {
+            bestCost = up;
+            best = PNG_FILTER_UP;
+        }
+        if (avg < bestCost) {
+            bestCost = avg;
+            best = PNG_FILTER_AVERAGE;
+        }
+        if (paeth < bestCost) {
+            best = PNG_FILTER_PAETH;
+        }
+        return best;
     }
 
     // The size of a residual read as a signed byte: 128..255 mean a small negative difference.
@@ -566,26 +677,30 @@ pub class PngCodec {
         return PNG_BYTE_RANGE - d;
     }
 
-    // Byte `i` of row `y` after filter `ft` (the difference to its prediction, modulo 256).
-    static fn residual(scan : PngScan, ft : i32, y : i32, i : i32) : i32 {
-        let plain : ByteBuf = scan.plain;
-        let step : i32 = scan.step;
-        let row : i32 = y * scan.rowBytes;
-
+    // Byte `i` of the row at `row` after filter `ft` (the difference to its prediction, modulo 256).
+    static fn residual(
+        src : u8[],
+        row : i32,
+        rowBytes : i32,
+        step : i32,
+        above : bool,
+        ft : i32,
+        i : i32
+    ) : i32 {
         // The neighbours the filters predict from: left, above and above-left (0 outside the picture).
         var a : i32 = 0;
         var b : i32 = 0;
         var c : i32 = 0;
         if (i >= step) {
-            a = plain.get(row + i - step);
+            a = src[(row + i - step) as i64] as i32;
         }
-        if (y > 0) {
-            b = plain.get(row - scan.rowBytes + i);
+        if (above) {
+            b = src[(row - rowBytes + i) as i64] as i32;
             if (i >= step) {
-                c = plain.get(row - scan.rowBytes + i - step);
+                c = src[(row - rowBytes + i - step) as i64] as i32;
             }
         }
-        return (plain.get(row + i) - PngCodec::predict(ft, a, b, c)) & PNG_CHANNEL_MAX;
+        return ((src[(row + i) as i64] as i32) - PngCodec::predict(ft, a, b, c)) & PNG_CHANNEL_MAX;
     }
 
     fn chunk(mut self, mut out : ByteBuf, tag : string, body : ByteBuf) : void {

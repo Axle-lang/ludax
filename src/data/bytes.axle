@@ -1,16 +1,20 @@
 // bytes — a growable run of bytes, and the checksums file formats put on them.
 //
 // Every importer and exporter of the data layer works on a `ByteBuf`: the bytes of a file read whole, or the
-// bytes about to be written. Axle's `i8` is signed, so the buffer hides the sign: a read gives 0..255 and a
-// write keeps the low 8 bits. An index outside the buffer aborts, like the containers of the core layer, so a
-// decoder checks `len()` before it trusts a size read from a file.
+// bytes about to be written. The storage is `u8[]`, the type calx's checksums and hashes take, so a read gives
+// 0..255 and a write keeps the low 8 bits. An index outside the buffer aborts, like the containers of the core
+// layer, so a decoder checks `len()` before it trusts a size read from a file.
 //
 // `Crc32` and `adler32` live here because each is a checksum over a byte range: the last thing a PNG chunk and
-// a zlib stream carry, and the reason those codecs need nothing but a `ByteBuf`.
+// a zlib stream carry, and the reason those codecs need nothing but a `ByteBuf`. The CRC is calx's slicing-by-8; it
+// takes a prefix of a buffer, so a range that does not start at 0 is copied out first. The Adler sum is the same
+// batched loop as calx's, over `i32` sums (`doc/guide/calx.md`).
 
 use std::ffi::libc::mem::libc_memcpy;
 use std::ffi::runtime::panicMsg;
-use std::text::{addrAsPtr, bufferAddr};
+
+use calx::Crc32 as CalxCrc32;
+use calx::{Hash64};
 
 /** The smallest room a `ByteBuf` starts with, so the first few pushes do not grow it. */
 const BYTES_MIN_ROOM : i32 = 16;
@@ -21,24 +25,21 @@ const BYTES_MASK : i32 = 255;
 /** The length in bytes of a file signature, as `tagAt` compares it. */
 const BYTES_TAG_LEN : i32 = 4;
 
-/** The reflected CRC-32 polynomial (0xEDB88320), as the signed value of the same 32 bits. */
-const CRC32_POLY : i32 = -306674912;
-
-/** CRC-32 has one table entry per byte value. */
-const CRC32_TABLE_SIZE : i32 = 256;
-
-/** CRC-32 folds a byte over one bit per entry bit. */
-const CRC32_BITS : i32 = 8;
-
 /** The largest prime below 65536: Adler-32 reduces both of its sums modulo it. */
 const ADLER_MOD : i32 = 65521;
+
+/**
+ * Bytes summed between two reductions: with both sums below the modulus at the start of a block, `s2` stays under
+ * 2^31 for any block of up to 3800 bytes (zlib's 5552 is for an unsigned sum), so the modulo is paid once a block.
+ */
+const ADLER_BLOCK : i32 = 2048;
 
 /**
  * Copies `count` bytes of `src` from `srcAt` to `dst` at `dstAt` in one `memcpy`; aborts when either range
  * leaves its array. The ranges must not overlap (two arrays, or two distant ranges of one): for an overlapping
  * match copy use a forward loop.
  */
-pub fn bytesCopy(dst : i8[], dstAt : i32, src : i8[], srcAt : i32, count : i32) : void {
+pub fn bytesCopy(dst : u8[], dstAt : i32, src : u8[], srcAt : i32, count : i32) : void {
     if (count <= 0) {
         return;
     }
@@ -46,16 +47,25 @@ pub fn bytesCopy(dst : i8[], dstAt : i32, src : i8[], srcAt : i32, count : i32) 
         || srcAt + count > (src.length as i32)) {
         panicMsg("bytesCopy: range outside its array");
     }
-    libc_memcpy(
-        addrAsPtr(bufferAddr(dst) + (dstAt as i64)),
-        addrAsPtr(bufferAddr(src) + (srcAt as i64)),
-        count as i64
-    );
+    unsafe {
+        let to : i64 = (dst as ptr as i64) + (dstAt as i64);
+        let from : i64 = (src as ptr as i64) + (srcAt as i64);
+        libc_memcpy(to as ptr, from as ptr, count as i64);
+    }
+}
+
+/** True when the two arrays are one and the same array (not merely equal), so a copy between them could overlap. */
+pub fn bytesAlias(a : u8[], b : u8[]) : bool {
+    var same : bool = false;
+    unsafe {
+        same = (a as ptr as i64) == (b as ptr as i64);
+    }
+    return same;
 }
 
 /** A growable array of bytes. */
 pub class ByteBuf {
-    data : i8[];
+    data : u8[];
     used : i32 = 0;
     room : i32;
 
@@ -65,7 +75,7 @@ pub class ByteBuf {
         if (self.room < BYTES_MIN_ROOM) {
             self.room = BYTES_MIN_ROOM;
         }
-        self.data = new i8[self.room as i64];
+        self.data = new u8[self.room as i64];
     }
 
     /** How many bytes it holds. */
@@ -94,7 +104,7 @@ pub class ByteBuf {
         if (i < 0 || i >= self.used) {
             panicMsg("ByteBuf.set: index out of range");
         }
-        self.data[i] = (v & BYTES_MASK) as i8;
+        self.data[i] = (v & BYTES_MASK) as u8;
     }
 
     /** Appends the low 8 bits of `v`. */
@@ -102,7 +112,7 @@ pub class ByteBuf {
         if (self.used == self.room) {
             self.grow(self.room * 2);
         }
-        self.data[self.used] = (v & BYTES_MASK) as i8;
+        self.data[self.used] = (v & BYTES_MASK) as u8;
         self.used = self.used + 1;
     }
 
@@ -172,6 +182,25 @@ pub class ByteBuf {
         return true;
     }
 
+    /** The address of byte `at` in the storage, for a C call that reads or fills it in place. */
+    pub fn addressOf(self, at : i32) : ptr {
+        unsafe {
+            return (((self.data as ptr) as i64) + (at as i64)) as ptr;
+        }
+    }
+
+    /** The FNV-1a 64-bit hash of the bytes, calx's. */
+    pub fn hash(self) : i64 {
+        return Hash64::fnv1a64(self.data, self.used as i64) as i64;
+    }
+
+    /** A new buffer holding bytes `from..to` of this one. */
+    pub fn slice(self, from : i32, to : i32) : ByteBuf {
+        let out : ByteBuf = new ByteBuf(to - from);
+        out.pushRange(self, from, to);
+        return out;
+    }
+
     /** Empties the buffer; the storage is kept. */
     pub fn clear(mut self) : void {
         self.used = 0;
@@ -185,7 +214,7 @@ pub class ByteBuf {
     }
 
     /** The storage, for the standard streams; only the first `len()` bytes mean anything. */
-    pub fn raw(self) : i8[] {
+    pub fn raw(self) : u8[] {
         return self.data;
     }
 
@@ -222,7 +251,7 @@ pub class ByteBuf {
 
     // Copies the bytes into a larger run and takes it as the storage.
     fn grow(mut self, newRoom : i32) : void {
-        var bigger : i8[] = new i8[newRoom as i64];
+        var bigger : u8[] = new u8[newRoom as i64];
         for (i of 0..self.used) {
             bigger[i] = self.data[i];
         }
@@ -231,43 +260,49 @@ pub class ByteBuf {
     }
 }
 
-/** CRC-32 (the checksum of PNG chunks) with its table built once per instance. */
+/** CRC-32 (the checksum of PNG chunks), calx's slicing-by-8 with its tables built once per instance. */
 pub class Crc32 {
-    table : i32[];
+    sums : CalxCrc32;
 
-    /** Builds the 256-entry table of the reflected polynomial 0xEDB88320. */
+    /** Builds the tables. */
     constructor() {
-        self.table = new i32[CRC32_TABLE_SIZE];
-        for (n of 0..CRC32_TABLE_SIZE) {
-            var c : i32 = n;
-            for (k of 0..CRC32_BITS) {
-                if ((c & 1) != 0) {
-                    c = CRC32_POLY ^ (c >>> 1);
-                } else {
-                    c = c >>> 1;
-                }
-            }
-            self.table[n] = c;
-        }
+        self.sums = new CalxCrc32();
     }
 
     /** The CRC-32 of bytes `from..to` of `b`. */
     pub fn sum(self, b : ByteBuf, from : i32, to : i32) : i32 {
-        var c : i32 = -1;
-        for (i of from..to) {
-            c = self.table[(c ^ b.get(i)) & BYTES_MASK] ^ (c >>> 8);
+        if (to <= from) {
+            return 0;
         }
-        return c ^ -1;
+        if (from == 0) {
+            return self.sums.crcSlice8(b.raw(), to as i64) as i32;
+        }
+        let part : ByteBuf = b.slice(from, to);
+        return self.sums.crcSlice8(part.raw(), part.len() as i64) as i32;
     }
 }
 
 /** The Adler-32 of bytes `from..to` of `b` (the checksum at the end of a zlib stream). */
 pub fn adler32(b : ByteBuf, from : i32, to : i32) : i32 {
+    if (to > b.len()) {
+        panicMsg("adler32: range outside the buffer");
+    }
+    let raw : u8[] = b.raw();
     var s1 : i32 = 1;
     var s2 : i32 = 0;
-    for (i of from..to) {
-        s1 = (s1 + b.get(i)) % ADLER_MOD;
-        s2 = (s2 + s1) % ADLER_MOD;
+    var at : i32 = from;
+    while (at < to) {
+        var stop : i32 = at + ADLER_BLOCK;
+        if (stop > to) {
+            stop = to;
+        }
+        for (i of at..stop) {
+            s1 = s1 + (raw[i] as i32);
+            s2 = s2 + s1;
+        }
+        s1 = s1 % ADLER_MOD;
+        s2 = s2 % ADLER_MOD;
+        at = stop;
     }
     return (s2 << 16) | s1;
 }
