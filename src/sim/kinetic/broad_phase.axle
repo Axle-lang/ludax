@@ -1,9 +1,11 @@
 // broad_phase — finds the pairs of bodies whose bounding boxes overlap.
 //
-// Sweep and prune along the X axis: bodies are sorted by the low end of their box, then each one is compared
-// only with the bodies that start before it ends. The sort is stable and the result is reordered by
-// (lower slot, higher slot), so the pair list is the same for the same scene whatever order the sweep found
-// them in. Planes are infinite and never enter the sweep; they are tested against every other body directly.
+// Sweep and prune along one axis: bodies are sorted by the low end of their box, then each one is compared
+// only with the bodies that start before it ends. The axis is the one the boxes are most spread along, so a
+// tower is swept up its height and a wall along its length; the other two axes are tested directly. The sort
+// starts from the order of the last step, which a moving scene hardly disturbs. Whatever the axis and the order,
+// the pairs are those whose boxes overlap on all three, and the list is ordered by (lower slot, higher slot), so
+// it is the same for the same scene. Planes are infinite and never enter the sweep; they are tested against every other body directly.
 
 use calx::Vec3d;
 use calx::{Aabb3d, Plane3f};
@@ -17,6 +19,17 @@ use crate::sim::kinetic::shape::ShapeKind;
 // The pair list starts at this many pairs and doubles when full.
 const BROAD_MIN_PAIR_ROOM : i32 = 64;
 
+// The order of the last step is mended by insertion while it costs at most this many moves a body (plus a few);
+// past that a merge sort does it.
+const BROAD_MOVES_PER_BODY : i32 = 4;
+
+// A few moves are free, so a small scene is not sent to the merge sort for nothing.
+const BROAD_MOVE_SLACK : i32 = 16;
+
+// Another axis replaces the one swept now when its boxes are this much more spread out, so the choice does not flip
+// on noise.
+const BROAD_AXIS_GAIN : f64 = 1.25;
+
 // The pairs a step must not test: ascending `(a << 32) | b` keys, the first `count` of `keys`.
 struct SkipPairs {
     keys  : i64[];
@@ -28,8 +41,15 @@ pub class BroadPhase {
     pub(crate) boxes : Vec<Aabb3d>;
     order            : i32[];
     keys             : f64[];
+    sweptAt          : i32[];
+    placedAt         : i32[];
+    stamp            : i32 = 0;
+    axis             : i32 = 0;
+    prevSwept        : i32 = 0;
     room             : i32 = 0;
     found            : i64[];
+    pairTemp         : i64[];
+    pairCounts       : i32[];
     foundCount       : i32 = 0;
     foundRoom        : i32 = 0;
 
@@ -38,7 +58,11 @@ pub class BroadPhase {
         self.boxes = new Vec<Aabb3d>();
         self.order = new i32[1];
         self.keys = new f64[1];
+        self.sweptAt = new i32[1];
+        self.placedAt = new i32[1];
         self.found = new i64[1];
+        self.pairTemp = new i64[1];
+        self.pairCounts = new i32[1];
     }
 
     /** How many pairs the last `update` found. */
@@ -73,18 +97,24 @@ pub class BroadPhase {
             self.boxes.push(Aabb3d::empty());
         }
         let swept : i32 = self.computeBoxes(bodies);
-        KineticSort::indicesByKey(self.keys, mut self.order, swept);
+        self.arrange(n, swept);
 
         let skip : SkipPairs = SkipPairs { keys: noCollide, count: noCount };
         self.sweep(bodies, swept, skip);
         self.testPlanes(bodies, swept, skip);
-        KineticSort::whole(mut self.found, self.foundCount);
+        if (self.pairTemp.length < self.foundCount) {
+            self.pairTemp = new i64[self.foundRoom as i64];
+        }
+        KineticSort::pairs(mut self.found, self.foundCount, n, mut self.pairTemp, mut self.pairCounts);
     }
 
-    // Refreshes every live body's box and lists the bodies that enter the sweep (all but planes) in `order`;
-    // answers how many that is.
+    // Refreshes every live body's box and marks the bodies that enter the sweep (all but planes); answers how many
+    // that is, and leaves the axis of the sweep chosen.
     fn computeBoxes(mut self, bodies : BodyStore) : i32 {
+        self.stamp = self.stamp + 1;
         var m : i32 = 0;
+        var sum : Vec3d = Vec3d::zero();
+        var squares : Vec3d = Vec3d::zero();
         for (i of 0..bodies.slotCount()) {
             if (!bodies.isLive(i)) {
                 continue;
@@ -95,27 +125,119 @@ pub class BroadPhase {
             if (sh.kind == ShapeKind::Plane) {
                 continue;
             }
-            self.order[m as i64] = i;
-            self.keys[i as i64] = b.min.x;
+            self.sweptAt[i as i64] = self.stamp;
+            sum = sum.plus(b.min);
+            squares = squares.plus(b.min.times(b.min));
             m = m + 1;
         }
+        self.chooseAxis(m, sum, squares);
         return m;
     }
 
-    // Each body against the ones that start before it ends along x, then the other two axes.
+    // Sweeps along the axis the low ends of the boxes vary most along, keeping the current one unless another is
+    // clearly better.
+    fn chooseAxis(mut self, m : i32, sum : Vec3d, squares : Vec3d) : void {
+        if (m < 2) {
+            return;
+        }
+        let count : f64 = m as f64;
+        let spread : Vec3d = Vec3d::make(
+            squares.x - sum.x * sum.x / count,
+            squares.y - sum.y * sum.y / count,
+            squares.z - sum.z * sum.z / count
+        );
+        var best : i32 = self.axis;
+        var most : f64 = BroadPhase::along(spread, self.axis) * BROAD_AXIS_GAIN;
+        for (a of 0..3) {
+            let v : f64 = BroadPhase::along(spread, a);
+            if (v > most) {
+                best = a;
+                most = v;
+            }
+        }
+        self.axis = best;
+    }
+
+    // Puts the swept bodies in `order` by the low end of their box along the axis: the order of the last step with
+    // the bodies that left taken out and the new ones added, then mended.
+    fn arrange(mut self, slots : i32, swept : i32) : void {
+        var kept : i32 = 0;
+        for (k of 0..self.prevSwept) {
+            let i : i32 = self.order[k as i64];
+            if (self.sweptAt[i as i64] == self.stamp && self.placedAt[i as i64] != self.stamp) {
+                self.order[kept as i64] = i;
+                self.placedAt[i as i64] = self.stamp;
+                kept = kept + 1;
+            }
+        }
+        for (i of 0..slots) {
+            if (self.sweptAt[i as i64] == self.stamp && self.placedAt[i as i64] != self.stamp) {
+                self.order[kept as i64] = i;
+                self.placedAt[i as i64] = self.stamp;
+                kept = kept + 1;
+            }
+        }
+        for (k of 0..swept) {
+            let i : i32 = self.order[k as i64];
+            self.keys[i as i64] = BroadPhase::along(self.boxes.get(i).min, self.axis);
+        }
+        self.mend(swept);
+        self.prevSwept = swept;
+    }
+
+    // Insertion sort by key, which moves each body about as far as it travelled since the last step; a scene that was
+    // shuffled costs the merge sort instead. Equal keys may come out in either order: the pairs found do not depend on it.
+    fn mend(mut self, swept : i32) : void {
+        let limit : i32 = swept * BROAD_MOVES_PER_BODY + BROAD_MOVE_SLACK;
+        var moves : i32 = 0;
+        for (a of 1..swept) {
+            let v : i32 = self.order[a as i64];
+            let key : f64 = self.keys[v as i64];
+            var c : i32 = a;
+            while (c > 0 && self.keys[self.order[(c - 1) as i64] as i64] > key) {
+                self.order[c as i64] = self.order[(c - 1) as i64];
+                c = c - 1;
+                moves = moves + 1;
+            }
+            self.order[c as i64] = v;
+            if (moves > limit) {
+                KineticSort::indicesByKey(self.keys, mut self.order, swept);
+                return;
+            }
+        }
+    }
+
+    // Component `axis` (0 x, 1 y, 2 z) of `v`.
+    static fn along(v : Vec3d, axis : i32) : f64 {
+        if (axis == 0) {
+            return v.x;
+        }
+        if (axis == 1) {
+            return v.y;
+        }
+        return v.z;
+    }
+
+    // Each body against the ones that start before it ends along the sweep axis, then the other two axes.
     fn sweep(mut self, bodies : BodyStore, swept : i32, skip : SkipPairs) : void {
+        let ax : i32 = self.axis;
+        let ay : i32 = (ax + 1) % 3;
+        let az : i32 = (ax + 2) % 3;
         for (a of 0..swept) {
             let i : i32 = self.order[a as i64];
             let bi : Aabb3d = self.boxes.get(i);
+            let reach : f64 = BroadPhase::along(bi.max, ax);
             var c : i32 = a + 1;
             while (c < swept) {
                 let j : i32 = self.order[c as i64];
                 let bj : Aabb3d = self.boxes.get(j);
-                if (bj.min.x > bi.max.x) {
+                if (BroadPhase::along(bj.min, ax) > reach) {
                     break;
                 }
-                let overlapY : bool = bj.min.y <= bi.max.y && bj.max.y >= bi.min.y;
-                let overlapZ : bool = bj.min.z <= bi.max.z && bj.max.z >= bi.min.z;
+                let overlapY : bool = BroadPhase::along(bj.min, ay) <= BroadPhase::along(bi.max, ay)
+                    && BroadPhase::along(bj.max, ay) >= BroadPhase::along(bi.min, ay);
+                let overlapZ : bool = BroadPhase::along(bj.min, az) <= BroadPhase::along(bi.max, az)
+                    && BroadPhase::along(bj.max, az) >= BroadPhase::along(bi.min, az);
                 if (overlapY && overlapZ) {
                     self.offer(bodies, i, j, skip);
                 }
@@ -131,8 +253,15 @@ pub class BroadPhase {
                 continue;
             }
             let sh = bodies.shape.get(p);
+            // `offer` refuses a pair of which neither is dynamic, or neither is active: say so before the box maths.
+            let planeDynamic : bool = bodies.isDynamic(p);
+            let planeActive : bool = BroadPhase::active(bodies, p);
             for (a of 0..swept) {
                 let i : i32 = self.order[a as i64];
+                if ((!planeDynamic && !bodies.isDynamic(i))
+                    || (!planeActive && !BroadPhase::active(bodies, i))) {
+                    continue;
+                }
                 let b : Aabb3d = self.boxes.get(i);
                 let c : Vec3d = b.center();
                 let h : Vec3d = b.extents();
@@ -151,8 +280,15 @@ pub class BroadPhase {
             return;
         }
         let cap : i32 = maxI(self.room * 2, n);
-        self.order = new i32[cap as i64];
+        var order : i32[] = new i32[cap as i64];
+        for (k of 0..self.prevSwept) {
+            order[k as i64] = self.order[k as i64];
+        }
+        self.order = order;
         self.keys = new f64[cap as i64];
+        self.sweptAt = new i32[cap as i64];
+        self.placedAt = new i32[cap as i64];
+        self.pairCounts = new i32[(cap + 1) as i64];
         self.room = cap;
     }
 
