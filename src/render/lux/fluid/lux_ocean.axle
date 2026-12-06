@@ -49,7 +49,7 @@
 // 64 x 64 floats a cascade and a 128 x 128 gust table, 0.4 MB in all.
 
 use calx::Waves32;
-use calx::{Trig32};
+use calx::{OceanRows32, Trig32};
 use calx::{Vec3f};
 
 use crate::core::math::scalar::{TAU, max, min, smoothstep};
@@ -204,6 +204,14 @@ pub struct LuxWaterSample {
     pub lost : f32 = 0.0;
 }
 
+// How much of each cascade a footprint keeps, 0 to 1, and the gust's share, as `sampleKept` reads them.
+struct LuxoKeeps {
+    pub(file) coarse : f32 = 0.0;
+    pub(file) middle : f32 = 0.0;
+    pub(file) fine   : f32 = 0.0;
+    pub(file) gust   : f32 = 0.0;
+}
+
 // A pair of numbers: two Gaussian draws, or the two slopes of a sample.
 struct LuxGauss {
     pub(file) a : f32 = 0.0;
@@ -218,6 +226,10 @@ class LuxOceanCascade {
     turnSin            : f32;
     h0R                : f32[];
     h0I                : f32[];
+    mirrorR            : f32[];
+    mirrorI            : f32[];
+    heightR            : f32[];
+    heightI            : f32[];
     omega              : f32[];
     kx                 : f32[];
     kz                 : f32[];
@@ -236,6 +248,10 @@ class LuxOceanCascade {
         let cells : i64 = (n as i64) * (n as i64);
         self.h0R = new f32[cells];
         self.h0I = new f32[cells];
+        self.mirrorR = new f32[cells];
+        self.mirrorI = new f32[cells];
+        self.heightR = new f32[cells];
+        self.heightI = new f32[cells];
         self.omega = new f32[cells];
         self.kx = new f32[cells];
         self.kz = new f32[cells];
@@ -270,6 +286,12 @@ class LuxOceanCascade {
         }
         // Both h0(k) and conj(h0(-k)) feed h(k, t): the expected slope variance of the grid is twice this sum.
         self.raw = raw * (2.0 as f32);
+        self.mirror();
+    }
+
+    // The mirrored, conjugated amplitudes `conj(h0(-k))` the time step reads next to `h0(k)`.
+    fn mirror(mut self) : void {
+        OceanRows32::mirrorConj(self.h0R, self.h0I, self.n as i64, mut self.mirrorR, mut self.mirrorI);
     }
 
     // Scales the amplitudes by `factor` (applied to the energy, so the amplitudes take its root).
@@ -280,6 +302,7 @@ class LuxOceanCascade {
             self.h0I[i] = self.h0I[i] * a;
         }
         self.variance = self.raw * factor;
+        self.mirror();
     }
 
     // The expected slope variance of the unscaled grid.
@@ -289,27 +312,28 @@ class LuxOceanCascade {
 
     // The slopes at time `t`: the spectrum moved by each wave's own frequency, then one inverse transform.
     pub(file) fn update(mut self, t : f32, mut fft : LuxFft) : void {
-        let n : i32 = self.n;
-        for (row of 0..n) {
-            for (col of 0..n) {
-                let at : i64 = (row as i64) * (n as i64) + (col as i64);
-                let mirror : i64 = (((n - row) & (n - 1)) as i64) * (n as i64)
-                    + (((n - col) & (n - 1)) as i64);
-                let c : f32 = Trig32::cos(self.omega[at] * t);
-                let s : f32 = Trig32::sin(self.omega[at] * t);
-                // h = h0 e^{iωt} + conj(h0(-k)) e^{-iωt}
-                let ar : f32 = self.h0R[at];
-                let ai : f32 = self.h0I[at];
-                let br : f32 = self.h0R[mirror];
-                let bi : f32 = -self.h0I[mirror];
-                let hr : f32 = ar * c - ai * s + br * c + bi * s;
-                let hi : f32 = ar * s + ai * c - br * s + bi * c;
-                // i kx h for the x slope (real part out), i kz h for the z slope (packed as the imaginary part)
-                let kx : f32 = self.kx[at];
-                let kz : f32 = self.kz[at];
-                self.slopeX[at] = -kx * hi - kz * hr;
-                self.slopeZ[at] = kx * hr - kz * hi;
-            }
+        let cells : i64 = (self.n as i64) * (self.n as i64);
+        // h = h0 e^{iωt} + conj(h0(-k)) e^{-iωt}, eight waves at a time
+        OceanRows32::heightRowsSinCos(
+            self.h0R,
+            self.h0I,
+            self.mirrorR,
+            self.mirrorI,
+            self.omega,
+            t,
+            0,
+            cells,
+            mut self.heightR,
+            mut self.heightI
+        );
+        // i kx h for the x slope (real part out), i kz h for the z slope (packed as the imaginary part)
+        for (at of 0..cells) {
+            let hr : f32 = self.heightR[at];
+            let hi : f32 = self.heightI[at];
+            let kx : f32 = self.kx[at];
+            let kz : f32 = self.kz[at];
+            self.slopeX[at] = -kx * hi - kz * hr;
+            self.slopeZ[at] = kx * hr - kz * hi;
         }
         fft.grid(mut self.slopeX, mut self.slopeZ, true);
     }
@@ -349,7 +373,12 @@ class LuxOceanCascade {
     // The spacing of the grid, metres: a footprint above it cannot see this cascade's shortest waves.
     // Bytes the cascade's spectrum and slope fields hold.
     pub(file) fn bytes(self) : i64 {
-        return (self.h0R.length + self.h0I.length + self.omega.length + self.kx.length + self.kz.length
+        return (self.h0R.length + self.h0I.length + self.mirrorR.length + self.mirrorI.length
+            + self.heightR.length
+            + self.heightI.length
+            + self.omega.length
+            + self.kx.length
+            + self.kz.length
             + self.slopeX.length
             + self.slopeZ.length)
             * 4;
@@ -371,6 +400,9 @@ pub class LuxOcean {
     driftZ : f32[];
     wind   : LuxWind;
     time   : f32 = -1.0;
+    // The gust field's offset at `time`, per axis: it moves downwind, and only `update` changes the time.
+    gustDx : f32 = 0.0;
+    gustDz : f32 = 0.0;
 
     /** The surface the wind `wind` raises, its waves drawn from `seed`; call `update` before sampling. */
     constructor(wind : LuxWind, seed : i64) {
@@ -400,6 +432,7 @@ pub class LuxOcean {
         self.gusts = luxoGustTable();
         self.driftX = luxoDriftTable(LUXO_DRIFT_SEED_X);
         self.driftZ = luxoDriftTable(LUXO_DRIFT_SEED_Z);
+        self.gustMove();
 
         // One factor for the three, so that their summed slope variance is Cox and Munk's for this wind.
         let raw : f32 = self.coarse.rawVariance() + self.middle.rawVariance() + self.fine.rawVariance();
@@ -419,6 +452,7 @@ pub class LuxOcean {
             return;
         }
         self.time = seconds;
+        self.gustMove();
         self.coarse.update(seconds, mut self.fft);
         self.middle.update(seconds, mut self.fft);
         self.fine.update(seconds, mut self.fft);
@@ -461,15 +495,19 @@ pub class LuxOcean {
         let half : f32 = 0.5;
         var sum : LuxWaterSample = LuxWaterSample { slopeX: 0.0, slopeZ: 0.0, lost: 0.0 };
         var squares : f32 = 0.0;
+        // What the taps share: how much of each cascade the footprint keeps, and the gust's share.
+        let keeps : LuxoKeeps = self.keepsFor(plan.fade, fp.along, drifting);
+        // With no span the taps are one point: read it once and add it as often.
+        var same : LuxWaterSample = LuxWaterSample { slopeX: 0.0, slopeZ: 0.0, lost: 0.0 };
+        if (plan.span == 0.0) {
+            same = self.sampleKept(x, z, keeps, drifting);
+        }
         for (k of 0..LUXO_TAPS) {
             let offset : f32 = (((k as f32) + half) / (LUXO_TAPS as f32) - half) * plan.span;
-            let s : LuxWaterSample = self.sampleWith(
-                x + fp.dirX * offset,
-                z + fp.dirZ * offset,
-                plan.fade,
-                fp.along,
-                drifting
-            );
+            var s : LuxWaterSample = same;
+            if (plan.span != 0.0) {
+                s = self.sampleKept(x + fp.dirX * offset, z + fp.dirZ * offset, keeps, drifting);
+            }
             sum = LuxWaterSample {
                 slopeX: sum.slopeX + s.slopeX,
                 slopeZ: sum.slopeZ + s.slopeZ,
@@ -495,30 +533,51 @@ pub class LuxOcean {
     }
 
     fn sampleWith(self, x : f32, z : f32, footprint : f32, reach : f32, drifting : bool) : LuxWaterSample {
+        return self.sampleKept(x, z, self.keepsFor(footprint, reach, drifting), drifting);
+    }
+
+    // How much of each cascade a footprint of `footprint` metres keeps, and the share of the gust field a pixel of
+    // `reach` metres sees; none of it depends on the point.
+    fn keepsFor(self, footprint : f32, reach : f32, drifting : bool) : LuxoKeeps {
+        var gust : f32 = (1.0 as f32);
+        if (drifting) {
+            gust = luxoKeep(reach, LUXO_GUST_CELL * LUXO_GUST_REACH) * LUXO_GUST_SHARE;
+        }
+        return LuxoKeeps {
+            coarse: luxoKeep(footprint, self.coarse.spacing()),
+            middle: luxoKeep(footprint, self.middle.spacing()),
+            fine: luxoKeep(footprint, self.fine.spacing()),
+            gust: gust,
+        };
+    }
+
+    // The slope at (x, z) with the cascades kept as `keeps` says.
+    fn sampleKept(self, x : f32, z : f32, keeps : LuxoKeeps, drifting : bool) : LuxWaterSample {
         var out : LuxWaterSample = LuxWaterSample { slopeX: 0.0, slopeZ: 0.0, lost: 0.0 };
 
-        let wc : f32 = luxoKeep(footprint, self.coarse.spacing());
-        if (wc > 0.0 && drifting) {
+        if (keeps.coarse > 0.0 && drifting) {
             let at : LuxoPoint = self.drifted(LUXO_SIZE_0, x, z);
-            out = luxoAdd(out, self.coarse, at.x, at.z, wc, 1.0);
+            out = luxoAdd(out, self.coarse, at.x, at.z, keeps.coarse, 1.0);
         } else {
-            out = luxoAdd(out, self.coarse, x, z, wc, 1.0);
+            out = luxoAdd(out, self.coarse, x, z, keeps.coarse, 1.0);
         }
-        let wm : f32 = luxoKeep(footprint, self.middle.spacing());
-        if (wm > 0.0 && drifting) {
+        if (keeps.middle > 0.0 && drifting) {
             let at : LuxoPoint = self.drifted(LUXO_SIZE_1, x, z);
-            out = luxoAdd(out, self.middle, at.x, at.z, wm, 1.0);
+            out = luxoAdd(out, self.middle, at.x, at.z, keeps.middle, 1.0);
         } else {
-            out = luxoAdd(out, self.middle, x, z, wm, 1.0);
+            out = luxoAdd(out, self.middle, x, z, keeps.middle, 1.0);
         }
 
         // The finest waves are the wind's: the gust field raises and lowers them patch by patch.
-        let wf : f32 = luxoKeep(footprint, self.fine.spacing());
-        if (wf > 0.0 && drifting) {
-            let at : LuxoPoint = self.drifted(LUXO_SIZE_2, x, z);
-            return luxoAdd(out, self.fine, at.x, at.z, wf, self.gustAt(x, z, reach, drifting));
+        if (drifting) {
+            let gain : f32 = self.gustKept(x, z, keeps.gust);
+            if (keeps.fine > 0.0) {
+                let at : LuxoPoint = self.drifted(LUXO_SIZE_2, x, z);
+                return luxoAdd(out, self.fine, at.x, at.z, keeps.fine, gain);
+            }
+            return luxoAdd(out, self.fine, x, z, keeps.fine, gain);
         }
-        return luxoAdd(out, self.fine, x, z, wf, self.gustAt(x, z, reach, drifting));
+        return luxoAdd(out, self.fine, x, z, keeps.fine, self.gust(x, z));
     }
 
     // The point cascade tiles of `size` metres are read at for the world point (x, z): moved by the drift field, which has
@@ -559,23 +618,29 @@ pub class LuxOcean {
 
     // The gust field at (x, z) as a pixel whose footprint is `reach` metres long sees it from above: patches smaller than
     // that are averaged out, so it is the field itself up to `LUXO_GUST_REACH` cells and 1 from four times that, and what
-    // is left of it is cut to `LUXO_GUST_SHARE`. Left whole, the patches reached the horizon, where one pixel covers many
-    // of them, as regions of rougher and calmer water. The water seen from below (`drifting` false) keeps the field whole.
-    fn gustAt(self, x : f32, z : f32, reach : f32, drifting : bool) : f32 {
-        if (!drifting) {
-            return self.gust(x, z);
+    // is left of it is cut to `LUXO_GUST_SHARE` (`keepsFor` makes that share). Left whole, the patches reached the
+    // horizon, where one pixel covers many of them, as regions of rougher and calmer water. The water seen from below
+    // keeps the field whole. A keep of 0 is exactly 1, so the table is not read then.
+    fn gustKept(self, x : f32, z : f32, keep : f32) : f32 {
+        if (keep == 0.0) {
+            return 1.0;
         }
-        let keep : f32 = luxoKeep(reach, LUXO_GUST_CELL * LUXO_GUST_REACH) * LUXO_GUST_SHARE;
         return (1.0 as f32) + (self.gust(x, z) - (1.0 as f32)) * keep;
     }
 
     // The gust field at (x, z): around 1, from about 0.45 to 1.55, drifting downwind with the time; one bilinear read
     // of the baked table.
     fn gust(self, x : f32, z : f32) : f32 {
-        let drift : f32 = self.time * self.wind.speed * LUXO_GUST_DRIFT;
-        let u : f32 = (x - Trig32::cos(self.wind.angle) * drift) / LUXO_GUST_CELL;
-        let v : f32 = (z - Trig32::sin(self.wind.angle) * drift) / LUXO_GUST_CELL;
+        let u : f32 = (x - self.gustDx) / LUXO_GUST_CELL;
+        let v : f32 = (z - self.gustDz) / LUXO_GUST_CELL;
         return luxoBilinear(self.gusts, LUXO_GUST_CELLS, u, v);
+    }
+
+    // Moves the gust field to `time`: how far downwind it has drifted, split by the wind's direction.
+    fn gustMove(mut self) : void {
+        let drift : f32 = self.time * self.wind.speed * LUXO_GUST_DRIFT;
+        self.gustDx = Trig32::cos(self.wind.angle) * drift;
+        self.gustDz = Trig32::sin(self.wind.angle) * drift;
     }
 }
 

@@ -31,8 +31,9 @@ use calx::{Vec3f};
 /** Points of light an entry holds: a 3 by 3 lattice over the face. */
 pub const FACE_POINTS : i32 = 9;
 
-// Floats an entry holds, and the stamp of a slot that holds nothing: one no epoch can make.
+// Floats of one lattice, of an entry (the light now, then the light of the epoch before it), and the stamp of a slot that holds nothing: one no epoch can make.
 const FACE_FLOATS : i64 = 27;
+const FACE_STRIDE : i64 = 54;
 const FACE_EMPTY : i64 = -9223372036854775807;
 
 /** What a face gives a pixel. */
@@ -111,6 +112,16 @@ pub fn faceMix(data : f32[], base : i64, u : f32, v : f32) : Vec3f {
     };
 }
 
+// The step of a round at which face `key` changes epoch: a multiplicative hash of the whole key, so that neighbouring
+// faces (whose keys differ in a few high bits) take different turns and the work and the change are spread evenly.
+fn faceTurn(key : i64, spread : i32) : i64 {
+    let a : i64 = key & 4194303;
+    let b : i64 = (key >> 22) & 4194303;
+    let c : i64 = (key >> 44) & 1048575;
+    let h : i64 = (a * 73856093) ^ (b * 19349663) ^ (c * 83492791);
+    return (h ^ (h >> 13) ^ (h >> 27)) & ((spread - 1) as i64);
+}
+
 /**
  * The epoch of face `key` for a light that drifts: `base` is the caller's epoch for changes that touch everything
  * at once, `phase` a count that goes up while the light drifts (a frame, a tick), and `spread` (a power of two, 1024
@@ -123,8 +134,30 @@ pub fn faceMix(data : f32[], base : i64, u : f32, v : f32) : Vec3f {
  * faces at a time instead of all at once, which would be a slow picture every time it happened.
  */
 pub fn faceStagger(key : i64, base : i32, phase : i32, spread : i32) : i64 {
-    let turn : i64 = (key ^ (key >> 16) ^ (key >> 29) ^ (key >> 42)) & ((spread - 1) as i64);
+    let turn : i64 = faceTurn(key, spread);
     return (base as i64) * 4294967296 + ((phase as i64) + turn) / (spread as i64);
+}
+
+/**
+ * How far face `key` has gone from the light of its previous epoch to the light of its current one: 1 / `spread` at the
+ * step the epoch began, 1 at the last (the same turn as `faceStagger`). The face's light then ends each epoch exactly at
+ * the light the next one starts from, so it moves a little every step and never jumps.
+ */
+pub fn faceBlend(key : i64, phase : i32, spread : i32) : f32 {
+    let turn : i64 = faceTurn(key, spread);
+    let within : i64 = ((phase as i64) + turn) % (spread as i64);
+    return ((within + 1) as f32) / (spread as f32);
+}
+
+// The light at (u, v) of the entry at `base` of `data`, between the lattice of the epoch before (at `base + 27`, when
+// the entry has one) and the lattice of its own epoch by `mix`.
+fn faceShown(data : f32[], base : i64, hasPrev : bool, mix : f32, u : f32, v : f32) : Vec3f {
+    let now : Vec3f = faceMix(data, base, u, v);
+    if (!hasPrev) {
+        return now;
+    }
+    let before : Vec3f = faceMix(data, base + FACE_FLOATS, u, v);
+    return before.plus(now.minus(before).scaled(mix));
 }
 
 /** The faces one chunk of a picture computed and has not published yet, which it also reads back. */
@@ -135,6 +168,7 @@ pub class LumenFaceBatch {
     data    : f32[];
     pending : i32[];
     queued  : u8[];
+    prior   : u8[];
     waiting : i32 = 0;
 
     /** A batch of `slots` faces; `slots` is a power of two. */
@@ -142,22 +176,46 @@ pub class LumenFaceBatch {
         self.mask = (slots - 1) as i64;
         self.keys = new i64[slots as i64];
         self.stamps = new i64[slots as i64];
-        self.data = new f32[(slots as i64) * FACE_FLOATS];
+        self.data = new f32[(slots as i64) * FACE_STRIDE];
         self.pending = new i32[slots as i64];
         self.queued = new u8[slots as i64];
+        self.prior = new u8[slots as i64];
         for (k of 0..slots) {
             self.stamps[k as i64] = FACE_EMPTY;
             self.queued[k as i64] = 0;
+            self.prior[k as i64] = (0 as u8);
         }
     }
 
     /** The light of face `key` at (`u`, `v`) if this batch holds it for `epoch`; `full` asks for its lattice. */
     pub fn read(self, key : i64, epoch : i64, full : bool, u : f32, v : f32) : FaceLight {
+        return self.readBlend(key, epoch, full, u, v, 1.0);
+    }
+
+    /**
+     * `read` for a face that moves between epochs: between the light the face had in the epoch before (when the batch
+     * knows it, see `keepPrior`) and its light now, `mix` of the way (0 the earlier, 1 the later).
+     */
+    pub fn readBlend(self, key : i64, epoch : i64, full : bool, u : f32, v : f32, mix : f32) : FaceLight {
         let s : i64 = faceSlot(key, self.mask);
         if (self.keys[s] != key || !faceServes(self.stamps[s], epoch, full)) {
             return FaceLight {};
         }
-        return FaceLight { ok: true, light: faceMix(self.data, s * FACE_FLOATS, u, v) };
+        return FaceLight {
+            ok: true,
+            light: faceShown(self.data, s * FACE_STRIDE, self.prior[s] != 0, mix, u, v),
+        };
+    }
+
+    /**
+     * Gives the entry in `slot` the light that `cache` holds for face `key` at `epoch` (the epoch before the entry's own)
+     * as its light of the earlier epoch, when it holds one; the entry then shows a blend of the two.
+     */
+    pub fn keepPrior(mut self, slot : i64, cache : LumenFaceCache, key : i64, epoch : i64) : void {
+        self.prior[slot] = (0 as u8);
+        if (cache.copyLattice(key, epoch, mut self.data, slot * FACE_STRIDE + FACE_FLOATS)) {
+            self.prior[slot] = (1 as u8);
+        }
     }
 
     /**
@@ -174,12 +232,13 @@ pub class LumenFaceBatch {
         }
         self.keys[s] = key;
         self.stamps[s] = faceStamp(epoch, full);
+        self.prior[s] = (0 as u8);
         return s;
     }
 
     /** Gives point `point` (0..8: `j * 3 + i`, at (i / 2, j / 2) on the face) of the entry in `slot` its light. */
     pub fn set(mut self, slot : i64, point : i32, light : Vec3f) : void {
-        let at : i64 = slot * FACE_FLOATS + (point as i64) * 3;
+        let at : i64 = slot * FACE_STRIDE + (point as i64) * 3;
         self.data[at] = light.x;
         self.data[at + 1] = light.y;
         self.data[at + 2] = light.z;
@@ -197,7 +256,13 @@ pub class LumenFaceBatch {
         let n : i32 = self.waiting;
         for (k of 0..n) {
             let from : i64 = self.pending[k as i64] as i64;
-            cache.take(self.keys[from], self.stamps[from], self.data, from * FACE_FLOATS);
+            cache.take(
+                self.keys[from],
+                self.stamps[from],
+                self.data,
+                from * FACE_STRIDE,
+                self.prior[from] != 0
+            );
             self.queued[from] = 0;
         }
         self.waiting = 0;
@@ -216,18 +281,21 @@ pub class LumenFaceCache {
     keys   : i64[];
     stamps : i64[];
     data   : f32[];
+    prior  : u8[];
 
     /** How many faces were published since the cache was made. */
     pub published : i64 = 0;
 
-    /** A cache of `slots` faces; `slots` is a power of two. It takes 124 bytes a face. */
+    /** A cache of `slots` faces; `slots` is a power of two. It takes 217 bytes a face. */
     constructor(slots : i32) {
         self.mask = (slots - 1) as i64;
         self.keys = new i64[slots as i64];
         self.stamps = new i64[slots as i64];
-        self.data = new f32[(slots as i64) * FACE_FLOATS];
+        self.data = new f32[(slots as i64) * FACE_STRIDE];
+        self.prior = new u8[slots as i64];
         for (k of 0..slots) {
             self.stamps[k as i64] = FACE_EMPTY;
+            self.prior[k as i64] = (0 as u8);
         }
     }
 
@@ -236,11 +304,59 @@ pub class LumenFaceCache {
      * that holds the face's lattice and refuses one that is flat. Safe from any thread while nothing publishes.
      */
     pub fn read(self, key : i64, epoch : i64, full : bool, u : f32, v : f32) : FaceLight {
-        let s : i64 = faceSlot(key, self.mask);
-        if (self.keys[s] != key || !faceServes(self.stamps[s], epoch, full)) {
+        return self.readBlend(key, epoch, full, u, v, 1.0);
+    }
+
+    /** `read` for a face that moves between epochs: `mix` of the way from its earlier light (0) to its light now (1). */
+    pub fn readBlend(self, key : i64, epoch : i64, full : bool, u : f32, v : f32, mix : f32) : FaceLight {
+        let s : i64 = self.find(key);
+        if (s < 0 || !faceServes(self.stamps[s], epoch, full)) {
             return FaceLight {};
         }
-        return FaceLight { ok: true, light: faceMix(self.data, s * FACE_FLOATS, u, v) };
+        return FaceLight {
+            ok: true,
+            light: faceShown(self.data, s * FACE_STRIDE, self.prior[s] != 0, mix, u, v),
+        };
+    }
+
+    // The slot that holds face `key`, or -1. A face may sit in either slot of its pair: two faces that hash to one pair
+    // both stay, where a single slot made them throw each other out every picture and lose the light each had before.
+    fn find(self, key : i64) : i64 {
+        let a : i64 = faceSlot(key, self.mask) & (self.mask - 1);
+        if (self.keys[a] == key) {
+            return a;
+        }
+        if (self.keys[a + 1] == key) {
+            return a + 1;
+        }
+        return -1;
+    }
+
+    // The slot a new entry of face `key` goes to: the one that holds the face, else an empty one, else the one that
+    // holds the older light.
+    fn place(self, key : i64) : i64 {
+        let held : i64 = self.find(key);
+        if (held >= 0) {
+            return held;
+        }
+        let a : i64 = faceSlot(key, self.mask) & (self.mask - 1);
+        if (self.stamps[a + 1] < self.stamps[a]) {
+            return a + 1;
+        }
+        return a;
+    }
+
+    // Copies the lattice kept for face `key` at `epoch` (the current light of an entry, flat or full) to `at` in
+    // `into`; false when the cache holds the face for another epoch.
+    pub(crate) fn copyLattice(self, key : i64, epoch : i64, mut into : f32[], at : i64) : bool {
+        let s : i64 = self.find(key);
+        if (s < 0 || !faceServes(self.stamps[s], epoch, false)) {
+            return false;
+        }
+        for (f of 0..FACE_FLOATS) {
+            into[at + f] = self.data[s * FACE_STRIDE + f];
+        }
+        return true;
     }
 
     /**
@@ -253,9 +369,12 @@ pub class LumenFaceCache {
         return n;
     }
 
-    /** Takes in one entry: the face `key` with the stamp `stamp` and the 27 floats at `from` in `data`. */
-    pub(crate) fn take(mut self, key : i64, stamp : i64, data : f32[], from : i64) : void {
-        let to : i64 = faceSlot(key, self.mask);
+    /**
+     * Takes in one entry: the face `key` with the stamp `stamp` and the floats at `from` in `data`: its lattice, and the
+     * lattice of the epoch before it when `prior`.
+     */
+    pub(crate) fn take(mut self, key : i64, stamp : i64, data : f32[], from : i64, prior : bool) : void {
+        let to : i64 = self.place(key);
         // A lattice is not given up for one flat light of the same face and epoch: two chunks may have asked for the
         // face at two sizes, and whichever is published last must not undo the better answer.
         if (self.keys[to] == key && self.stamps[to] == stamp + 1 && (stamp & 1) == 0) {
@@ -263,8 +382,10 @@ pub class LumenFaceCache {
         }
         self.keys[to] = key;
         self.stamps[to] = stamp;
-        for (f of 0..FACE_FLOATS) {
-            self.data[to * FACE_FLOATS + f] = data[from + f];
+        self.prior[to] = prior ? (1 as u8) : (0 as u8);
+        let floats : i64 = prior ? FACE_STRIDE : FACE_FLOATS;
+        for (f of 0..floats) {
+            self.data[to * FACE_STRIDE + f] = data[from + f];
         }
     }
 }

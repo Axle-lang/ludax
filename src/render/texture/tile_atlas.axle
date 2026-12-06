@@ -1,0 +1,198 @@
+// tile_atlas — many small square tiles, each with its mip chain, read nearest or bilinear at a level of detail.
+//
+// A tile is `edge` x `edge` texels (a power of two) of linear albedo and a glow factor, plus two relief slopes (the
+// height difference across a texel along u and along v). A procedural look costs a handful of hashes per texel, so a
+// program computes each tile once, puts its full-size texels in, and has the atlas build the chain: each level is the
+// 2 x 2 average of the one above it, in linear light. A chain is what stops a distant texture shimmering: when a pixel
+// covers several texels the reader takes the level whose texels are about a pixel across instead of whichever texel the
+// ray landed on. Level 0 read up close is a crisp square; the coarser levels are read bilinearly and a fractional level
+// blends two of them. A tile is stored whole (all levels one after another) so a read touches one run of memory.
+//
+// The atlas knows nothing of what the tiles show: the program decides which tile is which block, which tiles move with
+// time (those it computes on demand and never puts in), and what the relief means for its normals.
+
+use calx::{Addressing32, Vec2f, Vec3f};
+
+use crate::core::field::lux_noise::luxNoiseFloor;
+use crate::core::math::scalar::min;
+
+/** What a read of the atlas gives: the colour and the glow of the point. */
+pub struct AtlasSample {
+    /** Linear albedo. */
+    pub albedo : Vec3f = Vec3f { x: (1.0 as f32), y: (1.0 as f32), z: (1.0 as f32) };
+
+    /** Multiplier of the surface's emission. */
+    pub glow : f32 = (1.0 as f32);
+}
+
+/** The tile store. */
+pub class TileAtlas {
+    edge    : i32;
+    levels  : i32;
+    perTile : i32;
+    starts  : i32[];
+    albedo  : f32[];
+    glow    : f32[];
+    relief  : f32[];
+
+    /** An atlas of `tiles` tiles of `edge` x `edge` texels; `edge` must be a power of two of at least 2. */
+    constructor(tiles : i32, edge : i32) {
+        self.edge = edge;
+        var levels : i32 = 1;
+        var size : i32 = edge;
+        while (size > 1) {
+            size = size / 2;
+            levels = levels + 1;
+        }
+        self.levels = levels;
+        self.starts = new i32[(levels + 1) as i64];
+        var at : i32 = 0;
+        for (l of 0..levels) {
+            self.starts[l as i64] = at;
+            let s : i32 = edge >> l;
+            at = at + s * s;
+        }
+        self.starts[levels as i64] = at;
+        self.perTile = at;
+        let n : i64 = tiles as i64;
+        self.albedo = new f32[n * at * 3];
+        self.glow = new f32[n * at];
+        self.relief = new f32[n * edge * edge * 2];
+    }
+
+    /** The texels along a tile's edge. */
+    pub fn edgeTexels(self) : i32 {
+        return self.edge;
+    }
+
+    /** Bytes the atlas holds: albedo, glow and relief of every tile, all levels. */
+    pub fn bytes(self) : i64 {
+        return (self.albedo.length + self.glow.length + self.relief.length) * 4;
+    }
+
+    /** Puts the full-size texel (ix, iy) of tile `tile`: its albedo and glow. */
+    pub fn put(mut self, tile : i32, ix : i32, iy : i32, albedo : Vec3f, glow : f32) : void {
+        let at : i64 = (tile as i64) * self.perTile + (iy * self.edge + ix) as i64;
+        self.albedo[at * 3] = albedo.x;
+        self.albedo[at * 3 + 1] = albedo.y;
+        self.albedo[at * 3 + 2] = albedo.z;
+        self.glow[at] = glow;
+    }
+
+    /** Puts the relief slopes of texel (ix, iy) of tile `tile`: how the height rises along u and along v. */
+    pub fn putRelief(mut self, tile : i32, ix : i32, iy : i32, du : f32, dv : f32) : void {
+        let r : i64 = (tile as i64) * (self.edge * self.edge) + (iy * self.edge + ix) as i64;
+        self.relief[r * 2] = du;
+        self.relief[r * 2 + 1] = dv;
+    }
+
+    /** Builds every coarser level of tile `tile` from its full-size texels. */
+    pub fn bakeMips(mut self, tile : i32) : void {
+        for (level of 1..self.levels) {
+            self.bakeLevel(tile as i64, level);
+        }
+    }
+
+    // Mip level `level` of tile `tile`: each texel the average of the 2 x 2 texels of the level above it.
+    fn bakeLevel(mut self, tile : i64, level : i32) : void {
+        let size : i32 = self.edge >> level;
+        let from : i32 = self.edge >> (level - 1);
+        for (y of 0..size) {
+            for (x of 0..size) {
+                let at : i64 = tile * self.perTile + (self.starts[level as i64] + y * size + x) as i64;
+                var r : f32 = 0.0;
+                var g : f32 = 0.0;
+                var bl : f32 = 0.0;
+                var e : f32 = 0.0;
+                for (k of 0..4) {
+                    let src : i64 = tile * self.perTile
+                        + (self.starts[(level - 1) as i64] + (y * 2 + k / 2) * from + x * 2 + k % 2) as i64;
+                    r = r + self.albedo[src * 3];
+                    g = g + self.albedo[src * 3 + 1];
+                    bl = bl + self.albedo[src * 3 + 2];
+                    e = e + self.glow[src];
+                }
+                self.albedo[at * 3] = r * (0.25 as f32);
+                self.albedo[at * 3 + 1] = g * (0.25 as f32);
+                self.albedo[at * 3 + 2] = bl * (0.25 as f32);
+                self.glow[at] = e * (0.25 as f32);
+            }
+        }
+    }
+
+    /**
+     * The colour of the point (u, v), in texels of the full tile (0 to `edge`), read at level of detail `lod`: 0 is the
+     * full texture as a crisp square, each step halves it, and a fraction blends two levels.
+     */
+    pub fn sample(self, tile : i32, u : f32, v : f32, lod : f32) : AtlasSample {
+        let t : i64 = tile as i64;
+        if (lod <= 0.0) {
+            return self.nearestAt(t, u, v);
+        }
+        var level : i32 = lod as i32;
+        if (level > self.levels - 2) {
+            level = self.levels - 2;
+        }
+        let mix : f32 = min(lod - level as f32, 1.0);
+        let a : AtlasSample = level > 0 ? self.bilinear(t, level, u, v) : self.nearestAt(t, u, v);
+        let b : AtlasSample = self.bilinear(t, level + 1, u, v);
+        return AtlasSample { albedo: a.albedo.lerp(b.albedo, mix), glow: a.glow + (b.glow - a.glow) * mix };
+    }
+
+    /** The relief slopes of texel (ix, iy) of tile `tile` along u and v, scaled by `keep` (1 up close, 0 when far). */
+    pub fn reliefAt(self, tile : i32, ix : i32, iy : i32, keep : f32) : Vec2f {
+        let r : i64 = (tile as i64) * (self.edge * self.edge) + (iy * self.edge + ix) as i64;
+        return Vec2f { x: self.relief[r * 2] * keep, y: self.relief[r * 2 + 1] * keep };
+    }
+
+    // The texel under the point (u, v) of the full tile, the edge texel for a point outside it.
+    fn nearestAt(self, tile : i64, u : f32, v : f32) : AtlasSample {
+        return self.nearest(
+            tile,
+            Addressing32::wrapClamp(u as i32, self.edge),
+            Addressing32::wrapClamp(v as i32, self.edge)
+        );
+    }
+
+    fn nearest(self, tile : i64, ix : i32, iy : i32) : AtlasSample {
+        let at : i64 = tile * self.perTile + (iy * self.edge + ix) as i64;
+        return AtlasSample {
+            albedo: Vec3f { x: self.albedo[at * 3], y: self.albedo[at * 3 + 1], z: self.albedo[at * 3 + 2] },
+            glow: self.glow[at],
+        };
+    }
+
+    // Bilinear read of mip level `level` of a tile at (u, v) in texel units of the full texture.
+    fn bilinear(self, tile : i64, level : i32, u : f32, v : f32) : AtlasSample {
+        let size : i32 = self.edge >> level;
+        let scale : f32 = (size as f32) * ((1.0 as f32) / (self.edge as f32));
+        let fu : f32 = u * scale - (0.5 as f32);
+        let fv : f32 = v * scale - (0.5 as f32);
+        let x0f : i32 = luxNoiseFloor(fu);
+        let y0f : i32 = luxNoiseFloor(fv);
+        let tx : f32 = fu - x0f as f32;
+        let ty : f32 = fv - y0f as f32;
+        let x0 : i32 = Addressing32::wrapClamp(x0f, size);
+        let x1 : i32 = Addressing32::wrapClamp(x0f + 1, size);
+        let y0 : i32 = Addressing32::wrapClamp(y0f, size);
+        let y1 : i32 = Addressing32::wrapClamp(y0f + 1, size);
+        let base : i64 = tile * self.perTile + self.starts[level as i64] as i64;
+        let a : i64 = base + (y0 * size + x0) as i64;
+        let b : i64 = base + (y0 * size + x1) as i64;
+        let c : i64 = base + (y1 * size + x0) as i64;
+        let d : i64 = base + (y1 * size + x1) as i64;
+        let top : Vec3f = Vec3f {
+            x: self.albedo[a * 3],
+            y: self.albedo[a * 3 + 1],
+            z: self.albedo[a * 3 + 2],
+        }.lerp(Vec3f { x: self.albedo[b * 3], y: self.albedo[b * 3 + 1], z: self.albedo[b * 3 + 2] }, tx);
+        let bottom : Vec3f = Vec3f {
+            x: self.albedo[c * 3],
+            y: self.albedo[c * 3 + 1],
+            z: self.albedo[c * 3 + 2],
+        }.lerp(Vec3f { x: self.albedo[d * 3], y: self.albedo[d * 3 + 1], z: self.albedo[d * 3 + 2] }, tx);
+        let glowTop : f32 = self.glow[a] + (self.glow[b] - self.glow[a]) * tx;
+        let glowBottom : f32 = self.glow[c] + (self.glow[d] - self.glow[c]) * tx;
+        return AtlasSample { albedo: top.lerp(bottom, ty), glow: glowTop + (glowBottom - glowTop) * ty };
+    }
+}
