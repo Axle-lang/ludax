@@ -62,12 +62,36 @@ An entry is good for one epoch. Two kinds of change:
 `faceStagger(key, base, phase, 16)` is the epoch of a face: `base * 2^32 + ((phase + turn(key)) / 16)`, 64 bits wide
 so that a game left running never comes back to an epoch it has used (at 32 bits it would have, after a few minutes
 of a picture at rest), where
-`turn(key)` is 4 bits mixed from the key. Each face changes epoch once in 16 steps and each step changes one face in
+`turn(key)` is 4 bits of a multiplicative hash of the whole key (the first version xor-folded a few bits of the key, so the
+faces of an 8 by 8 patch of ground shared one turn and a floor changed its slope all at once). Each face changes epoch once in 16 steps and each step changes one face in
 16 (checked on 4000 keys: between 125 and 500 a step, 250 expected). A light that moves a little all the time is
 followed a few faces at a time; lighting all of them in one frame was a slow frame every time it happened (p99 of a
 walk under a running clock: 55 to 83 ms, against 35 to 46 staggered).
 
 Two neighbouring faces may be a quarter of a second of sun apart: a hundredth of a degree.
+
+### 3.4 A face moves between epochs, it does not jump
+
+A face that is lit again once in 16 steps and shows the new light at once changes by a step on its turn: with one
+face in 16 stepping every frame the picture crawled, and a clock that advanced in ticks made it a visible beat (see
+`games/blockland/doc/RENDERER.md`, "Does the light flow"). An entry therefore holds two lattices: the light of its
+epoch and the light the face had in the epoch before (`prior`: copied from the cache by `LumenFaceBatch.keepPrior`
+when the entry is begun, and carried through `publish`). `readBlend(key, epoch, full, u, v, mix)` shows
+
+```
+shown = prior + (now - prior) * mix        mix = faceBlend(key, phase, 16) = (((phase + turn) mod 16) + 1) / 16
+```
+
+so a face's light ends each epoch exactly at the light the next one starts from (1 at the last step, 1/16 + the new
+slope at the first): it moves a little every step and never jumps. It trails the sun by 16 to 32 steps (a quarter to
+half a second: about a degree at day speed 10). A face with no earlier light (first seen, or its base epoch changed)
+shows its new light at once.
+
+A face's earlier light lives in the cache's slot, which is why the cache is two-way: it was direct-mapped, and two
+faces on one slot threw each other out every picture, so about a third of the faces of a view (a 131 072-slot cache
+against some 55 000 faces) were lit again every frame, never kept, and had no earlier light to blend from; they showed
+as jumps at their turn. A face now sits in either slot of its pair, and a new face takes the empty slot, else the one
+that holds the older light.
 
 ## 4. Algorithm
 
@@ -81,7 +105,7 @@ between two stages, one thread:
     for each chunk: cache.publish(batch)
 ```
 
-Both are direct-mapped tables: one face a slot, the newer face wins. A batch lists the slots it has written since it
+The batch is a direct-mapped table (one face a slot, the newer face wins); the cache is two-way (3.4). A batch lists the slots it has written since it
 was last published, so publishing copies only what is new.
 
 ## 5. In blockland
@@ -100,6 +124,13 @@ A pixel's radiance is `albedo * face light * keep + add`.
 Two things changed in the look, on purpose: the light is seen along the normal, so the faint sheen of the ground at
 a grazing angle is gone; and the specular part is multiplied by the texel's albedo.
 
+A face's light is the face's alone: `pointLight` takes its normal from the side the key names and its place along
+that axis from the cell (the boundary for cubes, the cell's own centre for model surfaces), and `latticeWanted`
+measures the lattice-or-flat choice to the face's centre. Taken from the first pixel's hit instead (the slanted
+quads of plants, the inset tops of slabs), a face got a different light each time its turn came round and
+whichever chunk published last decided which one stayed: plants and edges of a still jungle picture dipped by a
+third for one frame in four. The selftest's still-field check (`McSelfTest::still`) holds this.
+
 ### 5.1 A picture at rest
 
 Nothing a pixel sees changes while the camera rests; only the light does. The stage `Relight` therefore traces
@@ -111,19 +142,19 @@ light and puts the air of the view before it:
 hdr = albedo_accumulated * face light(u, v) * keep(z) + add(d, z)
 ```
 
-Each relight moves the faces' turns on by 4 of the 16 steps; the whole picture is drawn again once in 24 relights,
-for the sky, the mirrors and the edges (an edge keeps the blend it settled to). Cost: `P` reads, 1.7 ms a frame on
-average, against a full frame 8 times a second before (80 % of the pool with the clock running).
+Each relight moves the faces' turns on by one of the 16 steps, and a relight is made every frame (the clock advances by
+the frame's time, not in game ticks): a sixteenth of the faces take their turn a frame. Cost: `P` reads, 1.7 ms a frame
+on average, against a full frame 8 times a second before (80 % of the pool with the clock running).
 
 ## 6. Complexity
 
 | | Time | Memory |
 |---|---|---|
-| Read | one slot, 12 floats, a bilinear blend | — |
+| Read | one of two slots, 12 floats (24 with an earlier light), a bilinear blend | — |
 | Miss | 9 shadings (or 1), once a face an epoch | — |
 | Publish | the new entries of 360 batches, serial | — |
-| Cache | — | 131 072 faces x 124 bytes = 16.3 MB |
-| Batches | — | 360 chunks x 256 faces x 129 bytes (124 plus `pending`, 4 B, and `queued`, 1 B) = 11.9 MB |
+| Cache | — | 131 072 faces x 217 bytes (two lattices, 216, and `prior`, 1 B) = 28.4 MB |
+| Batches | — | 360 chunks x 256 faces x 222 bytes (216 plus `pending`, 4 B, `queued` and `prior`, 1 B each) = 20.5 MB |
 
 Measured on 12 workers, 1280 x 720, head turning (machine also running the game):
 
@@ -140,9 +171,9 @@ Two consecutive frames of a slow turn, bytes more than 8 levels apart: 9.6 % to 
 
 ## 7. Tests
 
-`tests/src/render_facecache.axle`, 28 checks: the lattice (exactness, continuity, the border), epochs and keys, flat
+`tests/src/render_facecache.axle`, 38 checks: the lattice (exactness, continuity, the border), epochs and keys, flat
 against full, publishing (found in the batch at once, in the cache after; a face two chunks computed; a batch lists
-a face once), a crowded cache, the turns of `faceStagger`.
+a face once), a crowded cache, the turns of `faceStagger`, the blend between epochs and the two-way cache.
 
 ## 8. Open
 

@@ -46,7 +46,7 @@ short:
 
 ```axle
 let ray : Ray3f = Ray3f::make(Vec3f::make(ox, oy, oz), dir);
-let hit : LumenHit = scene.trace(ray, 60.0, true, 0);
+let hit : SurfaceHit = scene.trace(ray, 60.0, true, 0);
 ```
 
 Prefer, in this order: an existing value type (`Vec2f`, `Vec3f`, `Ray3f`, `Rect`), a small `struct` of the values

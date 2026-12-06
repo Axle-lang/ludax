@@ -4,8 +4,8 @@ Ludax is one crate organised in layers. A module imports from its own layer or b
 
 | Layer | Directory | Responsibility |
 |---|---|---|
-| 1 | `src/core` | maths, memory, containers (packed and paletted ones included), ids, random numbers, time, log, jobs, profiler, test harness |
-| 2 | `src/data` | virtual file system, asset database, importers (glTF, `.bbmodel`, images, audio), serialisation (NBT, name tables), codecs (LZ4, inflate/deflate), sector region files, zip archives, whole-file reads and writes (`files.axle`) |
+| 1 | `src/core` | maths, memory, containers (packed and paletted ones, the pinned LRU pool), hashes (MD5, SHA-256), ids, random numbers, time, log, jobs, profiler, test harness |
+| 2 | `src/data` | virtual file system, asset database, importers (glTF, `.bbmodel`, images, audio), serialisation (NBT, name tables, typed-array blobs), codecs (LZ4, inflate/deflate), sector region files, zip archives, whole-file reads and writes (`files.axle`) |
 | 3 | `src/world` | sparse-set ECS, scenes, transform hierarchy, spatial indices |
 | 4 | `src/sim` | `kinetic` physics, `fluid` water, animation, audio, navigation, particles |
 | 5 | `src/render` | scene extraction, render graph, command stream, CPU backend, the lighting library, the path-lit picture (`pathlight`) and the layered light (`lux`) |

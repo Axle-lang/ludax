@@ -45,6 +45,8 @@ Every chapter follows the same plan, so a reader knows where to look:
 | 3 | `render/` | [3.18 Small things](render/18-shapes.md) | Shapes of a few boxes inside a cell: exact rays and shadows, diffuse light by the share they leave open, emitters |
 | 4 | `engine/` | [4.1 The job pool](engine/01-job-pool.md) | Chunks, scaling, why one worker a core |
 | 5 | `history/` | [5.1 What was tried, by technique](history/techniques.md) | Every procedure tried, grouped by the problem it solves: the Axle it was built with, its measured cost, why it stayed or went |
+| 5 | `history/` | [5.2 The data, simulation and tooling pass](history/data-and-sim-pass.md) | What the December 2026 pass changed, by area, what it measured and which check pins it |
+| 5 | `history/` | [5.3 What blockland handed to the core](history/blockland-core-pass.md) | Which of the game's pieces became engine or calx code, what was measured, and which were refused and why |
 
 Chapters 3.x describe the path-lit voxel picture: the engine's `src/render/pathlight` (sky, shading, display) and the
 frame of `games/blockland` that drives it. `examples/rendering/lumen` uses the same sky, shading and display.

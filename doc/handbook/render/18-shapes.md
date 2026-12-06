@@ -13,7 +13,7 @@ program marks such blocks with its own kind (dusk: `LumenKind::Shape`) and calls
 | a ray seen by the camera or a reflection | stops at the nearest box face (slab test), with its normal; goes on past the cell otherwise | yes |
 | a lamp's shadow ray | blocked only where a box is: the shadow is the object's own outline | yes |
 | the baked flood and sky (diffuse light) | the cell stops the share its boxes cover: `open = 1 - (a_x + a_y + a_z) / 3`, `a_k` the cover of the boxes' projection along axis `k`; light goes past a flower almost whole, a lever a little less | an average over directions, as a baked volume must be |
-| an emitter (a torch) | its head glows (texels from row 10 up), the flood is lit by its block (`BlockLight::lamp`), and a small point lamp (`LumenLampSpec`, radius 0.15 m, flickering) lights the surroundings with shadow rays | yes |
+| an emitter (a torch) | its head glows (texels from row 10 up), the flood is lit by its block (`BlockLight::lamp`), and a small point lamp (`LampSpec`, radius 0.15 m, flickering) lights the surroundings with shadow rays | yes |
 
 The slab test: for each axis the interval of `t` where the ray is between the box's two planes, `[min(t0, t1),
 max(t0, t1)]` with `t_i = (plane_i - o) / d`; the box is hit on `[max of the entries, min of the exits]` if not empty,

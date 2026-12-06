@@ -18,6 +18,10 @@ alone where it loses.
 | Chapman function (optical depth of the sky) | `Chapman64` | 1 500 ns to 42 ns a call, same value to 7e-9 |
 | dispersion of the waves | `Waves32::omega(k, depth, g)` | the sea's frequencies follow `tanh(k depth)`: the long waves of a bay 7 m deep are slower than deep water makes them |
 | `java.util.Random` (blockland) | `JavaRandom` | call-for-call; the game's 1 614 Minecraft vectors pass |
+| Fourier transform of the ocean's grids | `Fft32` / `FftPlan` (`LuxFft` keeps its interface and owns the plan and scratch) | planar `f32`, blocked transposition for the columns; the one-stage form, which wins at `x86-64-v2` |
+| the ocean's time step (`h0 e^{iwt} + conj(h0(-k)) e^{-iwt}`) | `OceanRows32::heightRowsSinCos` on `SinCosPure::sincosX8` | `LuxOcean::update` 286 to about 145 µs for the three 64x64 cascades with the transform; the slopes moved by one ulp at most, three pinned hashes of `regress_water` refreshed |
+| CRC-32 of PNG chunks, regions, the command stream | `Crc32::crcSlice8` behind `data/bytes` `Crc32` (`ByteBuf` stores `u8[]`, the type calx takes) | 1.19 µs a KiB before, 0.35 after on 4 MiB, same sums; a range not starting at 0 is copied out (calx takes a prefix) |
+| FNV-1a of an asset's bytes | `Hash64::fnv1a64` through `ByteBuf::hash` | same function, same values |
 
 What stays in `core/math/trig.axle`, and why: `sqrt` / `sqrtD` (zero for a negative or not-a-number input: the shading takes the root of
 `1 - x*x`, which is -1e-8 now and then), `acos` / `asin` (+ D: the argument is clamped to -1..1, as a dot product of two unit vectors
@@ -32,6 +36,7 @@ They stay in ludax because they are written in the restricted subset the GLSL tr
 ## Left alone
 
 - `Fft32`: loses to the scalar transform at the default target.
+- `Adler32`: its batching is what `data/bytes` does, over `i32` sums in blocks of 2048 bytes; calx's takes a `u8[]` prefix, so the range copy of a non-zero start would be paid for nothing. The plain two-modulo loop it replaced cost 1.6 ns a byte, the batched one 0.18.
 - `VoxelWalker32`: 2.2 to 2.6 times slower than the hand-written walk; the renderer's walk is the hot loop.
 - The scalar `Fast` functions: slower than the hardware on the target the engine builds for.
 - ludax's `atan2Quick` / `asinQuick`: a coarser, cheaper point than calx's `atan2Fast` (1.2e-5 rad, for table lookups by direction).
