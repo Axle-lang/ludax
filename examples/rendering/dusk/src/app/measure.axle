@@ -1,0 +1,655 @@
+// measure — the modes that measure the renderer instead of showing a picture.
+//
+// `bench` times the stages of a frame, `flicker` measures how much a still picture changes from frame to frame
+// (the number the temporal and spatial filters exist to keep near zero), `settle` measures the shimmer after the
+// camera stops, `golden` prints the fingerprints of reference frames, and `prof` measures the renderer's inner
+// loops one call at a time. All of them drive the same `LumenSession` the window does, so what they time is what a
+// player gets, and none opens a window. Their output is text; the pictures they may write are a magnified
+// difference image (`flicker.bmp`) and the frames `settle` and `golden` compare.
+
+use calx::{Ray3f, Vec3f};
+use ludax::{
+    FrameChange, FrameStats, LightAlphaMode, LightDiffuseModel, LightMaterial, nowNanos, nanosToMillis,
+    lightBrdf, lightIncidence, lightPrepare, lightExp2, min, SurfaceHit, lumenCloudCover, LumenLightSample,
+    vec3MaxComponent
+};
+use smalt::{Surface, Bmp, Color};
+
+use crate::app::headless::LumenHeadless;
+use crate::app::options::Options;
+use crate::app::session::LumenSession;
+use crate::light::shade::lumenCloudShade;
+use crate::render::env::LumenEnv;
+use crate::world::scene::LumenScene;
+
+// A benchmark's picture, and the scale it is shown at, when the command line asks for none.
+const BENCH_W : i32 = 640;
+const BENCH_H : i32 = 360;
+const BENCH_SCALE : i32 = 2;
+
+// A benchmark warms up, then measures this many frames with the camera still and as many with it moving.
+const BENCH_WARMUP : i32 = 60;
+const BENCH_FRAMES : i32 = 40;
+
+/** Frames of the paced bench, and the budget of a frame at 60 a second, nanoseconds. */
+const BENCH_PACED : i32 = 120;
+const PACING_BUDGET : i64 = 16666667;
+
+// How far the camera turns and moves a frame in the moving half of the benchmark.
+const BENCH_TURN : f32 = 0.012;
+const BENCH_STEP : f32 = 0.05;
+
+// How many stages the session times: trace, temporal, filter, resolve.
+const BENCH_STAGES : i32 = 4;
+
+// The seconds a measured display frame is told have passed: the exposure adapts at the same pace as in a window.
+const MEASURE_STEP : f32 = 0.016;
+
+// The flicker measurement's picture size, its warm-up frames, the frame it starts reporting at, the frames it
+// runs, and the frame whose difference image it writes.
+const FLICKER_W : i32 = 640;
+const FLICKER_H : i32 = 360;
+const FLICKER_WARMUP : i32 = 30;
+const FLICKER_FIRST : i32 = 50;
+const FLICKER_FRAMES : i32 = 70;
+
+// `--steady`: frames until the still history is full (its cap is 48) and well past it, and the last few measured.
+const FLICKER_STEADY_FRAMES : i32 = 360;
+const FLICKER_STEADY_FIRST : i32 = 264;
+
+// The difference image shows each channel's change times this, so a change of a few levels is visible.
+const FLICKER_GAIN : i32 = 12;
+
+/** `--golden`: the size of its frames, the passes of each still viewpoint, the frames of its turn and the turn. */
+const GOLDEN_W : i32 = 480;
+const GOLDEN_H : i32 = 270;
+const GOLDEN_PASSES : i32 = 6;
+const GOLDEN_TURN_FRAMES : i32 = 10;
+const GOLDEN_TURN : f32 = 0.012;
+const GOLDEN_STEP : f32 = 0.05;
+
+/** `--settle`: frames of turning before the stop, the turn per frame (radians, 0.6 rad/s at 60 frames a second), the
+ * frames measured after the stop, and the change of a byte that counts as visible. */
+const SETTLE_TURNING : i32 = 24;
+const SETTLE_TURN : f32 = 0.01;
+const SETTLE_AFTER : i32 = 40;
+const SETTLE_VISIBLE : i32 = 8;
+
+/** With `--turn`: the frames between which the camera turns, before and after it holds still. */
+const FLICKER_TURN_FROM : i32 = 40;
+const FLICKER_TURN_TO : i32 = 56;
+
+/** The frame after the stop whose picture and the next one are written (`settle_a.bmp`, `settle_b.bmp`). */
+const SETTLE_PICTURE : i32 = 29;
+
+// How many calls each inner loop is measured over: enough that the clock's own jitter vanishes.
+const PROF_CALLS : i32 = 100000;
+
+// The prof inputs wander by this much a call (cells), so the optimiser can neither hoist nor memoise the work.
+const PROF_WANDER : f32 = 0.01;
+
+// How far above the ground the prof probes sit: the air a cell above it, and a ray start under the ceiling.
+const PROF_AIR : f32 = 1.5;
+const PROF_RAY_RISE : f32 = 20.0;
+
+// The mid-grey, fairly rough surface the BRDF is measured on, and the mip level of the texture read.
+const PROF_GREY : f32 = 0.5;
+const PROF_ROUGHNESS : f32 = 0.8;
+const PROF_MIP : f32 = 1.5;
+
+// The noon time of day: the sun high enough that the shadow walk runs its full course through air and canopy.
+const PROF_NOON : f64 = 0.5;
+
+/** How far the profiled primary ray looks, cells: past the far side of the world. */
+const PROF_PRIMARY_REACH : f32 = 500.0;
+
+/** How far the profiled shadow ray looks toward the sun, cells. */
+const PROF_SHADOW_REACH : f32 = 120.0;
+
+/** The roughness of the profiled sky read that stays on the sharp grid. */
+const PROF_SKY_ROUGHNESS : f32 = 0.1;
+
+/** Where and what a prof loop measures against: the world, the sun, and a column of open ground. */
+struct ProfRig {
+    env   : Shared<LumenEnv>;
+    scene : LumenScene;
+    sun   : Vec3f;
+    up    : Vec3f;
+    x     : f32;
+    z     : f32;
+    airY  : f32;
+    rockY : f32;
+
+    // A point beside the ground, `i % cycle` hundredths of a cell off the column: the wandering input.
+    fn near(self, i : i32, cycle : i32) : Vec3f {
+        return Vec3f { x: self.x + (i % cycle) as f32 * PROF_WANDER, y: self.airY, z: self.z };
+    }
+}
+
+/** The measuring front end. */
+pub class LumenMeasure {
+    /**
+     * The cost of the renderer's inner loops, one call at a time, on one thread. The bench says how long a
+     * stage takes; this says what the stage is made of. Every input wanders by a hair per call and every sum
+     * feeds the printed sinks, so the optimiser can neither hoist the work out of the loops nor drop it.
+     */
+    pub static fn prof(_o : Options) : i32 {
+        let session : LumenSession = LumenHeadless::tinySession();
+        let shot = LumenSession::shot(1);
+        session.goTo(shot);
+        session.setDay(PROF_NOON);
+
+        let env : Shared<LumenEnv> = session.env;
+        let scene : LumenScene = env.scene;
+        let ground : i32 = scene.columnTop(shot.x as i32, shot.z as i32);
+        let airY : f32 = ground as f32 + PROF_AIR;
+        // The ray starts under the ceiling: above the world, the walker refuses the ray at the door.
+        let rig : ProfRig = ProfRig {
+            env: env,
+            scene: scene,
+            sun: env.sky.sunDir,
+            up: Vec3f::unitY(),
+            x: shot.x,
+            z: shot.z,
+            airY: airY,
+            rockY: min(ground as f32 + PROF_RAY_RISE, (scene.sy - 2) as f32),
+        };
+        println("dusk prof: one thread, ${PROF_CALLS} calls of each inner loop (ground top ${ground})");
+
+        LumenMeasure::profTrace(rig);
+        LumenMeasure::profClouds(rig);
+        LumenMeasure::profSky(rig);
+        LumenMeasure::profLamps(rig);
+        LumenMeasure::profShading(rig);
+        session.close();
+        return 0;
+    }
+
+    // The ray walker: a primary ray down into the valley, a shadow ray toward the sun, and one trilinear read of
+    // the baked light.
+    static fn profTrace(rig : ProfRig) : void {
+        let dir : Vec3f = Vec3f { x: 0.2, y: -0.6, z: -0.3 }.normalizedOrZero();
+        var sink : f64 = 0.0;
+        var began : i64 = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let from : Vec3f = Vec3f { x: rig.near(i, 11).x, y: rig.rockY, z: rig.z };
+            let hit : SurfaceHit = rig.scene.trace(Ray3f::make(from, dir), PROF_PRIMARY_REACH, false, 0);
+            sink = sink + hit.t;
+        }
+        profLine("primary trace  ", began, sink);
+
+        began = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let shadow : Ray3f = Ray3f::make(rig.near(i, 7), rig.sun);
+            sink = sink + vec3MaxComponent(rig.scene.visibility(shadow, PROF_SHADOW_REACH, 0));
+        }
+        profLine("shadow walk    ", began, sink);
+
+        began = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let p : Vec3f = rig.near(i, 13);
+            let probe : LumenLightSample = rig.env.lightAt(p);
+            sink = sink + probe.sun + probe.sky;
+        }
+        profLine("volume sample  ", began, sink);
+    }
+
+    // The cloud deck: the five-octave field alone, and the shade a sun ray takes through it.
+    static fn profClouds(rig : ProfRig) : void {
+        var sink : f64 = 0.0;
+        var began : i64 = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let p : Vec3f = rig.near(i, 17);
+            sink = sink + lumenCloudCover(p.x, p.z, rig.env.time);
+        }
+        profLine("cloud cover    ", began, sink);
+
+        began = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            sink = sink + lumenCloudShade(rig.near(i, 5), rig.sun, rig.env.time);
+        }
+        profLine("cloud shade    ", began, sink);
+    }
+
+    // The environment lookups a shaded point makes: a mirror's sharp grid and rough terrain's two blurs, along a
+    // direction that turns a little every call.
+    static fn profSky(rig : ProfRig) : void {
+        let look : Vec3f = Vec3f { x: 0.3, y: 0.5, z: 0.2 }.normalizedOrZero();
+        var sink : f64 = 0.0;
+        var began : i64 = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let d : Vec3f = look.plus(rig.up.scaled((i % 9) as f32 * (0.0001 as f32))).normalizedOrZero();
+            sink = sink + vec3MaxComponent(rig.env.sky.prefiltered(d, PROF_SKY_ROUGHNESS));
+        }
+        profLine("sky sharp      ", began, sink);
+
+        began = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let d : Vec3f = look.plus(rig.up.scaled((i % 9) as f32 * (0.0001 as f32))).normalizedOrZero();
+            sink = sink + vec3MaxComponent(rig.env.sky.prefiltered(d, PROF_ROUGHNESS));
+        }
+        profLine("sky rough      ", began, sink);
+    }
+
+    // The lamps: the bucket query a shaded point makes, and the light geometry of one lamp.
+    static fn profLamps(rig : ProfRig) : void {
+        let lamps = rig.env.lamps;
+        let near : i32[] = new i32[lamps.nearMax() as i64];
+        var sink : f64 = 0.0;
+        var began : i64 = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            sink = sink + lamps.near(rig.near(i, 3), mut near, lamps.nearMax()) as f32;
+        }
+        profLine("lamp query     ", began, sink);
+
+        began = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let inc = lightIncidence(rig.env.sky.sun, rig.near(i, 3), rig.up, rig.up, 1, 0);
+            sink = sink + inc.irradiance;
+        }
+        profLine("light incidence", began, sink);
+    }
+
+    // The BRDF of one shaded point (its material and DFG lookup prepared once, its normal a little alive), the
+    // DFG lookup every shaded point makes once, and one texture read at a mid mip level.
+    static fn profShading(rig : ProfRig) : void {
+        let material : LightMaterial = LightMaterial {
+            baseColor: Vec3f::splat(PROF_GREY),
+            metallic: 0.0,
+            roughness: PROF_ROUGHNESS,
+            occlusion: 1.0,
+            alphaMode: LightAlphaMode::Opaque,
+            diffuseModel: LightDiffuseModel::Lambert,
+        };
+        let prepared = lightPrepare(material, rig.env.dfg.lookup(PROF_ROUGHNESS, PROF_ROUGHNESS));
+        var sink : f64 = 0.0;
+        var began : i64 = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let n : Vec3f = rig.up
+                .plus(Vec3f { x: (i % 5) as f32 * (0.001 as f32), y: 0.0, z: 0.0 })
+                .normalizedOrZero();
+            let terms = lightBrdf(prepared, n, rig.up, rig.sun);
+            sink = sink + terms.diffuse.x;
+        }
+        profLine("brdf           ", began, sink);
+
+        began = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let dfg = rig.env.dfg.lookup((i % 100) as f32 * (0.01 as f32), (i % 37) as f32 * (0.027 as f32));
+            sink = sink + dfg.a + dfg.b;
+        }
+        profLine("dfg lookup     ", began, sink);
+
+        began = nowNanos();
+        for (i of 0..PROF_CALLS) {
+            let texel = rig.scene.atlas.sample(
+                rig.scene.pal,
+                1,
+                2,
+                (i % 16) as f32,
+                (i % 7) as f32,
+                0.0 as f32,
+                PROF_MIP
+            );
+            sink = sink + texel.albedo.x;
+        }
+        profLine("atlas sample   ", began, sink);
+    }
+
+    /**
+     * Times the stages of a frame (trace, temporal blend, spatial filter, resolve) and the display stage, each
+     * averaged over `BENCH_FRAMES` frames after a warm-up, with the camera still so every pixel carries its
+     * history, and again with it moving.
+     */
+    pub static fn bench(o : Options) : i32 {
+        let session : LumenSession = LumenHeadless::sessionFor(o, BENCH_W, BENCH_H, BENCH_SCALE);
+        session.goTo(LumenSession::shot(o.shot));
+        o.applyTo(mut session.env.settings);
+        if (o.upscale) {
+            LumenMeasure::upscaleAsWindow(o, mut session);
+        }
+        let surface = new Surface(session.outW, session.outH);
+        for (k of 0..BENCH_WARMUP) {
+            session.pass();
+            session.show(surface.pixels(), MEASURE_STEP, false);
+        }
+
+        let threads : i32 = o.workerCount();
+        println("${session.frame.w}x${session.frame.h} shown at ${session.outW}x${session.outH}, ${threads} threads");
+        LumenMeasure::benchPhase(mut session, surface, "still ", false, false);
+        LumenMeasure::benchPhase(mut session, surface, "ticking", false, true);
+        LumenMeasure::benchPhase(mut session, surface, "moving", true, true);
+        LumenMeasure::benchWalk(session);
+        LumenMeasure::benchPacing(mut session, surface);
+        surface.close();
+        session.close();
+        return 0;
+    }
+
+    // Frames as the window draws them: the clock advancing a sixtieth of a second, the camera turning and stepping,
+    // the pass and the display; each frame timed whole. Prints the median, the 95th percentile, the worst, and how many
+    // frames missed 60 a second: a stutter is a frame over the budget, which an average hides.
+    static fn benchPacing(mut session : LumenSession, surface : Surface) : void {
+        let frames : i32 = BENCH_PACED;
+        var spent : i64[] = new i64[frames as i64];
+        var clock : f32 = 1.0;
+        for (k of 0..frames) {
+            let t0 : i64 = nowNanos();
+            clock = clock + MEASURE_STEP;
+            session.env.setTime(clock);
+            session.cam.yaw = session.cam.yaw + BENCH_TURN;
+            session.cam.x = session.cam.x + BENCH_STEP;
+            session.pass();
+            session.show(surface.pixels(), MEASURE_STEP, false);
+            spent[k] = nowNanos() - t0;
+        }
+        // An insertion sort of a hundred numbers: the order statistics without a library.
+        for (i of 1..frames) {
+            let v : i64 = spent[i];
+            var j : i32 = i - 1;
+            while (j >= 0 && spent[j] > v) {
+                spent[j + 1] = spent[j];
+                j = j - 1;
+            }
+            spent[j + 1] = v;
+        }
+        var over : i32 = 0;
+        for (i of 0..frames) {
+            if (spent[i] > PACING_BUDGET) {
+                over = over + 1;
+            }
+        }
+        let median : f64 = nanosToMillis(spent[frames / 2]);
+        let p95 : f64 = nanosToMillis(spent[(frames * 95) / 100]);
+        let worst : f64 = nanosToMillis(spent[frames - 1]);
+        println("paced : ${frames} frames like the window: median ${median} ms, p95 ${p95} ms, worst ${worst} ms, ${over} over 16.7 ms");
+    }
+
+    // Times the primary walks of one picture alone, without shading: what the ray walker costs on its own. The best
+    // of seven rounds, so another program's burst does not count.
+    static fn benchWalk(session : LumenSession) : void {
+        let w : i32 = session.frame.w;
+        let h : i32 = session.frame.h;
+        let cam : LumenCamera = session.frame.cam;
+        let eye : Vec3f = cam.eye();
+        let far : f32 = session.env.scene.diagonal() + (1.0 as f32);
+        var sink : f64 = 0.0;
+        var steps : i64 = 0;
+        var best : i64 = 9223372036854775807;
+        for (round of 0..7) {
+            steps = 0;
+            let t0 : i64 = nowNanos();
+            for (y of 0..h) {
+                for (x of 0..w) {
+                    let u : f32 = ((x as f32) + (0.5 as f32)) / (w as f32);
+                    let v : f32 = ((y as f32) + (0.5 as f32)) / (h as f32);
+                    let hit : SurfaceHit = session.env.scene.trace(
+                        Ray3f::make(eye, cam.ray(u, v)),
+                        far,
+                        false,
+                        0
+                    );
+                    sink = sink + hit.t as f64;
+                    steps = steps + hit.steps as i64;
+                }
+            }
+            let spent : i64 = nowNanos() - t0;
+            if (spent < best) {
+                best = spent;
+            }
+        }
+        let ns : f64 = (best as f64) / ((w * h) as f64);
+        let perStep : f64 = ns / ((steps as f64) / ((w * h) as f64));
+        println("walk  : primary rays alone ${ns} ns a pixel, ${perStep} ns a step, best of 7 (sink ${sink})");
+    }
+
+    // Measures `BENCH_FRAMES` frames with the camera still or turning and the clock stopped or running, and prints the
+    // averages in milliseconds. "ticking" is a player standing still in front of the water.
+    static fn benchPhase(
+        mut session : LumenSession,
+        surface : Surface,
+        name : string,
+        moving : bool,
+        ticking : bool
+    ) : void {
+        var clock : f32 = session.env.time;
+        for (i of 0..BENCH_STAGES) {
+            session.spent[i] = 0;
+        }
+        for (k of 0..4) {
+            session.frame.rays[k] = 0;
+            session.frame.steps[k] = 0;
+        }
+
+        let t0 : i64 = nowNanos();
+        for (k of 0..BENCH_FRAMES) {
+            if (moving) {
+                session.cam.yaw = session.cam.yaw + BENCH_TURN;
+                session.cam.x = session.cam.x + BENCH_STEP;
+            }
+            if (ticking) {
+                clock = clock + MEASURE_STEP;
+                session.env.setTime(clock);
+            }
+            session.pass();
+        }
+        let t1 : i64 = nowNanos();
+        for (k of 0..BENCH_FRAMES) {
+            session.show(surface.pixels(), MEASURE_STEP, false);
+        }
+        let t2 : i64 = nowNanos();
+
+        let n : f64 = BENCH_FRAMES as f64;
+        let frame : f64 = nanosToMillis(t1 - t0) / n;
+        let display : f64 = nanosToMillis(t2 - t1) / n;
+        let trace : f64 = nanosToMillis(session.spent[0]) / n;
+        let temporal : f64 = nanosToMillis(session.spent[1]) / n;
+        let filter : f64 = nanosToMillis(session.spent[2]) / n;
+        let resolve : f64 = nanosToMillis(session.spent[3]) / n;
+        let fps : f64 = 1000.0 / (frame + display);
+        println("${name}: trace ${trace} temporal ${temporal} filter ${filter} resolve ${resolve} display ${display} ms => ${fps} fps");
+        let pixels : f64 = n * (session.frame.w as f64) * (session.frame.h as f64);
+        let names : string[] = ["primary", "mirror", "water mirror", "water bed"];
+        for (k of 0..4) {
+            let rays : i64 = session.frame.rays[k];
+            let perPixel : f64 = (rays as f64) / pixels;
+            let perRay : f64 = (session.frame.steps[k] as f64) / ((rays + 1) as f64);
+            println("   ${names[k]}: ${perPixel} rays a pixel, ${perRay} steps a ray");
+        }
+    }
+
+    // Steps the camera of a measured series: to its right, ahead and back along its heading, level.
+    static fn stepCamera(o : Options, mut session : LumenSession) : void {
+        session.cam.aim((session.frame.w as f32) / (session.frame.h as f32));
+        let right : Vec3f = session.cam.rightward();
+        let fwd : Vec3f = session.cam.forward();
+        let flat : f32 = max(sqrt(fwd.x * fwd.x + fwd.z * fwd.z), 0.000001 as f32);
+        let ahead : f32 = (o.ahead - o.back) as f32;
+        let side : f32 = o.sideways as f32;
+        session.cam.x = session.cam.x + right.x * side + (fwd.x / flat) * ahead;
+        session.cam.z = session.cam.z + right.z * side + (fwd.z / flat) * ahead;
+    }
+
+    /**
+     * How much the picture changes from one frame to the next with the camera still but the history kept short, as
+     * it is while you move: the mean absolute difference of the displayed 8-bit values between successive frames,
+     * over the whole picture and over its top and bottom halves. Static content should read near zero. The
+     * renderer options of the command line apply, so each feature's share of the flicker can be measured by
+     * switching it off. With `--steady` the history is not kept short: it grows as for a player standing still, and
+     * the frames measured come long after it is full, so what is left is the shimmer that never settles.
+     */
+    pub static fn flicker(o : Options) : i32 {
+        var session : LumenSession = LumenHeadless::sessionFor(o, FLICKER_W, FLICKER_H, 1);
+        session.goTo(LumenSession::shot(o.shot));
+        LumenHeadless::place(o, mut session);
+        o.applyTo(mut session.env.settings);
+        if (o.upscale) {
+            LumenMeasure::upscaleAsWindow(o, mut session);
+        }
+
+        let surface = new Surface(session.outW, session.outH);
+        let n : i64 = (session.outW as i64) * session.outH;
+        var last : i32[] = new i32[n];
+        let frames : i32 = o.steady ? FLICKER_STEADY_FRAMES : FLICKER_FRAMES;
+        let first : i32 = o.steady ? FLICKER_STEADY_FIRST : FLICKER_FIRST;
+        for (k of 0..frames) {
+            session.soft = !o.steady;
+            if (o.steady) {
+                // The world's clock runs as the window's does: the water keeps moving, so the picture keeps drawing.
+                session.env.setTime(((k as f64) * o.clockStep) as f32);
+            }
+            if (o.fixedExposure && k == FLICKER_WARMUP) {
+                // Frozen at the value it settled on, so the picture keeps its brightness and only its motion is gone.
+                session.env.settings.exposure = session.frame.post.exposure
+                    / lightExp2(session.env.settings.exposureBias);
+                session.env.settings.autoExposure = false;
+            }
+            if (o.turn > 0.0 && k >= FLICKER_TURN_FROM && k < FLICKER_TURN_TO) {
+                session.cam.yaw = session.cam.yaw + (o.turn as f32);
+                session.cam.x = session.cam.x + (o.walk as f32);
+                LumenMeasure::stepCamera(o, mut session);
+            }
+            session.pass();
+            session.show(surface.pixels(), MEASURE_STEP, k < FLICKER_WARMUP);
+            let px : i32[] = surface.pixels();
+            if ((k >= first || (o.turn > 0.0 && k >= FLICKER_TURN_FROM - 4)) && o.dump.length > 0) {
+                Bmp::write("${o.dump}_${k}.bmp", surface.frame());
+            }
+            if (k >= first) {
+                LumenMeasure::flickerReport(k, px, last, n);
+                if (k == frames - 1) {
+                    LumenMeasure::flickerImage(mut surface, last, n);
+                }
+            }
+            for (i of 0..n) {
+                last[i] = px[i];
+            }
+        }
+        surface.close();
+        session.close();
+        return 0;
+    }
+
+    /**
+     * The exact fingerprints of reference frames: the HDR picture (every bit of every float) and the displayed
+     * picture of each of the four viewpoints after `GOLDEN_PASSES` passes, then of every frame of a turn with a step
+     * forward from viewpoint 1. An optimisation that claims to change nothing must print the same lines. The
+     * displayed pictures are also written (`golden_shotN.bmp`, `golden_turnK.bmp`) for a pixel-by-pixel comparison.
+     */
+    pub static fn golden(o : Options) : i32 {
+        var session : LumenSession = LumenHeadless::sessionFor(o, GOLDEN_W, GOLDEN_H, 1);
+        o.applyTo(mut session.env.settings);
+        let surface = new Surface(session.outW, session.outH);
+        for (shot of 1..5) {
+            session.goTo(LumenSession::shot(shot));
+            for (k of 0..GOLDEN_PASSES) {
+                session.pass();
+            }
+            session.show(surface.pixels(), MEASURE_STEP, true);
+            Bmp::write("golden_shot${shot}.bmp", surface.frame());
+            let hdr : i64 = FrameStats::hashFloats(
+                session.frame.pics.hdr,
+                (session.frame.w as i64) * session.frame.h * 3
+            );
+            let shown : i64 = FrameStats::hashInts(surface.pixels(), (session.outW as i64) * session.outH);
+            println("golden shot ${shot}: hdr ${hdr} shown ${shown}");
+        }
+
+        session.goTo(LumenSession::shot(1));
+        for (k of 0..GOLDEN_TURN_FRAMES) {
+            session.cam.yaw = session.cam.yaw + GOLDEN_TURN;
+            session.cam.x = session.cam.x + GOLDEN_STEP;
+            session.pass();
+            session.show(surface.pixels(), MEASURE_STEP, false);
+            Bmp::write("golden_turn${k}.bmp", surface.frame());
+            let hdr : i64 = FrameStats::hashFloats(
+                session.frame.pics.hdr,
+                (session.frame.w as i64) * session.frame.h * 3
+            );
+            let shown : i64 = FrameStats::hashInts(surface.pixels(), (session.outW as i64) * session.outH);
+            println("golden turn ${k}: hdr ${hdr} shown ${shown}");
+        }
+        surface.close();
+        session.close();
+        return 0;
+    }
+
+    /**
+     * Turns the camera for `SETTLE_TURNING` frames, stops it, and prints for every frame after the stop how much the
+     * picture changed from the frame before: the mean difference and the share of bytes that moved by more than
+     * `SETTLE_VISIBLE` levels. A picture that settles cleanly changes less every frame; one that shimmers does not.
+     * The last line is the sum over the frames after the stop, the number to compare between builds.
+     */
+    pub static fn settle(o : Options) : i32 {
+        var session : LumenSession = LumenHeadless::sessionFor(o, FLICKER_W, FLICKER_H, 1);
+        session.goTo(LumenSession::shot(o.shot));
+        o.applyTo(mut session.env.settings);
+        if (o.upscale) {
+            LumenMeasure::upscaleAsWindow(o, mut session);
+        }
+
+        let surface = new Surface(session.outW, session.outH);
+        let n : i64 = (session.outW as i64) * session.outH;
+        var last : i32[] = new i32[n];
+        var sumMean : f64 = 0.0;
+        var sumVisible : f64 = 0.0;
+        for (k of 0..(SETTLE_TURNING + SETTLE_AFTER)) {
+            if (k < SETTLE_TURNING) {
+                session.cam.yaw = session.cam.yaw + SETTLE_TURN;
+            }
+            session.pass();
+            session.show(surface.pixels(), MEASURE_STEP, o.settleInstant);
+            let px : i32[] = surface.pixels();
+            if (k >= SETTLE_TURNING) {
+                let change : FrameChange = FrameStats::change(px, last, n, SETTLE_VISIBLE);
+                let mean : f64 = change.mean;
+                let share : f64 = change.share;
+                sumMean = sumMean + mean;
+                sumVisible = sumVisible + share;
+                println("settle frame ${k - SETTLE_TURNING + 1}: mean difference ${mean} of 255, ${share} % of bytes moved > ${SETTLE_VISIBLE}");
+            }
+            for (i of 0..n) {
+                last[i] = px[i];
+            }
+            if (k == SETTLE_TURNING + SETTLE_PICTURE) {
+                Bmp::write("settle_a.bmp", surface.frame());
+            }
+            if (k == SETTLE_TURNING + SETTLE_PICTURE + 1) {
+                Bmp::write("settle_b.bmp", surface.frame());
+            }
+        }
+        println("settle total over ${SETTLE_AFTER} frames: mean ${sumMean}, visible ${sumVisible} %");
+        surface.close();
+        session.close();
+        return 0;
+    }
+
+    // Upscales the session's picture as the window does: to `--shown` when it was given, else to `--scale` times it.
+    static fn upscaleAsWindow(o : Options, mut session : LumenSession) : void {
+        session.upscaled(true);
+        if (o.shownW > 0) {
+            session.resize(session.frame.w, session.frame.h, o.shownW, o.shownH);
+        }
+    }
+
+    // Prints the mean difference of the picture `px` from `last`, over all of it and over its top half.
+    static fn flickerReport(k : i32, px : i32[], last : i32[], n : i64) : void {
+        let change : FrameChange = FrameStats::change(px, last, n, 0);
+        println("frame ${k}: mean difference ${change.mean} of 255 (top half ${change.upper})");
+    }
+
+    // Writes the difference between the surface's picture and `last`, magnified, as grey into `flicker.bmp`.
+    static fn flickerImage(mut surface : Surface, last : i32[], n : i64) : void {
+        var px : i32[] = surface.pixels();
+        for (i of 0..n) {
+            let q : i32 = FrameStats::greyOfChange(px[i], last[i], FLICKER_GAIN);
+            px[i] = Color::packBytes(q, q, q);
+        }
+        Bmp::write("flicker.bmp", surface.frame());
+    }
+}
+
+// One line of the prof table: the operation, its nanoseconds a call, and the sink that kept it real.
+fn profLine(name : string, began : i64, sink : f64) : void {
+    println("${name} ${((nowNanos() - began) as f64 / (PROF_CALLS as f64))} ns a call (sink ${sink})");
+}

@@ -1,0 +1,679 @@
+// session — the bay, its light and its picture, built once and driven by either front end.
+//
+// Start-up does the work that never repeats: generate the world, copy it flat, flood the lamps, bake the sky
+// access of every surface cell, compute the first sky. After that a frame is `pass` (draw one pass into the
+// radiance picture) and `show` (expose, bloom and write pixels). The window and the headless renderer differ
+// only in who calls them and what is done with the pixels.
+
+use calx::{Vec3f};
+use ludax::{
+    LUX_WATER_INDEX, LuxWaterDebug, luxCausticReach, luxWaterWiden, LampBook, LampSpec, LumenShaft, LumenBody,
+    LumenSky, LumenCamera, FILTER_ROUNDS, LumenPass, LumenSettings, LumenView, LuxUpscalePolicy, PtcClock,
+    PtcEffect, PtcSpawn, PtcTicks, luxUpscaleOffsetX, luxUpscaleOffsetY, nowNanos, nanosToMillis, VoxelGrid,
+    VoxEmitter, VoxLightWorld, VoxLightCurve, JobPool, max, vec3MaxComponent
+};
+
+use crate::light::lamps::LumenLamps;
+use crate::light::lightvol::{BodyBake, LumenLight};
+use crate::render::env::LumenEnv;
+use crate::render::frame::{LumenFrame, LumenStage};
+use crate::world::layout::{PIER_Z, PORTAL_X, WORLD_SEA, WORLD_XZ, WORLD_Y, WORLD_VALLEY};
+use crate::world::scene::LumenScene;
+use crate::world::worldgen::worldBuild;
+
+/** Rays a cell bakes toward the body's disc, and how many cells of the shell a re-bake advances a frame. */
+const BAKE_RAYS : i32 = 40;
+const BAKE_SLICE_CELLS : i32 = 24000;
+
+/** The flood's falloff curve, in cells: full near, gone by the second value. */
+const LIGHT_CURVE_FROM : f32 = 2.0;
+const LIGHT_CURVE_TO : f32 = 40.0;
+
+/** Rays a flooded cell casts. */
+const LIGHT_RAYS : i32 = 40;
+
+/** How far along the sun direction a point is projected to find the sun's place in the picture. */
+const SUN_PROJECT_DIST : f32 = 1000.0;
+
+/** The ceiling a moved camera is lifted under when it lands inside the ground. */
+const SESSION_TOP : f32 = 60.0;
+
+/** How many timed stages `spent` holds: trace, temporal, filter and resolve. */
+const SESSION_STAGES : i32 = 4;
+
+/** How many frames of history a pixel keeps while the picture is changing: short, so nothing lags or smears. */
+const HISTORY_MOVING : f32 = 3.0;
+
+/** How many still frames the jitter takes to reopen from the moving quarter-pixel to the full spread. */
+const JITTER_RAMP : i32 = 8;
+
+/** How far inside its pixel a sample may land: the whole pixel when the picture holds still (that is what
+ * anti-aliases it), a quarter while it moves, where a jittering edge would crawl. */
+const JITTER_MOVING : f32 = 0.25;
+
+/** The camera of a fresh session, before any hero viewpoint: on the beach by the pier, facing the sunset. */
+const START_X : f32 = 244.0;
+const START_Y : f32 = 14.0;
+const START_Z : f32 = 178.0;
+const START_YAW : f32 = 4.47;
+const START_PITCH : f32 = 0.02;
+
+/** The vertical field of view of the session's camera, radians: 70 degrees. */
+const START_FOV : f32 = 1.2217305;
+
+/**
+ * Hero viewpoint 1, the pier at sunset: standing near the end of the pier, facing west-south-west into the sun across
+ * the bay, the skyline in silhouette and the bridge to the right. The sun sets toward -x tilted toward +z, which a
+ * yaw of 4.47 faces.
+ */
+const SHOT_DOCK_X : f32 = 225.5;
+const SHOT_DOCK_Y : f32 = 12.2;
+const SHOT_DOCK_Z : f32 = 184.0;
+const SHOT_DOCK_YAW : f32 = 4.47;
+const SHOT_DOCK_PITCH : f32 = 0.05;
+const SHOT_DOCK_DAY : f64 = 0.735;
+
+/** Hero viewpoint 2, low over the open water toward downtown, the sun a few degrees above the towers. */
+const SHOT_WATER_X : f32 = 176.0;
+const SHOT_WATER_Y : f32 = 10.4;
+const SHOT_WATER_Z : f32 = 156.0;
+const SHOT_WATER_YAW : f32 = 4.47;
+const SHOT_WATER_PITCH : f32 = 0.08;
+const SHOT_WATER_DAY : f64 = 0.74;
+
+/** Hero viewpoint 5, the nether portal on the pier, from the pier's landward end, the sunset through the sheet. */
+const SHOT_PORTAL_X : f32 = 236.5;
+const SHOT_PORTAL_Y : f32 = 12.2;
+const SHOT_PORTAL_Z : f32 = 184.5;
+const SHOT_PORTAL_YAW : f32 = 4.712;
+const SHOT_PORTAL_PITCH : f32 = 0.02;
+const SHOT_PORTAL_DAY : f64 = 0.74;
+
+// The portal's motes: at most this many, and their seed (their clock is `PtcClock`'s defaults).
+const SESSION_MOTES : i32 = 600;
+const SESSION_MOTE_SEED : i32 = 91;
+
+/** Hero viewpoint 3, the bridge from the east shore, looking west along its deck into the sun. */
+const SHOT_BRIDGE_X : f32 = 246.0;
+const SHOT_BRIDGE_Y : f32 = 16.0;
+const SHOT_BRIDGE_Z : f32 = 80.0;
+const SHOT_BRIDGE_YAW : f32 = 4.62;
+const SHOT_BRIDGE_PITCH : f32 = 0.1;
+const SHOT_BRIDGE_DAY : f64 = 0.745;
+
+/** Hero viewpoint 4, a street downtown after sunset, the lit windows and lamps taking over. */
+const SHOT_STREET_X : f32 = 79.0;
+const SHOT_STREET_Y : f32 = 12.6;
+const SHOT_STREET_Z : f32 = 141.5;
+const SHOT_STREET_YAW : f32 = 4.71;
+const SHOT_STREET_PITCH : f32 = 0.18;
+const SHOT_STREET_DAY : f64 = 0.79;
+
+/** A viewpoint: where the camera is, where it looks, and the time of day that suits it. */
+pub struct LumenShot {
+    /** World x of the eye. */
+    pub x : f32 = 0.0;
+
+    /** World y of the eye. */
+    pub y : f32 = 0.0;
+
+    /** World z of the eye. */
+    pub z : f32 = 0.0;
+
+    /** Heading in radians. */
+    pub yaw : f32 = 0.0;
+
+    /** Elevation in radians. */
+    pub pitch : f32 = 0.0;
+
+    /** Time of day in 0..1. */
+    pub day : f64 = 0.5;
+}
+
+/** The whole renderer. */
+pub class LumenSession {
+    light : VoxLightWorld;
+
+    /** The world, its light and the settings every stage reads. */
+    pub env : Shared<LumenEnv>;
+
+    /** The picture and the kernel that draws, filters and displays it. */
+    pub frame : Shared<LumenFrame>;
+
+    pool : JobPool;
+
+    // How many threads draw; set at start-up, and `resize` keeps the same threads.
+    workers : i32;
+
+    /** The portal's motes: violet sparks born around the sheet, drawn in by it and swirled round it. */
+    pub motes : PtcEffect;
+
+    // The motes' fixed-tick clock.
+    moteClock : PtcClock;
+
+    /** The camera the user moves; the frame copies it when it changes. */
+    pub cam : LumenCamera;
+
+    /** True when something other than the camera changed and the picture must start over. */
+    pub dirty : bool = true;
+
+    /** Nanoseconds spent so far in each stage of the frame (trace, temporal, filter, resolve), for `--bench`. */
+    pub spent : i64[];
+
+    /** True while the shadows of the body that is up are being re-baked toward its new direction, a slice a frame. */
+    pub bakeStale : bool = false;
+
+    /** The shell cell the next slice starts at, and how many cells have been done since the body moved. */
+    bakeCursor : i32 = 0;
+    bakeDone   : i32 = 0;
+
+    /** True when the lighting changed gently (the sun moved): history is kept, but short. */
+    pub soft : bool = false;
+
+    /** Time of day in 0..1. */
+    pub day : f64 = 0.5;
+
+    /** Output width in pixels. */
+    pub outW : i32;
+
+    /** Output height in pixels. */
+    pub outH : i32;
+
+    /** Builds the world and starts `workers` threads for a picture of `w` by `h` shown at `scale`. */
+    constructor(workers : i32, w : i32, h : i32, scale : i32) {
+        let grid : Shared<VoxelGrid> = share new VoxelGrid();
+        let began : i64 = nowNanos();
+        println("dusk: building a world of ${WORLD_XZ} x ${WORLD_Y} x ${WORLD_XZ} cells...");
+        let book : LampBook = new LampBook();
+        worldBuild(mut grid, mut book);
+        // The grid doubled its room as the chunks came; the world is whole now, so the spare room goes back.
+        grid.trim();
+        let scene : LumenScene = new LumenScene(grid, WORLD_XZ, WORLD_Y, WORLD_XZ, lumenPalette());
+        self.light = new VoxLightWorld(
+            grid,
+            lumenLightTable(),
+            share new VoxLightCurve(LIGHT_CURVE_FROM, LIGHT_CURVE_TO),
+            LIGHT_RAYS,
+            workers
+        );
+        let built : f64 = nanosToMillis(nowNanos() - began) / 1000.0;
+        println("dusk: world built (${built} s); flooding the lamps and baking the sky...");
+        LumenSession::fill(mut self.light, book);
+        let vol : LumenLight = new LumenLight(self.light, scene, workers);
+        // The volumes now hold the flooded lamp and sky light, and the bay is never edited: the flood's planes
+        // (eight words a cell) are given back. The sun's re-bakes do not read them.
+        self.light.releaseFlood();
+        let lamps : LumenLamps = new LumenLamps(scene, book);
+        let volumeMb : i64 = vol.bytes() / 1000000;
+        println("dusk: light volumes ${vol.ownBlocks()} of ${vol.brickCount()} bricks own cells, ${volumeMb} MB");
+        let baked : f64 = nanosToMillis(nowNanos() - began) / 1000.0;
+        println("dusk: light baked (${baked} s)");
+        let sky : LumenSky = new LumenSky(workers);
+        self.env = share new LumenEnv(own scene, own vol, own sky, own lamps);
+        self.env.seaTop = (WORLD_SEA + 1) as f32;
+        self.frame = share new LumenFrame(self.env, w, h, scale);
+        self.pool = new JobPool(workers, self.frame);
+        self.workers = workers;
+        self.motes = LumenSession::portalMotes();
+        self.moteClock = new PtcClock();
+        self.cam = new LumenCamera(START_X, START_Y, START_Z, START_YAW, START_PITCH, START_FOV);
+        self.spent = new i64[SESSION_STAGES as i64];
+        for (i of 0..SESSION_STAGES) {
+            self.spent[i] = 0;
+        }
+        self.outW = w * scale;
+        self.outH = h * scale;
+        self.frame.cam.copyFrom(self.cam);
+        // The sun is not baked here: every front end names a viewpoint before it draws, and `goTo` bakes for
+        // it — the map mode never draws, and would bake for nothing.
+    }
+
+    // Gives the flood each lamp as an emitter of its own: the colour of the spec at the strength of its fill, and
+    // the obstacle classes its light goes through.
+    static fn fill(mut light : VoxLightWorld, book : LampBook) : void {
+        for (i of 0..book.len()) {
+            let s : LampSpec = book.get(i);
+            let peak : f32 = max(vec3MaxComponent(s.colour), 0.0001);
+            let k : f32 = (s.fill as f32) / peak;
+            let lamp : VoxEmitter = VoxEmitter {
+                red: (s.colour.x * k) as i32,
+                green: (s.colour.y * k) as i32,
+                blue: (s.colour.z * k) as i32,
+                pass: s.pass.mask(),
+            };
+            light.setEmitter(s.x, s.y, s.z, lamp);
+        }
+    }
+
+    /** The light engine the volumes were baked from. */
+    pub fn engine(self) : VoxLightWorld {
+        return self.light;
+    }
+
+    // The body the shadows are baked toward, and its direction: the sun by day, the moon by night. It is the
+    // only body whose shadow moves this frame, so it is the only one re-baked; the other keeps the map it has.
+    fn bakedBody(self) : LumenBody {
+        let sky : LumenSky = self.env.sky;
+        if (sky.sunDir.y >= sky.moonDir.y) {
+            return LumenBody::Sun;
+        }
+        return LumenBody::Moon;
+    }
+
+    // Bakes `count` shell cells from `from` toward the body that is up; returns the cell to continue from.
+    fn bakeSlice(mut self, from : i32, count : i32) : i32 {
+        let s : LumenSettings = self.env.settings;
+        let sky : LumenSky = self.env.sky;
+        let body : LumenBody = self.bakedBody();
+        var direction : Vec3f = sky.sunDir;
+        if (body == LumenBody::Moon) {
+            direction = sky.moonDir;
+        }
+        return self.env.vol.bakeBody(BodyBake {
+            world: self.light,
+            scene: self.env.scene,
+            body: body,
+            direction: direction,
+            halfAngle: s.sunSoftness,
+            rays: BAKE_RAYS,
+            from: from,
+            count: count,
+        });
+    }
+
+    // Bakes the whole shell toward the body that is up: at start-up and when jumping to a viewpoint.
+    fn bakeShellNow(mut self) : void {
+        let n : i32 = self.env.vol.shellSize(self.light);
+        self.bakeSlice(0, n);
+        self.bakeStale = false;
+        self.bakeCursor = 0;
+        self.bakeDone = 0;
+    }
+
+    // Re-bakes one slice of the shell toward the body that is up.
+    fn bakeNextSlice(mut self) : void {
+        let n : i32 = self.env.vol.shellSize(self.light);
+        var slice : i32 = BAKE_SLICE_CELLS;
+        if (slice > n) {
+            slice = n;
+        }
+        self.bakeCursor = self.bakeSlice(self.bakeCursor, slice);
+        self.bakeDone = self.bakeDone + slice;
+        if (self.bakeDone >= n) {
+            self.bakeStale = false;
+        }
+    }
+
+    /**
+     * Draws the picture at `w` by `h` (multiples of 16), finished at `ow` by `oh`, from now on: the window was resized
+     * or the resolution governor chose another size. The frame keeps its buffers and its threads (`LumenFrame.fit`):
+     * nothing is allocated below the largest size asked so far. The camera, the exposure and the clock carry over; the
+     * history starts again.
+     */
+    pub fn resize(mut self, w : i32, h : i32, ow : i32, oh : i32) : void {
+        if (w == self.frame.w && h == self.frame.h && ow == self.outW && oh == self.outH) {
+            return;
+        }
+        self.frame.fit(w, h, ow, oh);
+        self.outW = ow;
+        self.outH = oh;
+        // An upscaled picture keeps its history at the output's size across a change of the computed size: the
+        // view goes on converging. Without upscaling the history was at the old size and starts again.
+        if (!self.frame.upscaling) {
+            self.dirty = true;
+        }
+    }
+
+    // The portal's motes (handbook 3.15): born in a box round the sheet, pulled toward its centre and swirled round it,
+    // wandering each its own way, from bright violet to a dark ember as they die, twinkling.
+    static fn portalMotes() : PtcEffect {
+        let e : PtcEffect = new PtcEffect(SESSION_MOTES, SESSION_MOTE_SEED);
+        let centre : Vec3f = Vec3f {
+            x: (PORTAL_X as f32) + (0.5 as f32),
+            y: ((WORLD_SEA + 4) as f32) + (0.5 as f32),
+            z: (PIER_Z as f32) + (2.5 as f32),
+        };
+        e.attract(centre, 0.45, 1.4);
+        e.wobble(1.6, 2.0);
+        e.drag(0.9);
+        e.colour(Vec3f { x: 1.8, y: 0.6, z: 3.2 }, Vec3f { x: 0.35, y: 0.05, z: 0.7 });
+        e.sized(0.16, 0.06);
+        e.flicker(0.45, 6.0);
+        return e;
+    }
+
+    // Steps the motes to the clock at the fixed ticks of `PtcClock`: their first seconds at once the first time (a
+    // picture never shows an empty portal), a few ticks at most after a pause, over again when the clock went back.
+    fn stepMotes(mut self) : void {
+        let ticks : PtcTicks = self.moteClock.advance(self.env.time as f64, self.motes.count);
+        if (ticks.clear) {
+            self.motes.clear();
+        }
+        let dt : f32 = self.moteClock.dt();
+        let birth : PtcSpawn = PtcSpawn {
+            x: (PORTAL_X as f32) - (2.0 as f32),
+            y: (WORLD_SEA + 2) as f32,
+            z: (PIER_Z as f32) - (0.5 as f32),
+            sx: 5.0,
+            sy: 5.0,
+            sz: 6.0,
+            rate: 50.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            spread: 0.3,
+            life: 2.0,
+            lifeSpread: 1.5,
+        };
+        var tick : i64 = ticks.from;
+        while (tick < ticks.to) {
+            self.motes.emit(birth, 0, tick, dt);
+            self.motes.step(dt, tick);
+            tick = tick + 1;
+        }
+    }
+
+    /** Stops every thread. */
+    pub fn close(mut self) : void {
+        self.pool.shutdown();
+        self.env.sky.close();
+        self.light.close();
+    }
+
+    /** The hero viewpoints by number: the pier at sunset (1), the open water (2), the bridge (3), a street after sunset (4) and the portal (5). */
+    pub static fn shot(i : i32) : LumenShot {
+        // The viewpoints are in the bay's own coordinates; the bay sits at WORLD_VALLEY (0).
+        let v : f32 = WORLD_VALLEY as f32;
+        return match i {
+            2 => LumenShot {
+                x: v + SHOT_WATER_X,
+                y: SHOT_WATER_Y,
+                z: v + SHOT_WATER_Z,
+                yaw: SHOT_WATER_YAW,
+                pitch: SHOT_WATER_PITCH,
+                day: SHOT_WATER_DAY,
+            },
+            5 => LumenShot {
+                x: v + SHOT_PORTAL_X,
+                y: SHOT_PORTAL_Y,
+                z: v + SHOT_PORTAL_Z,
+                yaw: SHOT_PORTAL_YAW,
+                pitch: SHOT_PORTAL_PITCH,
+                day: SHOT_PORTAL_DAY,
+            },
+            3 => LumenShot {
+                x: v + SHOT_BRIDGE_X,
+                y: SHOT_BRIDGE_Y,
+                z: v + SHOT_BRIDGE_Z,
+                yaw: SHOT_BRIDGE_YAW,
+                pitch: SHOT_BRIDGE_PITCH,
+                day: SHOT_BRIDGE_DAY,
+            },
+            4 => LumenShot {
+                x: v + SHOT_STREET_X,
+                y: SHOT_STREET_Y,
+                z: v + SHOT_STREET_Z,
+                yaw: SHOT_STREET_YAW,
+                pitch: SHOT_STREET_PITCH,
+                day: SHOT_STREET_DAY,
+            },
+            _ => LumenShot {
+                x: v + SHOT_DOCK_X,
+                y: SHOT_DOCK_Y,
+                z: v + SHOT_DOCK_Z,
+                yaw: SHOT_DOCK_YAW,
+                pitch: SHOT_DOCK_PITCH,
+                day: SHOT_DOCK_DAY,
+            },
+        };
+    }
+
+    /** Moves the camera and the clock to a viewpoint. */
+    pub fn goTo(mut self, s : LumenShot) : void {
+        self.cam.x = s.x;
+        self.cam.y = s.y;
+        self.cam.z = s.z;
+        self.cam.yaw = s.yaw;
+        self.cam.pitch = s.pitch;
+        let scene : LumenScene = self.env.scene;
+        while (scene.isSolid(s.x as i32, self.cam.y as i32, s.z as i32) && self.cam.y < SESSION_TOP) {
+            self.cam.y = self.cam.y + (1.0 as f32);
+        }
+        self.setDay(s.day);
+        self.bakeShellNow();
+        self.dirty = true;
+    }
+
+    /** Sets the time of day (0 midnight, 0.25 sunrise, 0.5 noon, 0.75 sunset). */
+    pub fn setDay(mut self, day : f64) : void {
+        var d : f64 = day;
+        while (d >= 1.0) {
+            d = d - 1.0;
+        }
+        while (d < 0.0) {
+            d = d + 1.0;
+        }
+        self.day = d;
+        self.env.sky.set(d);
+        self.env.causticReach = luxCausticReach(self.env.sky.sunDir.y, LUX_WATER_INDEX);
+        self.soft = true;
+        self.bakeStale = true;
+        self.bakeDone = 0;
+    }
+
+    /**
+     * Draws one frame: trace, blend with the history, filter, put the albedo back. Returns true when the picture
+     * changed and should be shown; false when it has settled and nothing moved.
+     */
+    pub fn pass(mut self) : bool {
+        // The frustum has the shape of the picture shown: the output's when upscaling, whose size is rounded apart
+        // from the computed picture's.
+        var aspect : f32 = (self.frame.w as f32) / (self.frame.h as f32);
+        if (self.frame.upscaling) {
+            aspect = (self.frame.outW as f32) / (self.frame.outH as f32);
+        }
+        self.cam.aim(aspect);
+        self.env.lamps.prepareFrame(self.env.time);
+        if (self.bakeStale) {
+            self.bakeNextSlice();
+            self.soft = true;
+        }
+
+        let moved : bool = !self.cam.same(self.frame.cam);
+        let changing : bool = moved || self.dirty || self.soft;
+        // The clock moving changes the water and nothing else: it keeps the picture drawing, but the rest of it keeps
+        // accumulating as if still (the water's own history is shortened in `LumenFrame.historyLimit`).
+        let animating : bool = self.env.time != self.frame.drawnTime;
+        let settings : LumenSettings = self.env.settings;
+        if (!changing && !animating && self.frame.still >= settings.maxSamples) {
+            return false;
+        }
+        self.frame.animating = animating && self.frame.drawnTime >= 0.0;
+        self.frame.drawnTime = self.env.time;
+
+        self.frame.cam.copyFrom(self.cam);
+        self.frame.cam.aim(aspect);
+        self.frame.sameCam = !moved;
+        self.frame.waterWiden = self.dirty ? (1.0 as f32) : luxWaterWiden(
+            self.frame.cam.eye().minus(self.frame.prev.eye()).length(),
+            ludax::abs(self.frame.cam.yaw - self.frame.prev.yaw)
+                + ludax::abs(self.frame.cam.pitch - self.frame.prev.pitch),
+            WIDEN_MOST
+        );
+        self.frame.denoise = settings.denoise;
+        self.frame.waterMotion = settings.waterDebug == LuxWaterDebug::Motion;
+        if (self.dirty) {
+            self.frame.fresh = true;
+        }
+        self.accumulate(changing);
+        self.dirty = false;
+        self.soft = false;
+
+        self.frame.unsplat();
+        self.stage(LumenStage::Trace);
+        self.stage(LumenStage::Temporal);
+        if (settings.denoise) {
+            self.stage(LumenStage::Filter);
+        }
+        self.stage(LumenStage::Resolve);
+        self.frame.rayGain = self.rayGain();
+        self.frame.sunPixel = self.sunPixel();
+        if (self.frame.raysOn()) {
+            self.stage(LumenStage::RaySky);
+            self.stage(LumenStage::RayMarch);
+            self.stage(LumenStage::Rays);
+        }
+        if (self.frame.upscaling) {
+            self.stage(LumenStage::Upscale);
+        }
+        self.frame.finish();
+        // The particles go into the finished picture, the one the display shows, and come out before the next frame
+        // reads it (`unsplat`, at the top of the next pass).
+        self.stepMotes();
+        self.frame.splat(self.motes);
+        return true;
+    }
+
+    // The same when the picture is upscaled (handbook 3.16): the computed picture keeps no history of its own (its
+    // samples sit at different sub-pixel offsets, which a history at its size would blur together); the upscaler keeps
+    // it at the output's size instead, few samples while anything changes, many when still. Every sample of a frame is
+    // shifted by the same point of the Halton (2, 3) sequence, which covers a pixel evenly in 8 frames.
+    fn accumulateUpscaled(mut self, changing : bool) : void {
+        let policy : LuxUpscalePolicy = self.frame.upscalePolicy;
+        // A history of one: every frame is blended half with the last (`frameFold` counts min(n, 1) + 1). It softens
+        // the computed picture a little, but it halves the noise of its lamp and bounce light before the upscaler's
+        // clamp reads it: without it, a still view's facades and silhouettes shimmered (2026-11-26, handbook 3.16 §6).
+        self.frame.limit = 1.0;
+        self.frame.jitter = 0.0;
+        self.frame.jitX = luxUpscaleOffsetX(policy, self.frame.index);
+        self.frame.jitY = luxUpscaleOffsetY(policy, self.frame.index);
+        if (changing) {
+            self.frame.upscaleMoving = true;
+            self.frame.still = 0;
+            return;
+        }
+        self.frame.still = self.frame.still + 1;
+        self.frame.upscaleMoving = false;
+    }
+
+    /**
+     * Rebuilds the picture at the output's size by temporal super-resolution (on) or shows the computed picture
+     * scaled (off). The history starts again.
+     */
+    pub fn upscaled(mut self, on : bool) : void {
+        self.frame.upscaling = on;
+        self.frame.upscale.restart();
+        self.frame.fit(self.frame.w, self.frame.h, self.outW, self.outH);
+        self.dirty = true;
+    }
+
+    // Sets how much history the frame keeps and how far its samples may wander in their pixel. While anything
+    // changes the history is short and the jitter small, so nothing lags or crawls; once the picture holds still
+    // the history grows to its limit, and the jitter opens back up over `JITTER_RAMP` frames: jumping to the full
+    // spread in one frame reads as the picture vibrating while it converges.
+    fn accumulate(mut self, changing : bool) : void {
+        if (self.frame.upscaling) {
+            self.accumulateUpscaled(changing);
+            return;
+        }
+        if (changing) {
+            self.frame.limit = HISTORY_MOVING;
+            self.frame.jitter = JITTER_MOVING;
+            self.frame.still = 0;
+            return;
+        }
+        let still : i32 = self.frame.still + 1;
+        var opened : i32 = still;
+        if (opened > JITTER_RAMP) {
+            opened = JITTER_RAMP;
+        }
+        let ramp : f32 = (opened as f32) / (JITTER_RAMP as f32);
+        self.frame.limit = self.env.settings.maxSamples as f32;
+        self.frame.jitter = JITTER_MOVING + ((1.0 as f32) - JITTER_MOVING) * ramp;
+        self.frame.still = still;
+    }
+
+    // Where the sun lies in the picture, in pixels; z is positive when it is in front of the camera.
+    fn sunPixel(self) : Vec3f {
+        let eye : Vec3f = self.cam.eye();
+        let q : Vec3f = self.frame.cam.project(eye.plus(self.env.sky.sunDir.scaled(SUN_PROJECT_DIST)));
+        return Vec3f { x: q.x * (self.frame.w as f32), y: q.y * (self.frame.h as f32), z: q.z };
+    }
+
+    // What the light shafts add: the sun's irradiance as a colour, faded in as the sun clears the horizon, off at
+    // night, in a cave, or when the setting is off.
+    fn rayGain(self) : Vec3f {
+        let sky : LumenSky = self.env.sky;
+        if (!self.env.settings.godRays || self.env.settings.fog <= 0.0 || sky.sunDir.y <= 0.0) {
+            return Vec3f::zero();
+        }
+        let eye : Vec3f = self.cam.eye();
+        let open : f32 = self.env.eyeOpen(eye);
+        return LumenShaft::gain(sky.sunIrr, sky.sunDir.y, open);
+    }
+
+    // Runs one stage of the frame over the pool; the filter is three passes.
+    fn stage(mut self, stage : LumenStage) : void {
+        let started : i64 = nowNanos();
+        self.frame.stage = stage;
+        self.runStage(stage);
+        let slot : i64 = match stage {
+            LumenStage::Trace => 0,
+            LumenStage::Temporal => 1,
+            LumenStage::Filter => 2,
+            _ => 3,
+        };
+        self.spent[slot] = self.spent[slot] + (nowNanos() - started);
+    }
+
+    fn runStage(mut self, stage : LumenStage) : void {
+        if (stage == LumenStage::Filter) {
+            for (k of 0..FILTER_ROUNDS) {
+                self.frame.round = k;
+                self.run(self.frame.rows(), 2);
+            }
+            return;
+        }
+        self.run(self.frame.rows(), 2);
+    }
+
+    /**
+     * Turns the radiance picture into pixels (`outW * outH` words). `pixels` is written by the display's threads
+     * through `post.out`, which the compiler does not count as a write of the parameter (F12): it is not `mut`.
+     */
+    pub fn show(mut self, pixels : i32[], seconds : f32, instant : bool) : void {
+        let s : LumenSettings = self.env.settings;
+        self.frame.post.adapt(self.frame.shown(), s, seconds, instant);
+        self.frame.post.showRaw(s.view == LumenView::Raw);
+        self.frame.stage = LumenStage::Display;
+        self.frame.chooseBloom();
+        if (s.bloom > 0.0 && !self.frame.post.raw) {
+            self.display(LumenPass::Bright);
+            self.display(LumenPass::BlurAcross);
+            self.display(LumenPass::BlurDown);
+            self.frame.post.coarse();
+            self.display(LumenPass::Fold);
+        }
+        // The display writes its words straight into the caller's pixels: no copy of two million words a frame on this
+        // thread (0.8 ms at 1080p).
+        self.frame.post.out = pixels;
+        self.display(LumenPass::Compose);
+        self.display(LumenPass::Pack);
+    }
+
+    // One display pass over the pool.
+    fn display(mut self, pass : LumenPass) : void {
+        self.frame.pass = pass;
+        self.run(self.frame.post.rowsOf(pass), 4);
+    }
+
+    // Runs the kernel over `rows` rows in chunks of `grain`; on this thread if the pool is gone.
+    fn run(mut self, rows : i32, grain : i32) : void {
+        if (!self.pool.run(rows, grain)) {
+            self.frame.runRange(0, rows);
+        }
+    }
+}
+
+// How much wider than the pixel the waves are filtered when the view moves fast (`luxWaterWiden`).
+const WIDEN_MOST : f32 = 2.0;

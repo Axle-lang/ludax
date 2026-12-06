@@ -2,9 +2,9 @@
 # examples.sh — builds every example and runs the ones that check themselves.
 #
 # The headless examples print what they verified and exit with the number of failures, so a green run here
-# means each layer still does what its example demonstrates. `lumen` runs `--selftest` (the valley); `geyser`,
-# `intermittent`, `river` and `cascade` run their `--check`. The Minecraft game `blockland` (games/blockland) is built and
-# asked for `--help`; its library is covered by its own test project, `games/blockland/tests`. The two small games
+# means each layer still does what its example demonstrates. `lumen` and `dusk` run `--selftest` (the valley, the bay at sunset); `geyser`,
+# `intermittent`, `river`, `cascade` and `glint` run their `--check`. The Minecraft game `blockland` (games/blockland) is built,
+# asked for `--help`, its test project `games/blockland/tests` is built and run, and its `--selftest` runs. The two small games
 # (bastion, stardrift) open a window, so
 # they are only built. `fluidview` is a library the three fluid examples share, built with them.
 #
@@ -18,7 +18,7 @@ cd "$root" || exit 2
 failed=0
 names=("$@")
 if [ ${#names[@]} -eq 0 ]; then
-    names=(assetdb chimes frontier kinetic lumen orrery prism texlab voxelwalk wayfarer bastion stardrift blockland geyser intermittent river cascade)
+    names=(assetdb chimes frontier kinetic lumen dusk glint lightlab orrery prism texlab voxelwalk wayfarer bastion stardrift blockland geyser intermittent river cascade)
 fi
 
 for name in "${names[@]}"; do
@@ -48,14 +48,41 @@ for name in "${names[@]}"; do
             echo "   built (opens a window; not run)"
             ;;
         blockland)
-            if (cd "$dir" && "$exe" --help >/dev/null 2>&1); then
-                echo "   built, --help runs (the game needs a Minecraft install to play)"
-            else
+            if ! (cd "$dir" && "$exe" --help >/dev/null 2>&1); then
                 echo "   HELP FAILED" >&2
+                failed=$((failed + 1))
+            else
+                echo "   built, --help runs (the game needs a Minecraft install to play)"
+            fi
+            # The game's own suites (Minecraft formats, worldgen, play), then its renderer checks on a flat world.
+            tests_exe="${TMPDIR:-/tmp}/ludax-example-blockland-tests.exe"
+            if (cd "$dir/tests" && axle build -O 3 -o "$tests_exe" >/dev/null 2>&1); then
+                if (cd "$dir/tests" && "$tests_exe" >"${TMPDIR:-/tmp}/ludax-blockland-tests.txt" 2>&1); then
+                    echo "   tests: $(tail -n 1 "${TMPDIR:-/tmp}/ludax-blockland-tests.txt")"
+                else
+                    echo "   TESTS FAILED:" >&2
+                    tail -n 5 "${TMPDIR:-/tmp}/ludax-blockland-tests.txt" >&2
+                    failed=$((failed + 1))
+                fi
+            else
+                echo "   TESTS BUILD FAILED" >&2
+                failed=$((failed + 1))
+            fi
+            rm -f "$tests_exe"
+            # `--selftest` prints SKIPPED and exits 0 when there is no game data; say so instead of reporting a pass.
+            if selftest="$(cd "$dir" && "$exe" --selftest 2>&1)"; then
+                if echo "$selftest" | grep -q "SKIPPED"; then
+                    echo "   selftest SKIPPED (no game data)"
+                else
+                    echo "   selftest passed"
+                fi
+            else
+                echo "   SELFTEST FAILED:" >&2
+                echo "$selftest" | tail -n 5 >&2
                 failed=$((failed + 1))
             fi
             ;;
-        geyser | intermittent | river | cascade)
+        geyser | intermittent | river | cascade | glint)
             if (cd "$dir" && "$exe" --check >/dev/null 2>&1); then
                 echo "   check passed"
             else
@@ -63,7 +90,7 @@ for name in "${names[@]}"; do
                 failed=$((failed + 1))
             fi
             ;;
-        lumen)
+        lumen | dusk)
             if (cd "$dir" && "$exe" --selftest >/dev/null 2>&1); then
                 echo "   selftest passed"
             else

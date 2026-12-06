@@ -1,0 +1,1167 @@
+// frame — one picture: a pool of workers traces it, and the pictures of successive frames are accumulated.
+//
+// Every frame, still or moving, traces one stochastic sample per pixel at full resolution: a sub-pixel jitter,
+// a point on the sun's disc, a lamp, a bounce direction, fog samples, each from the pixel's own Kronecker
+// sequence (see `LumenRng`). One sample is noisy; the frames that follow are what make the picture good:
+//
+//   Trace     the sample, plus what the pixel hit: its albedo, its position and the plane it lies in
+//   Temporal  the pixel's light (the sample divided by the albedo) is blended with the light the same surface
+//             point had last frame, found by projecting its position through the previous camera. History is
+//             accepted only from a pixel on the same plane, so light never leaks across an edge; a special
+//             surface (sky, water, mirror, edge) shares one id with all of its kind, so its history is pinned
+//             to the pixels nearest where the surface really fell. A still camera reads the same pixel and
+//             blends exactly, and keeps a pixel whose samples hit different surfaces as one radiance history;
+//             a moving one reads the four nearest on the same surface.
+//   Filter    three passes of a 3 x 3 edge-avoiding filter (strides 1, 2, 4) smooth the pixels that have few
+//             samples so far, weighted by plane, position and by how much the light's own variance allows
+//   Resolve   the light times the albedo again: texture detail never passes through a filter
+//
+// Mirrors, metals, glowing blocks, water and sky are not filtered across pixels (their light is not smooth over
+// a plane), only accumulated in time. The result is the picture `post` shows. Every stage is a function of the
+// buffers of the stage before it, row by row, so which thread runs which row cannot change a bit of the result.
+
+use calx::{Vec3f};
+use ludax::{
+    LUX_MOTION_FAR, LUX_MOTION_STRIDE, LuxChange, LuxSpriteStyle, LuxSpriteUndo, LuxUpscale, LuxUpscalePolicy,
+    luxDrawSprites, luxMotionWrite, LumenCamera, FilterPlane, LumenFilter, ShaftPlane, LumenShaft, pixelAt,
+    pixelPut, pixelLuma, LumenPost, LumenPass, LumenRng, lnFloor, RangeKernel, PtcEffect, min, max, clamp,
+    sqrt, luxWaterMotionColor, vec3MaxComponent
+};
+
+use crate::render::env::LumenEnv;
+use crate::render::worker::{LumenWorker, WORKER_RAY_KINDS, WORKER_SKY, WORKER_WATER};
+
+/** The largest radiance one sample may add (the sun's disc is far brighter; bloom carries the rest). */
+const FRAME_CLAMP : f32 = 600.0;
+
+/** The category of a pixel at an edge between two surfaces: filtered by nothing, accumulated as radiance. */
+const FRAME_EDGE : i32 = -4;
+
+/**
+ * While the water moves, a water pixel keeps between this many frames of history, where every wave is resolved and
+ * a longer history would trail the waves, and `FRAME_WATER_FAR` where the waves it shows are mostly drawn (handbook
+ * 3.14 §3.6): there a wave is smaller than the pixel and leaves no visible trail, and the frames are what averages
+ * the draws into a smooth blur.
+ */
+const FRAME_WATER_NEAR : f32 = 3.0;
+const FRAME_WATER_FAR : f32 = 16.0;
+
+/** The luminance a water pixel's mean is taken to have at least when the `Motion` debug divides by it. */
+const FRAME_MOTION_FLOOR : f32 = 0.01;
+
+/** The light shafts are marched once for each block of this many pixels a side (as in blockland). */
+const FRAME_SHAFT_STEP : i32 = 8;
+
+/** An edge pixel's borrowed history is pulled down to this multiple of what the pixel shows, plus the floor. */
+const FRAME_EDGE_CEILING : f32 = 2.0;
+const FRAME_EDGE_CEILING_FLOOR : f32 = 0.1;
+
+/**
+ * A sample brighter than this multiple of the history's mean (plus the floor) is a firefly, once the history
+ * holds `FRAME_FIREFLY_AFTER` samples.
+ */
+const FRAME_FIREFLY : f32 = 6.0;
+const FRAME_FIREFLY_FLOOR : f32 = 0.25;
+const FRAME_FIREFLY_AFTER : f32 = 3.0;
+
+/** The most diffuse light a surface sample may carry into the history; far above it is a stray ray. */
+const FRAME_SURFACE_MAX : f32 = 24.0;
+
+/**
+ * How tightly the history of a special surface (sky, water, mirrors, edges) is pinned to its own pixel. Their
+ * light is the view's, not the surface's, and every one of a kind shares one id, so history from a pixel away
+ * is another reflection or another silhouette edge: past a pixel of drift it is mostly turned away.
+ */
+const FRAME_SPECIAL_TIGHT : f32 = 4.0;
+
+/** A weight this small is no weight at all: nothing in the history landed on this pixel. */
+const FRAME_EPS : f32 = 0.0001;
+
+/** The id a history set holds for a pixel nothing has been written to yet. */
+const FRAME_NO_SURFACE : i32 = -9;
+
+/** What the pool is working on. */
+pub enum LumenStage as i8 {
+    /** One stochastic sample per pixel. */
+    Trace,
+    /** Blend the sample with the reprojected history. */
+    Temporal,
+    /** One pass of the spatial filter. */
+    Filter,
+    /** Put the albedo back. */
+    Resolve,
+    /** The share of open sky of each block of `FRAME_SHAFT_STEP` pixels. */
+    RaySky,
+    /** One march toward the sun for each block, over the averaged sky. */
+    RayMarch,
+    /** Add the sun's light shafts: each pixel's bilinear share of the marches around it, times the air before it. */
+    Rays,
+    /** Rebuild the picture at the output's size from this frame's jittered samples and the history (`LuxUpscale`). */
+    Upscale,
+    /** A pass of `post`. */
+    Display,
+}
+
+/** What a pixel's history holds: its light, the albedo that was divided out, and the moments bounding it. */
+struct FrameHistory {
+    light  : Vec3f;
+    albedo : Vec3f;
+    mean   : f32;
+    square : f32;
+    count  : f32;
+    weight : f32;
+
+    // True when anything landed on this history: its weight is more than rounding noise.
+    pub(crate) fn usable(self) : bool {
+        return self.weight > FRAME_EPS;
+    }
+
+    // Adds `other` counted `k` times, and the weight with it: the sum a bilinear lookup builds from four pixels.
+    pub(crate) fn addScaled(mut self, other : FrameHistory, k : f32) : void {
+        self.light = self.light.plus(other.light.scaled(k));
+        self.albedo = self.albedo.plus(other.albedo.scaled(k));
+        self.mean = self.mean + other.mean * k;
+        self.square = self.square + other.square * k;
+        self.count = self.count + other.count * k;
+        self.weight = self.weight + k;
+    }
+
+    // Divides the sums by their total weight, which makes them a mean. The weight itself is left as it is.
+    pub(crate) fn normalize(mut self) : void {
+        let inv : f32 = (1.0 as f32) / self.weight;
+        self.light = self.light.scaled(inv);
+        self.albedo = self.albedo.scaled(inv);
+        self.mean = self.mean * inv;
+        self.square = self.square * inv;
+        self.count = self.count * inv;
+    }
+
+    // The first sample of a pixel with no history: its light is all there is.
+    pub(crate) static fn first(light : Vec3f, albedo : Vec3f) : FrameHistory {
+        let lum : f32 = pixelLuma(light);
+        return FrameHistory {
+            light: light,
+            albedo: albedo,
+            mean: lum,
+            square: lum * lum,
+            count: 1.0,
+            weight: 1.0,
+        };
+    }
+
+    // A history with nothing in it, which its weight says.
+    static fn empty() : FrameHistory {
+        return FrameHistory {
+            light: Vec3f::zero(),
+            albedo: Vec3f::zero(),
+            mean: 0.0,
+            square: 0.0,
+            count: 0.0,
+            weight: 0.0,
+        };
+    }
+}
+
+/**
+ * The five buffers of one history set, read or written as a whole. A class, because the stages hold the set a
+ * frame owns and write its pixels in place: a struct here would be a second value naming the same buffers.
+ */
+class FrameSet {
+    pub(file) light    : f32[];
+    pub(file) moments  : f32[];
+    pub(file) counts   : f32[];
+    pub(file) surfaces : i32[];
+    pub(file) albedo   : f32[];
+
+    // A set for `n` pixels that holds no light and no surface, so nothing can be borrowed from it.
+    constructor(n : i64) {
+        self.light = new f32[n * 3];
+        self.moments = new f32[n * 2];
+        self.counts = new f32[n];
+        self.surfaces = new i32[n];
+        self.albedo = new f32[n * 3];
+        for (i of 0..(n * 3)) {
+            self.light[i] = 0.0;
+            self.albedo[i] = 1.0;
+        }
+        for (i of 0..(n * 2)) {
+            self.moments[i] = 0.0;
+        }
+        for (i of 0..n) {
+            self.counts[i] = 0.0;
+            self.surfaces[i] = FRAME_NO_SURFACE;
+        }
+    }
+
+    // Stores a blended pixel and the surface it belongs to.
+    pub(file) fn put(mut self, i : i64, h : FrameHistory, s : i32) : void {
+        pixelPut(mut self.albedo, i, h.albedo);
+        pixelPut(mut self.light, i, h.light);
+        self.moments[i * 2] = h.mean;
+        self.moments[i * 2 + 1] = h.square;
+        self.counts[i] = h.count;
+        self.surfaces[i] = s;
+    }
+
+    // Bytes the set holds.
+    pub(file) fn bytes(self) : i64 {
+        return (self.light.length + self.moments.length + self.counts.length + self.surfaces.length
+            + self.albedo.length)
+            * 4;
+    }
+
+    // What the set holds for pixel `i`, as a history of full weight.
+    pub(file) fn at(self, i : i64) : FrameHistory {
+        return FrameHistory {
+            light: pixelAt(self.light, i),
+            albedo: pixelAt(self.albedo, i),
+            mean: self.moments[i * 2],
+            square: self.moments[i * 2 + 1],
+            count: self.counts[i],
+            weight: 1.0,
+        };
+    }
+}
+
+/**
+ * The pictures of one frame, a value per computed pixel. One object, replaced whole when the picture must grow
+ * (`LumenFrame.fit`): the stages lend these arrays to their loops and to the filter's and shafts'
+ * planes, and Axle frees the array a field store displaces only when its value never leaves the object (ledger §862
+ * in the Axle repository). The object a store displaces is freed with everything it holds, so a governor that grows
+ * the picture in steps does not leak each step's buffers.
+ */
+pub(crate) class FramePictures {
+    /** The finished radiance picture, what `post` displays. */
+    pub(crate) hdr : f32[];
+
+    // The albedo the frame's sample is divided by. Without upscaling it is dead once the temporal stage has blended it
+    // into the history, so the spatial filter borrows it as a scratch picture (see `FrameHistories.cur`).
+    pub(file) alb : f32[];
+
+    pub(file) pos : f32[];
+    pub(file) sid : i32[];
+
+    // The share of each water pixel's waves that was drawn rather than resolved (`LumenWorker.gDrawn`).
+    pub(file) drawn : f32[];
+
+    // Per computed pixel, what the upscaler needs (`LUX_MOTION_STRIDE` floats): where it was, how far, its cap.
+    pub(file) motion : f32[];
+
+    // The pictures of `n` pixels, all zero.
+    constructor(n : i64) {
+        self.hdr = new f32[n * 3];
+        self.alb = new f32[n * 3];
+        self.pos = new f32[n * 3];
+        self.sid = new i32[n];
+        self.drawn = new f32[n];
+        self.motion = new f32[n * (LUX_MOTION_STRIDE as i64)];
+        for (i of 0..n) {
+            self.drawn[i] = 0.0;
+        }
+        for (i of 0..(n * 3)) {
+            self.hdr[i] = 0.0;
+        }
+    }
+}
+
+/**
+ * The computed picture's own accumulation: the raw sample of the frame and the two history sets the temporal stage
+ * blends it into. Upscaled, the history is one frame long (`limit` 1): it halves the noise the upscaler's clamp reads.
+ * Replaced whole, as `FramePictures` is.
+ */
+class FrameHistories {
+    // The raw sample of the frame. Dead once the temporal stage has blended it into the history, so the spatial filter
+    // borrows it as a scratch picture, with `FramePictures.alb`.
+    pub(file) cur : f32[];
+
+    // The two history sets: one holds last frame's light while the temporal stage fills the other.
+    pub(file) even : FrameSet;
+    pub(file) odd  : FrameSet;
+
+    // A raw sample and two empty history sets for `n` pixels.
+    constructor(n : i64) {
+        self.cur = new f32[n * 3];
+        self.even = new FrameSet(n);
+        self.odd = new FrameSet(n);
+    }
+}
+
+/** The accumulating picture and the kernel that draws, filters and displays it. */
+pub class LumenFrame : RangeKernel {
+    env : Shared<LumenEnv>;
+
+    /** The camera of the frame being drawn. */
+    pub cam : LumenCamera;
+
+    /** The camera of the frame before, which the history was drawn from. */
+    pub prev : LumenCamera;
+
+    /** The picture's width in pixels. */
+    pub w : i32;
+
+    /** The picture's height in pixels. */
+    pub h : i32;
+
+    /** The per-pixel pictures of the frame (`FramePictures`). */
+    pub(crate) pics : FramePictures;
+
+    // The computed picture's own accumulation (`FrameHistories`).
+    hist : FrameHistories;
+
+    // The light shafts: the sky share of each block of `FRAME_SHAFT_STEP` pixels, and the march of each block. Nothing
+    // in them is drawn at random or kept from the frame before, so they cannot trail behind a moving camera.
+    skyShare : f32[];
+    ray      : f32[];
+
+    /** The display stage that turns the picture into pixels. */
+    pub post : LumenPost;
+
+    /** What `runRange` does next. */
+    pub stage : LumenStage = LumenStage::Trace;
+
+    /** Which display pass, when `stage` is `Display`. */
+    pub pass : LumenPass = LumenPass::Bright;
+
+    /** Which filter pass, when `stage` is `Filter`. */
+    pub round : i32 = 0;
+
+    /** Which of the two history sets holds last frame's light. */
+    pub parity : i32 = 0;
+
+    /** The number of the frame: it drives the random streams. */
+    pub index : i32 = 0;
+
+    /** Frames since anything changed; the picture rests when this reaches the sample limit. */
+    pub still : i32 = 0;
+
+    /** True when there is no history to use (the first frame, or a hard change). */
+    pub fresh : bool = true;
+
+    /** True when this frame's camera is last frame's, so a pixel's history is the same pixel. */
+    pub sameCam : bool = false;
+
+    /** How much wider than the pixel the waves are filtered this frame (`LumenWorker.waterWiden`): 1 for a still view. */
+    pub waterWiden : f32 = 1.0;
+
+    /** The longest history a pixel may carry into this frame: short while things change, long when still. */
+    pub limit : f32 = 8.0;
+
+    /** Where the sun is in the picture, in pixels (x, y), and whether it is in front of the camera (z > 0). */
+    pub sunPixel : Vec3f = Vec3f { x: 0.0, y: 0.0, z: -1.0 };
+
+    /** What a fully lit shaft adds, radiance per channel; zero turns the pass off. */
+    pub rayGain : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** How much of its pixel a sample's position may wander over, 0 to 1. */
+    pub jitter : f32 = 1.0;
+
+    /**
+     * True when the picture is rebuilt at the output's size by temporal super-resolution (handbook 3.16): every sample
+     * of a frame is shifted by the same (`jitX`, `jitY`) pixels, and `motion` tells the upscaler where it was before.
+     */
+    pub upscaling : bool = false;
+    pub jitX      : f32 = 0.0;
+    pub jitY      : f32 = 0.0;
+
+    /** The most samples an output pixel keeps this frame (a still picture: many; moving: few). */
+    pub upscaleMoving : bool = true;
+
+    /** How the upscaler is fed: the cycle of offsets and the caps moving, still and on water. */
+    pub upscalePolicy : LuxUpscalePolicy = LuxUpscalePolicy {};
+
+    /** How particles are drawn: their sizes on screen and the distances they fade in over. */
+    pub spriteStyle : LuxSpriteStyle = LuxSpriteStyle {};
+
+    /** The upscaler and its output size. */
+    pub upscale : LuxUpscale;
+    pub outW    : i32 = 0;
+    pub outH    : i32 = 0;
+
+    /** Rays walked and cells visited per kind since the counts were cleared (exact on one thread only). */
+    pub rays  : i64[];
+    pub steps : i64[];
+
+    /** True when the clock moved since the last frame: the water changed, nothing else did. */
+    pub animating : bool = false;
+
+    /** The clock of the picture last drawn, seconds. */
+    pub drawnTime : f32 = -1.0;
+
+    // True when the coming frame's bloom is taken from the shown picture (`chooseBloom`).
+    bloomShown : bool = false;
+
+    // The pixels the particles covered in the shown picture, given back by `unsplat`.
+    sprites : LuxSpriteUndo;
+
+    /** True: the spatial filter runs. */
+    pub denoise : bool = true;
+
+    /** True: water pixels show how much they change over their history, as a colour (`LuxWaterDebug::Motion`). */
+    pub waterMotion : bool = false;
+
+    /** A `w` by `h` picture of `env`, shown at `scale` times that size. */
+    constructor(env : Shared<LumenEnv>, w : i32, h : i32, scale : i32) {
+        self.post = new LumenPost(w, h, scale);
+        self.env = env;
+        self.w = w;
+        self.h = h;
+        self.cam = new LumenCamera(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        self.prev = new LumenCamera(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        let n : i64 = (w as i64) * h;
+        self.rays = new i64[WORKER_RAY_KINDS as i64];
+        self.steps = new i64[WORKER_RAY_KINDS as i64];
+        for (k of 0..WORKER_RAY_KINDS) {
+            self.rays[k] = 0;
+            self.steps[k] = 0;
+        }
+        self.pics = new FramePictures(n);
+        self.hist = new FrameHistories(n);
+        let blocks : i64 = (((w + FRAME_SHAFT_STEP - 1) / FRAME_SHAFT_STEP) as i64)
+            * (((h + FRAME_SHAFT_STEP - 1) / FRAME_SHAFT_STEP) as i64);
+        self.skyShare = new f32[blocks];
+        self.ray = new f32[blocks];
+        for (k of 0..blocks) {
+            self.skyShare[k] = 0.0;
+            self.ray[k] = 0.0;
+        }
+        self.upscale = new LuxUpscale();
+        self.sprites = new LuxSpriteUndo();
+        self.outW = w * scale;
+        self.outH = h * scale;
+    }
+
+    /** Does rows `begin` up to `end` of whatever `stage` names. */
+    pub fn runRange(mut self, begin : i32, end : i32) : void {
+        match self.stage {
+            LumenStage::Trace => self.trace(begin, end),
+            LumenStage::Temporal => self.temporal(begin, end),
+            LumenStage::Filter => self.filter(begin, end),
+            LumenStage::Resolve => self.resolve(begin, end),
+            LumenStage::RaySky => LumenShaft::skyShare(
+                self.shaftPlane(),
+                FRAME_SHAFT_STEP,
+                mut self.skyShare,
+                begin,
+                end
+            ),
+            LumenStage::RayMarch => self.shaftMarch(begin, end),
+            LumenStage::Rays => self.shafts(begin, end),
+            LumenStage::Upscale => self.upscale.rows(
+                self.pics.hdr,
+                self.pics.motion,
+                self.w,
+                self.h,
+                self.jitX,
+                self.jitY,
+                begin,
+                end
+            ),
+            LumenStage::Display => self.post.rows(self.pass, self.displayed(), begin, end),
+        }
+    }
+
+    /**
+     * Chooses the picture the coming frame's bloom is taken from. Upscaled and moving, the computed one: the bloom is
+     * blurred anyway, and it has a fraction of the pixels. Upscaled and still, the shown one: the computed picture's
+     * samples move by a sub-pixel offset every frame, and a bright point (the sun between two towers, a lit window)
+     * moved its halo with them, which a still view showed as a shimmer; the shown picture holds still.
+     */
+    pub fn chooseBloom(mut self) : void {
+        self.bloomShown = self.upscaling && self.still > 0;
+        if (self.upscaling) {
+            self.post.takeBloomFrom(
+                self.bloomShown ? self.outW : self.w,
+                self.bloomShown ? self.outH : self.h
+            );
+        }
+    }
+
+    // What the display's current pass reads: the bloom's bright pass takes the picture `chooseBloom` chose, every
+    // other pass the picture shown.
+    fn displayed(self) : f32[] {
+        if (self.pass == LumenPass::Bright && !self.bloomShown) {
+            return self.pics.hdr;
+        }
+        return self.shown();
+    }
+
+    /** Bytes of the frame's per-pixel pictures and of its own accumulation. */
+    pub fn pictureBytes(self) : i64 {
+        // Read through `self.pics` each time: a local naming the owner would count as its value leaving the frame.
+        let pictures : i64 = (self.pics.hdr.length + self.hist.cur.length + self.pics.alb.length
+            + self.pics.pos.length
+            + self.pics.sid.length
+            + self.pics.drawn.length
+            + self.pics.motion.length
+            + self.skyShare.length
+            + self.ray.length)
+            * 4;
+        return pictures + self.hist.even.bytes() + self.hist.odd.bytes();
+    }
+
+    /**
+     * The radiance picture the display shows: the upscaled one the last finished frame wrote when upscaling, else the
+     * computed one.
+     */
+    pub fn shown(self) : f32[] {
+        if (self.upscaling) {
+            return self.upscale.latest();
+        }
+        return self.pics.hdr;
+    }
+
+    /** How many rows the stage has. */
+    pub fn rows(self) : i32 {
+        return match self.stage {
+            LumenStage::Display => self.post.rowsOf(self.pass),
+            LumenStage::Upscale => self.outH,
+            LumenStage::RaySky => self.blocksDown(),
+            LumenStage::RayMarch => self.blocksDown(),
+            _ => self.h,
+        };
+    }
+
+    // The offset of pixel (x, y) in a picture buffer.
+    fn at(self, x : i32, y : i32) : i64 {
+        return (y * self.w + x) as i64;
+    }
+
+    // Draws rows `begin` up to `end`: one sample per pixel, and what it hit. The chunk makes its tracer and its
+    // random stream once and reuses them for every pixel of its rows; the tracer's lamp scratch is sized by the
+    // lamps themselves, so no lamp that can light a pixel is dropped for lack of room.
+    fn trace(mut self, begin : i32, end : i32) : void {
+        var worker : LumenWorker = new LumenWorker(self.env.lamps.nearMax());
+        var rng : LumenRng = LumenRng {};
+        let eye : Vec3f = self.cam.eye();
+        worker.open = self.env.eyeOpen(eye);
+        worker.immersed = self.env.inWater(eye);
+        let buried : bool = self.env.inSolid(eye);
+        worker.fwd = self.cam.forward();
+        // The angle of a pixel, which every footprint filter (the waves' fade, the textures' mips) is sized by. When
+        // upscaling it is the shown pixel's: the computed picture is coarser, but its samples land at sub-pixel offsets
+        // and rebuild the shown one, so filtering at the computed size washed the waves out whenever the governor
+        // lowered it (moving, at 480 x 272, the water looked like its lowest quality).
+        let rows : i32 = self.upscaling ? self.outH : self.h;
+        worker.pixel = self.cam.fov / (rows as f32);
+        worker.waterWiden = self.waterWiden;
+        // The reach a ray needs is the world's own diagonal, not a number that a grown world outgrows.
+        worker.far = self.env.scene.diagonal() + (1.0 as f32);
+        let invW : f32 = (1.0 as f32) / (self.w as f32);
+        let invH : f32 = (1.0 as f32) / (self.h as f32);
+        for (y of begin..end) {
+            for (x of 0..self.w) {
+                rng.seed(x, y, self.index);
+                let jx : f32 = (0.5 as f32) + self.jitX + (rng.next() - (0.5 as f32)) * self.jitter;
+                let jy : f32 = (0.5 as f32) + self.jitY + (rng.next() - (0.5 as f32)) * self.jitter;
+                let d : Vec3f = self.cam.ray(((x as f32) + jx) * invW, ((y as f32) + jy) * invH);
+                var c : Vec3f = Vec3f::zero();
+                if (buried) {
+                    // An eye inside a solid block sees nothing: the pixel is what a ray that found nothing leaves, and
+                    // no ray is walked.
+                    worker.gSid = WORKER_SKY;
+                    worker.gDrawn = 0.0;
+                    worker.gAlb = Vec3f::splat(1.0);
+                    worker.gPos = eye.plus(d.scaled(LUX_MOTION_FAR));
+                    worker.gSeenOn = false;
+                    worker.gStruck = false;
+                    worker.gChange = LuxChange::Steady;
+                } else {
+                    c = worker.radiance(self.env, eye, d, 0, true);
+                }
+                if (!c.isFinite()) {
+                    c = Vec3f::zero();
+                }
+                let i : i64 = self.at(x, y);
+                pixelPut(mut self.hist.cur, i, frameClamp(c));
+                pixelPut(mut self.pics.alb, i, worker.gAlb);
+                pixelPut(mut self.pics.pos, i, worker.gPos);
+                self.pics.sid[i] = worker.gSid;
+                if (self.upscaling) {
+                    // A pixel that shows mostly a reflection moves on the screen with the reflected thing, not with the
+                    // water; whether its history is still the same surface is asked of the water's own point.
+                    self.motionOf(
+                        i,
+                        worker.gPos,
+                        worker.gSeenOn ? worker.gSeen : worker.gPos,
+                        eye,
+                        worker.gChange,
+                        worker.gStruck,
+                        worker.gDrawn
+                    );
+                }
+                self.pics.drawn[i] = worker.gDrawn;
+            }
+        }
+        // Summed without a lock: the counts are only read by `--bench` on one thread.
+        for (k of 0..WORKER_RAY_KINDS) {
+            self.rays[k] = self.rays[k] + worker.rays[k];
+            self.steps[k] = self.steps[k] + worker.steps[k];
+        }
+    }
+
+    // Blends rows `begin` up to `end` of the sample with the history: from the set `parity` into the other.
+    fn temporal(mut self, begin : i32, end : i32) : void {
+        let here : FrameSet = self.historySet(self.parity);
+        let next : FrameSet = self.historySet(1 - self.parity);
+        for (y of begin..end) {
+            for (x of 0..self.w) {
+                self.blendPixel(x, y, here, mut next);
+            }
+        }
+    }
+
+    // The five buffers of history set `parity`, 0 or 1.
+    fn historySet(self, parity : i32) : FrameSet {
+        if (parity == 0) {
+            return self.hist.even;
+        }
+        return self.hist.odd;
+    }
+
+    // What the history set `here` holds for pixel `i` of surface `s`: no weight when there is none to use.
+    fn history(self, here : FrameSet, i : i64, s : i32) : FrameHistory {
+        var h : FrameHistory = FrameHistory::empty();
+
+        if (self.fresh) {
+            return h;
+        }
+        if (self.sameCam) {
+            if (here.surfaces[i] == s) {
+                return here.at(i);
+            }
+            return h;
+        }
+
+        let q : Vec3f = self.prev.project(pixelAt(self.pics.pos, i));
+        if (q.z <= 0.0) {
+            return h;
+        }
+
+        return self.reproject(here, q.x * (self.w as f32), q.y * (self.h as f32), s);
+    }
+
+    // The history of pixel `i` whatever surface it belonged to, as radiance (light times albedo, albedo one): the
+    // same pixel when the camera is still, the bilinear blend of the four around its reprojection otherwise.
+    fn historyAsRadiance(self, here : FrameSet, i : i64) : FrameHistory {
+        var h : FrameHistory = FrameHistory::empty();
+        if (self.sameCam) {
+            if (here.surfaces[i] != FRAME_NO_SURFACE) {
+                h = frameAsRadiance(here.at(i));
+            }
+            return h;
+        }
+
+        let q : Vec3f = self.prev.project(pixelAt(self.pics.pos, i));
+        if (q.z <= 0.0) {
+            return h;
+        }
+        let fx : f32 = q.x * (self.w as f32) - (0.5 as f32);
+        let fy : f32 = q.y * (self.h as f32) - (0.5 as f32);
+        let x0 : i32 = lnFloor(fx);
+        let y0 : i32 = lnFloor(fy);
+        let tx : f32 = fx - x0 as f32;
+        let ty : f32 = fy - y0 as f32;
+        for (k of 0..4) {
+            let xi : i32 = x0 + (k & 1);
+            let yi : i32 = y0 + (k >> 1);
+            if (xi < 0 || xi >= self.w || yi < 0 || yi >= self.h) {
+                continue;
+            }
+            let j : i64 = self.at(xi, yi);
+            if (here.surfaces[j] == FRAME_NO_SURFACE) {
+                continue;
+            }
+            h.addScaled(frameAsRadiance(here.at(j)), frameLinear(tx, k & 1) * frameLinear(ty, k >> 1));
+        }
+        if (h.usable()) {
+            h.normalize();
+        }
+        return h;
+    }
+
+    // The history at the point (`px`, `py`) pixels of the previous frame, blended bilinearly from the four
+    // pixels around it that belong to surface `s`.
+    fn reproject(self, here : FrameSet, px : f32, py : f32, s : i32) : FrameHistory {
+        var h : FrameHistory = FrameHistory::empty();
+        let fx : f32 = px - (0.5 as f32);
+        let fy : f32 = py - (0.5 as f32);
+        let x0 : i32 = lnFloor(fx);
+        let y0 : i32 = lnFloor(fy);
+        let tx : f32 = fx - x0 as f32;
+        let ty : f32 = fy - y0 as f32;
+
+        // The four pixels around the projected point, each weighted by how close it is on the two axes.
+        for (k of 0..4) {
+            let xi : i32 = x0 + (k & 1);
+            let yi : i32 = y0 + (k >> 1);
+            if (xi < 0 || xi >= self.w || yi < 0 || yi >= self.h) {
+                continue;
+            }
+            let j : i64 = self.at(xi, yi);
+            if (here.surfaces[j] != s) {
+                continue;
+            }
+
+            var wgt : f32 = frameLinear(tx, k & 1) * frameLinear(ty, k >> 1);
+
+            // A special surface keeps its history close to home: its light is the view's, and one shared id
+            // covers every water, mirror, sky and edge pixel, so the drift across the reprojection is the only
+            // identity it has. The closer the neighbour sits to where the surface really fell, the more counts.
+            if (s < 0) {
+                let dpx : f32 = fx - (xi as f32);
+                let dpy : f32 = fy - (yi as f32);
+                wgt = wgt / ((1.0 as f32) + FRAME_SPECIAL_TIGHT * (dpx * dpx + dpy * dpy));
+            }
+
+            h.addScaled(here.at(j), wgt);
+        }
+
+        if (h.usable()) {
+            h.normalize();
+        }
+        return h;
+    }
+
+    // Blends one pixel of the sample with its history into the set `next`.
+    fn blendPixel(self, x : i32, y : i32, here : FrameSet, mut next : FrameSet) : void {
+        let i : i64 = self.at(x, y);
+        var s : i32 = self.pics.sid[i];
+        var albedo : Vec3f = pixelAt(self.pics.alb, i);
+
+        // A pixel with a different surface next to it is an edge: the jittered samples of the frames see now
+        // one side and now the other, so its history is the radiance of the pixel as a whole, not the light of
+        // one surface. That is what anti-aliases a silhouette.
+        if (self.isEdge(x, y, s)) {
+            s = FRAME_EDGE;
+            albedo = Vec3f::splat(1.0);
+        }
+
+        // The worker never reports an albedo below its floor, so the division cannot meet a zero.
+        var light : Vec3f = frameDivide(pixelAt(self.hist.cur, i), albedo);
+        if (s >= 0) {
+            light = light.minWith(Vec3f::splat(FRAME_SURFACE_MAX));
+        }
+
+        var hist : FrameHistory = self.history(here, i, s);
+
+        // No history on this pixel's surface while the camera is still: the jittered samples of a small, contrasted
+        // thing (a lit window two pixels wide on a mirror facade) hit a different surface from one frame to the
+        // next, and its history was thrown away every frame, so it sparkled until the picture rested. With a still
+        // camera the history of this very pixel is the right one whatever surface it came from, so it is kept as a
+        // whole, in radiance, as an edge is. A moving camera keeps the strict rule: borrowing across surfaces
+        // there smears lights over their neighbours.
+        if (!hist.usable() && !self.fresh && self.sameCam) {
+            let any : FrameHistory = self.historyAsRadiance(here, i);
+            if (any.usable()) {
+                s = FRAME_EDGE;
+                albedo = Vec3f::splat(1.0);
+                light = pixelAt(self.hist.cur, i);
+                hist = any;
+            }
+        }
+        if (!hist.usable()) {
+            next.put(i, FrameHistory::first(light, albedo), s);
+            return;
+        }
+
+        // A borrowed edge history (the camera moved) is pulled down toward what the pixel shows, so a bright
+        // surface that slid away leaves no ghost. A still camera's history is this pixel's own and exact: pulling
+        // it down there threw away, at every dark sample, the history of a pixel alternating between a lit window
+        // and dark glass, which then sparkled until the picture rested.
+        var carried : FrameHistory = hist;
+        if (s == FRAME_EDGE && !self.sameCam) {
+            carried = frameTameEdge(hist, pixelLuma(light));
+        }
+        next.put(i, frameFold(carried, light, albedo, self.historyLimit(i, s)), s);
+    }
+
+    // The longest history pixel `i` of surface `s` may carry: the frame's, except for water while the clock moves,
+    // which keeps from `FRAME_WATER_NEAR` frames where its waves are resolved to `FRAME_WATER_FAR` where they are drawn.
+    fn historyLimit(self, i : i64, s : i32) : f32 {
+        if (!self.animating || s != WORKER_WATER) {
+            return self.limit;
+        }
+        let water : f32 = FRAME_WATER_NEAR + (FRAME_WATER_FAR - FRAME_WATER_NEAR) * self.pics.drawn[i];
+        return min(water, self.limit);
+    }
+
+    // True when a neighbour of pixel (x, y) lies on another plane or another kind of thing than `s`.
+    fn isEdge(self, x : i32, y : i32, s : i32) : bool {
+        if (x > 0 && self.pics.sid[self.at(x - 1, y)] != s) {
+            return true;
+        }
+        if (x < self.w - 1 && self.pics.sid[self.at(x + 1, y)] != s) {
+            return true;
+        }
+        if (y > 0 && self.pics.sid[self.at(x, y - 1)] != s) {
+            return true;
+        }
+        return y < self.h - 1 && self.pics.sid[self.at(x, y + 1)] != s;
+    }
+
+    // One round of the spatial filter over rows `begin` up to `end`, reading the set the temporal stage wrote.
+    fn filter(mut self, begin : i32, end : i32) : void {
+        let set : FrameSet = self.historySet(1 - self.parity);
+        let plane : FilterPlane = FilterPlane {
+            w: self.w,
+            h: self.h,
+            round: self.round,
+            eye: self.cam.eye(),
+            pos: self.pics.pos,
+            blended: set.light,
+            cur: self.hist.cur,
+            alb: self.pics.alb,
+            mom: set.moments,
+            cnt: set.counts,
+            sids: set.surfaces,
+        };
+
+        // Round 0 writes cur, round 1 writes alb, round 2 writes cur again; the last one is what resolve reads.
+        // Trace overwrites both with a fresh sample before they are read as scratch.
+        var target : f32[] = self.hist.cur;
+        if (self.round == 1) {
+            target = self.pics.alb;
+        }
+        for (y of begin..end) {
+            for (x of 0..self.w) {
+                pixelPut(mut target, self.at(x, y), LumenFilter::pixel(plane, x, y));
+            }
+        }
+    }
+
+    // The light times the albedo, into the picture `post` shows. The albedo is the accumulated one, so the
+    // texture is anti-aliased too; edge pixels keep their light as it is, since their history is radiance already.
+    fn resolve(mut self, begin : i32, end : i32) : void {
+        let set : FrameSet = self.historySet(1 - self.parity);
+        var light : f32[] = set.light;
+        if (self.denoise) {
+            light = self.hist.cur;
+        }
+        for (y of begin..end) {
+            for (x of 0..self.w) {
+                let i : i64 = self.at(x, y);
+                let c : Vec3f = pixelAt(light, i);
+                if (self.waterMotion && set.surfaces[i] == WORKER_WATER) {
+                    pixelPut(mut self.pics.hdr, i, self.waterMotionAt(set, i));
+                } else if (set.surfaces[i] == FRAME_EDGE) {
+                    pixelPut(mut self.pics.hdr, i, c);
+                } else {
+                    pixelPut(mut self.pics.hdr, i, c.times(pixelAt(set.albedo, i)));
+                }
+            }
+        }
+    }
+
+    // The `Motion` colour of water pixel `i`: the deviation of its luminance over its history, from the moments the
+    // history keeps, over its mean.
+    fn waterMotionAt(self, set : FrameSet, i : i64) : Vec3f {
+        let mean : f32 = set.moments[i * 2];
+        let square : f32 = set.moments[i * 2 + 1];
+        let variance : f32 = max(square - mean * mean, 0.0 as f32);
+        return luxWaterMotionColor(sqrt(variance) / (mean + FRAME_MOTION_FLOOR));
+    }
+
+    // Light shafts, as blockland draws them (handbook 3.1): the sky's share of each block of `FRAME_SHAFT_STEP` pixels,
+    // one march toward the sun's place in the picture for each block over that averaged sky, and for each pixel its
+    // bilinear share of the marches around it times the air before its surface. Nothing is drawn at random or kept
+    // from the frame before: the inherited march was jittered per pixel and averaged in a screen-space history that
+    // the camera's motion did not move, so a glow trailed across the screen while walking.
+    fn shaftPlane(self) : ShaftPlane {
+        return ShaftPlane {
+            w: self.w,
+            h: self.h,
+            sids: self.pics.sid,
+            sky: WORKER_SKY,
+            pos: self.pics.pos,
+            eye: self.cam.eye(),
+            sun: self.sunPixel,
+            frame: self.index,
+        };
+    }
+
+    // How many rows of blocks the picture has.
+    fn blocksDown(self) : i32 {
+        return (self.h + FRAME_SHAFT_STEP - 1) / FRAME_SHAFT_STEP;
+    }
+
+    // The march of each block of rows `begin` up to `end` of the blocks.
+    fn shaftMarch(mut self, begin : i32, end : i32) : void {
+        let across : i32 = (self.w + FRAME_SHAFT_STEP - 1) / FRAME_SHAFT_STEP;
+        let plane : ShaftPlane = self.shaftPlane();
+        for (gy of begin..end) {
+            for (gx of 0..across) {
+                self.ray[(gy * across + gx) as i64] = LumenShaft::marchShare(
+                    plane,
+                    self.skyShare,
+                    FRAME_SHAFT_STEP,
+                    gx,
+                    gy
+                );
+            }
+        }
+    }
+
+    // What the shafts add to pixel (x, y), as a share of `rayGain`: its bilinear share of the marches around it times
+    // the air before its surface.
+    fn shaftAt(self, plane : ShaftPlane, x : i32, y : i32) : f32 {
+        let air : f32 = LumenShaft::air(plane, self.at(x, y));
+        if (air <= 0.0) {
+            return 0.0;
+        }
+        let across : i32 = (self.w + FRAME_SHAFT_STEP - 1) / FRAME_SHAFT_STEP;
+        let down : i32 = self.blocksDown();
+        let inv : f32 = (1.0 as f32) / (FRAME_SHAFT_STEP as f32);
+        // A pixel before the first middle reads the first march twice.
+        let fx : f32 = max(((x as f32) + (0.5 as f32)) * inv - (0.5 as f32), 0.0);
+        let fy : f32 = max(((y as f32) + (0.5 as f32)) * inv - (0.5 as f32), 0.0);
+        let x0 : i32 = frameIndexIn(fx as i32, across);
+        let y0 : i32 = frameIndexIn(fy as i32, down);
+        let x1 : i64 = frameIndexIn(x0 + 1, across) as i64;
+        let tx : f32 = fx - (x0 as f32);
+        let ty : f32 = fy - (y0 as f32);
+        let rowA : i64 = (y0 * across) as i64;
+        let rowB : i64 = (frameIndexIn(y0 + 1, down) * across) as i64;
+        let top : f32 = self.ray[rowA + (x0 as i64)]
+            + (self.ray[rowA + x1] - self.ray[rowA + (x0 as i64)]) * tx;
+        let low : f32 = self.ray[rowB + (x0 as i64)]
+            + (self.ray[rowB + x1] - self.ray[rowB + (x0 as i64)]) * tx;
+        return (top + (low - top) * ty) * air;
+    }
+
+    // Adds the shafts to rows `begin` up to `end` of the picture.
+    fn shafts(mut self, begin : i32, end : i32) : void {
+        if (!self.raysOn()) {
+            return;
+        }
+        let plane : ShaftPlane = self.shaftPlane();
+        let gain : Vec3f = self.rayGain;
+        for (y of begin..end) {
+            for (x of 0..self.w) {
+                let shaft : f32 = self.shaftAt(plane, x, y);
+                if (shaft <= 0.0) {
+                    continue;
+                }
+                let i : i64 = self.at(x, y);
+                pixelPut(mut self.pics.hdr, i, pixelAt(self.pics.hdr, i).plus(gain.scaled(shaft)));
+            }
+        }
+    }
+
+    /** True when the shafts are lit at all this frame: the sun is in front of the camera and above the horizon. */
+    pub fn raysOn(self) : bool {
+        return self.sunPixel.z > 0.0 && vec3MaxComponent(self.rayGain) > 0.0;
+    }
+
+    /**
+     * From now on the picture is `w` by `h` (multiples of 16), finished at `ow` by `oh`: the window was resized or the
+     * resolution governor chose another size. The buffers only grow, to the largest size asked so far, and are reused
+     * below it, so resizing in a loop allocates nothing after the first time and the threads keep their kernel. The
+     * history starts over (`fresh`): a buffer reread at another width is another picture.
+     */
+    pub fn fit(mut self, w : i32, h : i32, ow : i32, oh : i32) : void {
+        let n : i64 = (w as i64) * h;
+        if (n > self.pics.sid.length) {
+            self.pics = new FramePictures(n);
+        }
+        if (n > self.hist.even.counts.length) {
+            self.hist = new FrameHistories(n);
+        }
+        let blocks : i64 = (((w + FRAME_SHAFT_STEP - 1) / FRAME_SHAFT_STEP) as i64)
+            * (((h + FRAME_SHAFT_STEP - 1) / FRAME_SHAFT_STEP) as i64);
+        if (blocks > self.skyShare.length) {
+            self.skyShare = new f32[blocks];
+            self.ray = new f32[blocks];
+        }
+        for (k of 0..blocks) {
+            self.skyShare[k] = 0.0;
+            self.ray[k] = 0.0;
+        }
+        for (i of 0..n) {
+            self.pics.drawn[i] = 0.0;
+        }
+        for (i of 0..(n * 3)) {
+            self.pics.hdr[i] = 0.0;
+        }
+        // The pixels the particles covered belong to the picture that is being thrown away.
+        self.sprites.forget();
+        self.w = w;
+        self.h = h;
+        self.outW = ow;
+        self.outH = oh;
+        if (self.upscaling) {
+            // The display runs on the upscaled picture, at the output's own size: it composes straight to words.
+            self.upscale.fit(ow, oh);
+            self.post.fitUpscaled(ow, oh, w, h);
+        } else {
+            self.post.fit(w, h, ow, oh);
+        }
+        self.fresh = true;
+        // Upscaled, the view goes on converging at the output's size: a still view stays still across the change.
+        if (!self.upscaling) {
+            self.still = 0;
+        }
+    }
+
+    // What the upscaler needs of computed pixel `i`, whose surface is at `p` (`luxMotionWrite`): where what it shows was
+    // on the previous picture (`follows`: the surface, or for a reflection its virtual image, whose parallax it follows),
+    // how far from the previous eye and this one the surface is, and the most samples its output pixels keep (a pixel whose light changes with the
+    // time, water above all, has the policy's short memory).
+    fn motionOf(
+        mut self,
+        i : i64,
+        p : Vec3f,
+        follows : Vec3f,
+        eye : Vec3f,
+        change : LuxChange,
+        struck : bool,
+        unresolved : f32
+    ) : void {
+        var cap : f32 = self.upscalePolicy.cap(change, self.upscaleMoving);
+        if (struck && self.upscaleMoving) {
+            cap = min(cap, self.upscalePolicy.struck);
+        }
+        if (change == LuxChange::Restless) {
+            // Far water, whose waves the pixel cannot resolve, keeps less: a long history made it look frozen.
+            cap = cap + (min(cap, self.upscalePolicy.far) - cap) * unresolved;
+        }
+        var was : Vec3f = self.prev.project(p);
+        if (follows.x != p.x || follows.y != p.y || follows.z != p.z) {
+            // The pixel shows an image that moved on the screen by the parallax of `follows` between the two cameras,
+            // not by the surface's: it was where it is now, shifted back by that. With the camera still the shift is
+            // nothing and this is the surface's own reprojection.
+            let before : Vec3f = self.prev.project(follows);
+            let now : Vec3f = self.cam.project(follows);
+            let here : Vec3f = self.cam.project(p);
+            if (before.z > 0.0 && now.z > 0.0) {
+                was = Vec3f { x: here.x + (before.x - now.x), y: here.y + (before.y - now.y), z: was.z };
+            }
+        }
+        luxMotionWrite(mut self.pics.motion, i, p, was, self.prev.eye(), eye, cap);
+    }
+
+    /**
+     * Draws the particles of `e` into the finished picture (`luxDrawSprites`, handbook 3.15), after `finish` and
+     * before the display so bloom takes the bright ones, hidden where the surface of the computed pixel under them is
+     * nearer. Every pixel they cover is written down, and `unsplat` gives it back before the next frame reads the
+     * picture: they never enter a history.
+     */
+    pub fn splat(mut self, e : PtcEffect) : void {
+        let tw : i32 = self.upscaling ? self.outW : self.w;
+        let th : i32 = self.upscaling ? self.outH : self.h;
+        luxDrawSprites(
+            e,
+            self.cam,
+            self.spriteStyle,
+            self.shown(),
+            tw,
+            th,
+            self.pics.pos,
+            self.w,
+            self.h,
+            mut self.sprites
+        );
+    }
+
+    /**
+     * Gives the shown picture back without the particles `splat` drew into it. Call before the next frame reads it: the
+     * upscaled picture is the next frame's history, and a sprite left in it trailed behind the particle.
+     */
+    pub fn unsplat(mut self) : void {
+        if (self.sprites.pending()) {
+            self.sprites.restore(self.shown());
+        }
+    }
+
+    /** Ends a frame: the set just written becomes the history, and the camera becomes the previous one. */
+    pub fn finish(mut self) : void {
+        if (self.upscaling) {
+            self.upscale.swap();
+        }
+        self.parity = 1 - self.parity;
+        self.index = self.index + 1;
+        self.prev.copyFrom(self.cam);
+        self.fresh = false;
+    }
+}
+
+fn frameTameEdge(hist : FrameHistory, lum : f32) : FrameHistory {
+    var out : FrameHistory = copy hist;
+    let hl : f32 = pixelLuma(hist.light);
+    let ceiling : f32 = FRAME_EDGE_CEILING * lum + FRAME_EDGE_CEILING_FLOOR;
+    if (hl > ceiling && hl > 0.0) {
+        let k : f32 = ceiling / hl;
+        out.light = hist.light.scaled(k);
+        out.mean = hist.mean * k;
+        out.square = hist.square * k * k;
+    }
+    return out;
+}
+
+// A history as radiance: its light times its albedo, its albedo one, its moments scaled by the albedo's luma.
+fn frameAsRadiance(h : FrameHistory) : FrameHistory {
+    let k : f32 = pixelLuma(h.albedo);
+    var out : FrameHistory = copy h;
+    out.light = h.light.times(h.albedo);
+    out.albedo = Vec3f::splat(1.0);
+    out.mean = h.mean * k;
+    out.square = h.square * k * k;
+    return out;
+}
+
+// Folds one sample into a history that has something in it: a running mean whose weight is one over the count
+// the history has earned, capped at `limit`. A sample far brighter than anything the history has seen is a
+// firefly and is brought down to a few times the history's mean before it is blended in.
+fn frameFold(hist : FrameHistory, light : Vec3f, albedo : Vec3f, limit : f32) : FrameHistory {
+    let lum : f32 = pixelLuma(light);
+    var l : Vec3f = light;
+    let ceiling : f32 = FRAME_FIREFLY * (hist.mean + FRAME_FIREFLY_FLOOR);
+    if (hist.count >= FRAME_FIREFLY_AFTER && lum > ceiling) {
+        l = light.scaled(ceiling / lum);
+    }
+
+    let count : f32 = min(hist.count, limit) + (1.0 as f32);
+    let alpha : f32 = (1.0 as f32) / count;
+    let ll : f32 = pixelLuma(l);
+    return FrameHistory {
+        light: hist.light.plus(l.minus(hist.light).scaled(alpha)),
+        albedo: hist.albedo.plus(albedo.minus(hist.albedo).scaled(alpha)),
+        mean: hist.mean + (ll - hist.mean) * alpha,
+        square: hist.square + (ll * ll - hist.square) * alpha,
+        count: count,
+        weight: 1.0,
+    };
+}
+
+// A sample with every channel held to 0..FRAME_CLAMP.
+fn frameClamp(c : Vec3f) : Vec3f {
+    return Vec3f {
+        x: clamp(c.x, 0.0, FRAME_CLAMP),
+        y: clamp(c.y, 0.0, FRAME_CLAMP),
+        z: clamp(c.z, 0.0, FRAME_CLAMP),
+    };
+}
+
+// The light `c` over the albedo `a`, channel by channel.
+fn frameDivide(c : Vec3f, a : Vec3f) : Vec3f {
+    return Vec3f { x: c.x / a.x, y: c.y / a.y, z: c.z / a.z };
+}
+
+// The weight of the near (`side` 0) or far (`side` 1) pixel of a pair when the point lies `t` of the way
+// from the near one to the far one.
+fn frameLinear(t : f32, side : i32) : f32 {
+    if (side == 1) {
+        return t;
+    }
+    return (1.0 as f32) - t;
+}
+
+// `i` held to `0..count - 1`.
+fn frameIndexIn(i : i32, count : i32) : i32 {
+    if (i < 0) {
+        return 0;
+    }
+    if (i >= count) {
+        return count - 1;
+    }
+    return i;
+}

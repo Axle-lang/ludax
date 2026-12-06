@@ -1,0 +1,301 @@
+// bay_city — the city on the west shore: a grid of streets, a tower on every block, palms along the quay.
+//
+// The skyline is the point of the picture: seen from the pier it is a silhouette against the setting sun, so its
+// outline must read. Towers are tallest downtown (`CITY_CORE_*`) and fall off with distance, each with its own height
+// from a hash of its block, and one of three shapes: a plain slab, a slab with a set-back crown, or a slim tower
+// with a spire. Their faces are what the low sun catches: curtain walls of mirror (which reflect the sky and the
+// sun, the glint of the GTA skylines) or glass over a dark core, cut by a concrete floor band every three rows, with
+// a few windows lit warm. Everything is a function of the cell; nothing draws a random number.
+
+use calx::{Vec3f};
+use ludax::{LampBook, LampSpec, VoxelGrid, lnUnit, max, min};
+
+use crate::world::bay_land::bayHeight;
+use crate::world::blocks::LumenBlock;
+use crate::world::layout::{
+    CITY_CORE_REACH, CITY_CORE_X, CITY_CORE_Z, CITY_FROM, CITY_GROUND, CITY_PITCH, CITY_SHORE_X, CITY_STREET,
+    WORLD_XZ, WORLD_Y, bayDist, bayPlace
+};
+
+/** The lowest tower stands this many rows above the quay; downtown adds up to `CITY_RISE`, the hash `CITY_JITTER`. */
+const CITY_LOW : f32 = 8.0;
+const CITY_RISE : f32 = 58.0;
+const CITY_JITTER : f32 = 14.0;
+
+/** One block in this many is left open: a square with a few palms. */
+const CITY_OPEN_SHARE : f32 = 0.1;
+
+/** A tower stands this many cells in from the edge of its block. */
+const CITY_INSET : i32 = 1;
+
+/** A floor band of concrete every this many rows. */
+const CITY_FLOOR_ROWS : i32 = 3;
+
+/** The share of windows lit. */
+const CITY_LIT_SHARE : f32 = 0.07;
+
+/** Towers taller than this carry a spire of `CITY_SPIRE` cells with a warm light at its tip. */
+const CITY_SPIRE_FROM : i32 = 50;
+const CITY_SPIRE : i32 = 7;
+
+/** The set-back crown starts at this share of the height and is this many cells in. */
+const CITY_CROWN_AT : f32 = 0.72;
+const CITY_CROWN_IN : i32 = 2;
+
+/** Palms along the quay: their column, their spacing, and the trunk heights. */
+const CITY_PALM_X : i32 = 92;
+const CITY_PALM_PITCH : i32 = 9;
+const CITY_PALM_LOW : i32 = 9;
+const CITY_PALM_TALL : i32 = 4;
+
+/** Quay lamps: every this many cells along the water, warm sodium. */
+const CITY_LAMP_PITCH : i32 = 18;
+const CITY_LAMP_R : f32 = 1.0;
+const CITY_LAMP_G : f32 = 0.62;
+const CITY_LAMP_B : f32 = 0.3;
+const CITY_LAMP_CANDELA : f32 = 7000.0;
+const CITY_LAMP_RANGE : f32 = 18.0;
+
+/** Seeds of the hashes, one per decision so they do not correlate. */
+const CITY_SEED_HEIGHT : i32 = 501;
+const CITY_SEED_SHAPE : i32 = 502;
+const CITY_SEED_SKIN : i32 = 503;
+const CITY_SEED_LIT : i32 = 504;
+const CITY_SEED_OPEN : i32 = 505;
+
+/** The shapes a tower can take. */
+enum CityShape as i8 {
+    /** A plain slab. */
+    Slab = 0,
+    /** A slab whose top rows are set back. */
+    Crown = 1,
+    /** A slim tower carrying a spire. */
+    Spire = 2,
+}
+
+/** One tower: its footprint (far edges excluded), its top row, its shape and its skin. */
+struct CityTower {
+    x0     : i32 = 0;
+    z0     : i32 = 0;
+    x1     : i32 = 0;
+    z1     : i32 = 0;
+    top    : i32 = 0;
+    shape  : CityShape = CityShape::Slab;
+    mirror : bool = false;
+}
+
+/** Writes the city into a grid and keeps the lamps it places. */
+pub class BayCity {
+    grid  : Shared<VoxelGrid>;
+    lamps : LampBook;
+
+    /** A builder that writes into `grid`. */
+    constructor(grid : Shared<VoxelGrid>) {
+        self.grid = grid;
+        self.lamps = new LampBook();
+    }
+
+    /** Lays the streets, raises a tower on every block, and plants the quay. */
+    pub fn build(mut self) : void {
+        self.streets();
+        let blocks : i32 = (CITY_SHORE_X - CITY_FROM) / CITY_PITCH;
+        let rows : i32 = (WORLD_XZ - 2 * CITY_FROM) / CITY_PITCH;
+        for (bz of 0..rows) {
+            for (bx of 0..blocks) {
+                self.block(bx, bz);
+            }
+        }
+        self.quay();
+    }
+
+    /** Enters every lamp placed so far into `book`. */
+    pub fn handOver(self, mut book : LampBook) : void {
+        for (i of 0..self.lamps.len()) {
+            book.add(self.lamps.get(i));
+        }
+    }
+
+    // Streets are darker cobble on the quay.
+    fn streets(mut self) : void {
+        let cobble : i32 = LumenBlock::Cobble.id();
+        for (z of 0..WORLD_XZ) {
+            for (x of 0..(CITY_SHORE_X - 1)) {
+                if (BayCity::onStreet(x) || BayCity::onStreet(z)) {
+                    self.grid.setBlock(x, CITY_GROUND, z, cobble);
+                }
+            }
+        }
+    }
+
+    static fn onStreet(v : i32) : bool {
+        let along : i32 = v - CITY_FROM;
+        return along < 0 || along % CITY_PITCH < CITY_STREET;
+    }
+
+    // The block (bx, bz): open with palms for a few, a tower for the rest.
+    fn block(mut self, bx : i32, bz : i32) : void {
+        let x0 : i32 = CITY_FROM + bx * CITY_PITCH + CITY_STREET + CITY_INSET;
+        let z0 : i32 = CITY_FROM + bz * CITY_PITCH + CITY_STREET + CITY_INSET;
+        let x1 : i32 = CITY_FROM + (bx + 1) * CITY_PITCH - CITY_INSET;
+        let z1 : i32 = CITY_FROM + (bz + 1) * CITY_PITCH - CITY_INSET;
+        if (lnUnit(bx, 0, bz, CITY_SEED_OPEN) < CITY_OPEN_SHARE) {
+            self.palm((x0 + x1) / 2, (z0 + z1) / 2, bx + bz);
+            return;
+        }
+
+        let t : CityTower = BayCity::plan(bx, bz, x0, z0, x1, z1);
+        self.raise(t);
+    }
+
+    // A tower's height from the distance to downtown and a hash, its shape and skin from two more hashes.
+    static fn plan(bx : i32, bz : i32, x0 : i32, z0 : i32, x1 : i32, z1 : i32) : CityTower {
+        let middle : f32 = bayDist(
+            bayPlace((x0 + x1) / 2, (z0 + z1) / 2),
+            bayPlace(CITY_CORE_X, CITY_CORE_Z)
+        );
+        let near : f32 = max((1.0 as f32) - middle / CITY_CORE_REACH, 0.0 as f32);
+        let rise : f32 = near * near * CITY_RISE + lnUnit(bx, 1, bz, CITY_SEED_HEIGHT) * CITY_JITTER;
+        let top : i32 = min((CITY_GROUND as f32) + CITY_LOW + rise, (WORLD_Y - CITY_SPIRE - 2) as f32) as i32;
+
+        let pick : f32 = lnUnit(bx, 2, bz, CITY_SEED_SHAPE);
+        var shape : CityShape = CityShape::Slab;
+        if (pick > (0.55 as f32)) {
+            shape = CityShape::Crown;
+        }
+        if (pick > (0.85 as f32) && top > CITY_SPIRE_FROM) {
+            shape = CityShape::Spire;
+        }
+        return CityTower {
+            x0: x0,
+            z0: z0,
+            x1: x1,
+            z1: z1,
+            top: top,
+            shape: shape,
+            mirror: lnUnit(bx, 3, bz, CITY_SEED_SKIN) < (0.5 as f32),
+        };
+    }
+
+    // Fills the tower row by row: its skin on the outside, a dark core inside, then its crown or spire.
+    fn raise(mut self, t : CityTower) : void {
+        let crownRow : i32 = CITY_GROUND + (((t.top - CITY_GROUND) as f32) * CITY_CROWN_AT) as i32;
+        for (y of (CITY_GROUND + 1)..(t.top + 1)) {
+            var inset : i32 = 0;
+            let crowned : bool = match t.shape {
+                CityShape::Crown => true,
+                _ => false,
+            };
+            if (crowned && y > crownRow) {
+                inset = CITY_CROWN_IN;
+            }
+            self.storey(t, y, inset);
+        }
+
+        let spire : bool = match t.shape {
+            CityShape::Spire => true,
+            _ => false,
+        };
+        if (spire) {
+            let cx : i32 = (t.x0 + t.x1) / 2;
+            let cz : i32 = (t.z0 + t.z1) / 2;
+            for (y of (t.top + 1)..(t.top + CITY_SPIRE)) {
+                self.grid.setBlock(cx, y, cz, LumenBlock::Cobble.id());
+            }
+            self.grid.setBlock(cx, t.top + CITY_SPIRE, cz, LumenBlock::Lantern.id());
+        }
+    }
+
+    // One row of the tower, `inset` cells in from its footprint.
+    fn storey(mut self, t : CityTower, y : i32, inset : i32) : void {
+        let x0 : i32 = t.x0 + inset;
+        let z0 : i32 = t.z0 + inset;
+        let x1 : i32 = t.x1 - inset;
+        let z1 : i32 = t.z1 - inset;
+        let band : bool = (y - CITY_GROUND) % CITY_FLOOR_ROWS == 0 || y == t.top;
+        for (z of z0..z1) {
+            for (x of x0..x1) {
+                let edgeX : bool = x == x0 || x == x1 - 1;
+                let edgeZ : bool = z == z0 || z == z1 - 1;
+                if (!edgeX && !edgeZ) {
+                    self.grid.setBlock(x, y, z, LumenBlock::Cobble.id());
+                    continue;
+                }
+                self.grid.setBlock(x, y, z, BayCity::skin(t, x, y, z, band || (edgeX && edgeZ)));
+            }
+        }
+    }
+
+    // The block of the tower's face at (x, y, z): concrete on floor bands and corners, else a window.
+    static fn skin(t : CityTower, x : i32, y : i32, z : i32, solid : bool) : i32 {
+        if (solid) {
+            return LumenBlock::Stone.id();
+        }
+        if (lnUnit(x, y, z, CITY_SEED_LIT) < CITY_LIT_SHARE) {
+            return LumenBlock::Lantern.id();
+        }
+        if (t.mirror) {
+            return LumenBlock::Mirror.id();
+        }
+        return LumenBlock::Glass.id();
+    }
+
+    // Palms and lamps along the quay.
+    fn quay(mut self) : void {
+        var z : i32 = CITY_PALM_PITCH / 2;
+        while (z < WORLD_XZ) {
+            self.palm(CITY_PALM_X, z, z);
+            z = z + CITY_PALM_PITCH;
+        }
+
+        var lz : i32 = CITY_LAMP_PITCH / 2;
+        while (lz < WORLD_XZ) {
+            self.lamp(CITY_PALM_X + 2, lz);
+            lz = lz + CITY_LAMP_PITCH;
+        }
+    }
+
+    // A palm: a log trunk leaning nothing, a crown of fronds that droop one row at their tips.
+    fn palm(mut self, x : i32, z : i32, salt : i32) : void {
+        let ground : i32 = bayHeight(x, z);
+        let trunk : i32 = CITY_PALM_LOW
+            + (lnUnit(x, salt, z, CITY_SEED_HEIGHT) * (CITY_PALM_TALL as f32)) as i32;
+        let top : i32 = ground + trunk;
+        for (y of (ground + 1)..(top + 1)) {
+            self.grid.setBlock(x, y, z, LumenBlock::Log.id());
+        }
+
+        let leaves : i32 = LumenBlock::Leaves.id();
+        self.grid.setBlock(x, top + 1, z, leaves);
+        for (reach of 1..4) {
+            let row : i32 = top - (reach / 3);
+            self.grid.setBlock(x + reach, row, z, leaves);
+            self.grid.setBlock(x - reach, row, z, leaves);
+            self.grid.setBlock(x, row, z + reach, leaves);
+            self.grid.setBlock(x, row, z - reach, leaves);
+        }
+        for (d of 1..3) {
+            self.grid.setBlock(x + d, top - (d / 2), z + d, leaves);
+            self.grid.setBlock(x - d, top - (d / 2), z - d, leaves);
+            self.grid.setBlock(x + d, top - (d / 2), z - d, leaves);
+            self.grid.setBlock(x - d, top - (d / 2), z + d, leaves);
+        }
+    }
+
+    // A street lamp: a post with a warm lantern on top.
+    fn lamp(mut self, x : i32, z : i32) : void {
+        let ground : i32 = bayHeight(x, z);
+        for (y of (ground + 1)..(ground + 4)) {
+            self.grid.setBlock(x, y, z, LumenBlock::Cobble.id());
+        }
+        let head : i32 = ground + 4;
+        self.grid.setBlock(x, head, z, LumenBlock::Lantern.id());
+        self.lamps.add(LampSpec {
+            x: x,
+            y: head,
+            z: z,
+            colour: Vec3f { x: CITY_LAMP_R, y: CITY_LAMP_G, z: CITY_LAMP_B },
+            candela: CITY_LAMP_CANDELA,
+            range: CITY_LAMP_RANGE,
+        });
+    }
+}

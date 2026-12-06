@@ -1,0 +1,477 @@
+// window — the interactive front end: fly through the valley and watch the picture converge.
+//
+// Click the window to capture the mouse (the pointer is hidden and pinned, so you can turn as far as you like);
+// Escape releases it, and Escape again quits. Keys follow the usual games: WASD move, Space rises, Shift sneaks
+// down, Ctrl sprints.
+//
+// While you move, turn or change the time, every frame is a quick preview. Stop, and each frame adds one
+// sample per pixel to the picture: soft shadows, the traced bounce and the light shafts settle over a second
+// or two and the renderer rests at the sample limit. The animation clock (water, lava, clouds, flames) runs
+// only while you are moving, so a still picture is also a frozen, converging one.
+
+use calx::{Trig32};
+use ludax::{
+    LuxBudget, LuxSize, LumenSettings, LumenView, luxComputedSize, luxShownSize, luxStartScale, lumenViewNext,
+    lumenViewName, max, min, nowNanos
+};
+use smalt::{
+    Platform, PlatformError, WindowDesc, Clock, Events, Event, EventKind, Scancode, Surface, Bmp, BitmapFont,
+    Face, Frame, FramePacer, Window, Display
+};
+
+use crate::app::options::Options;
+use crate::app::session::LumenSession;
+use crate::world::layout::WORLD_XZ;
+
+// Walking and sprinting speed in cells a second, and the radians of turn a mouse pixel buys.
+const WALK : f32 = 22.0;
+const SPRINT : f32 = 110.0;
+const TURN : f32 = 0.0032;
+
+// Time of day a second of Q/E, and how much of that the automatic clock advances.
+const DAY_RATE : f64 = 0.05;
+const AUTO_DAY_RATE : f64 = 0.4;
+
+/** The bloom strength the O key switches on: the default of the settings, slightly stronger for a live view. */
+const BLOOM_ON : f32 = 0.55;
+
+// The ceiling the fly camera may reach, just under the world's own.
+const FLY_TOP : f32 = 62.0;
+
+const FRAME_RATE : i32 = 60;
+const WINDOW_W : i32 = 640;
+const WINDOW_H : i32 = 360;
+const WINDOW_SCALE : i32 = 2;
+
+// The governor never computes the picture at less than this share of the window's resolution, and starts where the
+// picture has about this many pixels (640 by 360 holds 60 frames a second on the machine it was tuned on). Half the
+// window each way is where the upscaler rebuilds a sharp picture; at a fifth (256 x 144 for a 1280 x 720 window, where
+// 60 a second took it) the picture was a blur that blinked at every step: below half, the frame rate gives way.
+const GOVERNOR_FLOOR : f32 = 0.5;
+const GOVERNOR_START_PIXELS : i32 = 230400;
+
+// The field of view the wheel moves, radians of the picture's height: a step a notch, and the narrowest and widest.
+const FOV_STEP : f32 = 0.05;
+
+// The frame rates F3 cycles through, and the file F12 writes.
+const FPS_LOW : i32 = 30;
+const FPS_MID : i32 = 40;
+const FPS_HIGH : i32 = 60;
+const SCREENSHOT_FILE : string = "dusk.bmp";
+const FOV_MIN : f32 = 0.35;
+const FOV_MAX : f32 = 1.75;
+
+// The overlay: white ink with a one-pixel black shadow, legible on any picture.
+const INK : i32 = 16777215;
+const SHADOW_INK : i32 = 0;
+const OVERLAY_X : i32 = 10;
+const OVERLAY_Y : i32 = 20;
+const OVERLAY_LEADING : i32 = 20;
+const OVERLAY_SHADOW : i32 = 1;
+
+// How quickly the displayed frame rate follows the measured one.
+const FPS_EASE : f32 = 0.1;
+
+// Minutes in a day, for the clock the overlay shows.
+const MINUTES_PER_DAY : f64 = 1440.0;
+const MINUTES_PER_HOUR : i32 = 60;
+
+// What the window's keys and mouse have switched on. It is a class because the event handler and the frame
+// loop must see the same state; the session owns everything about the picture.
+class LumenUi {
+    /** False once the window has asked to close. */
+    pub running : bool = true;
+
+    /** True while the pointer is captured for mouse look. */
+    pub captured : bool = false;
+
+    /** True while the camera's vertical axis is inverted. */
+    pub inverted : bool = false;
+
+    /** True while the heads-up display is drawn. */
+    pub hud : bool = true;
+
+    /** True while the day cycle advances on its own. */
+    pub autoDay : bool = false;
+
+    /** True while the window covers the whole screen. */
+    pub fullscreen : bool = false;
+
+    /** True when F11 asked to switch between the window and the whole screen. */
+    pub toggleScreen : bool = false;
+
+    /** The frame rate the resolution governor holds, cycled by F3. */
+    pub fps : i32 = 30;
+}
+
+/** The window. */
+pub class LumenApp {
+    /** Runs the window until it is closed. */
+    pub static fn run(o : Options) : i32 {
+        try {
+            return LumenApp::play(o);
+        } catch e : PlatformError {
+            println(e.message);
+            return 1;
+        }
+    }
+
+    static fn play(o : Options) : i32 ! PlatformError {
+        var w : i32 = o.width;
+        var h : i32 = o.height;
+        var scale : i32 = o.scale;
+        // A size named on the command line is kept: the governor and the window's size do not change it.
+        let chosen : bool = w != 0;
+        if (!chosen) {
+            w = WINDOW_W;
+            h = WINDOW_H;
+            if (scale < WINDOW_SCALE) {
+                scale = WINDOW_SCALE;
+            }
+        }
+        let session : LumenSession = new LumenSession(o.workerCount(), w, h, scale);
+        if (o.hasWind()) {
+            session.env.setWind(o.windChosen());
+        }
+        session.goTo(LumenSession::shot(o.shot));
+        if (o.time >= 0.0) {
+            session.setDay(o.time);
+        }
+        o.applyTo(mut session.env.settings);
+        o.applyFov(mut session.cam);
+
+        let platform = new Platform();
+        defer platform.close();
+        var ui : LumenUi = new LumenUi();
+        ui.fullscreen = o.fullscreen;
+        var win = LumenApp::openWindow(platform, ui.fullscreen, session.outW, session.outH);
+        let clock = new Clock();
+        defer clock.close();
+        let events = new Events();
+        defer events.close();
+        var screen = new Surface(session.outW, session.outH);
+        let font : BitmapFont = BitmapFont::baked(Face::Ui);
+        let pacer = new FramePacer(FRAME_RATE);
+
+        // The governor: the share of the window's resolution the picture is computed at, moved by the measured cost
+        // of each frame (`LuxBudget`). It starts where the picture has about the pixels known to hold 60 a second.
+        let budget : LuxBudget = new LuxBudget(1, (1000000000 / o.fpsTarget()) as i64, GOVERNOR_FLOOR);
+        ui.fps = o.fpsTarget();
+        var heldFps : i32 = ui.fps;
+        LumenApp::startGovernor(mut budget, win, scale, chosen);
+        if (!chosen && !o.noUpscale) {
+            session.upscaled(true);
+        }
+        var viewW : i32 = 0;
+        var viewH : i32 = 0;
+        var drawnScale : f32 = -1.0;
+
+        // The world's clock, in f64: a frame's dt added to an f32 stops advancing it after about three days, and rounds each
+        // step by a few percent long before (at 16 000 s an f32 spaces by 0.002 s).
+        var animation : f64 = 0.0;
+        var fps : f32 = 0.0;
+        while (ui.running && win.isOpen()) {
+            if (ui.fps != heldFps) {
+                heldFps = ui.fps;
+                budget.retarget((1000000000 / heldFps) as i64);
+            }
+            if (ui.toggleScreen) {
+                ui.toggleScreen = false;
+                ui.fullscreen = !ui.fullscreen;
+                ui.captured = false;
+                events.setRelativeMouse(false);
+                win.close();
+                // Back to a window: the size named on the command line, or the default one.
+                let backW : i32 = chosen ? session.outW : WINDOW_W * WINDOW_SCALE;
+                let backH : i32 = chosen ? session.outH : WINDOW_H * WINDOW_SCALE;
+                win = LumenApp::openWindow(platform, ui.fullscreen, backW, backH);
+                LumenApp::startGovernor(mut budget, win, scale, chosen);
+            }
+            win.syncSize();
+            let wanted : f32 = budget.scaleNow();
+            let windowChanged : bool = win.width() != viewW || win.height() != viewH;
+            if (!chosen && (windowChanged || wanted != drawnScale)) {
+                viewW = win.width();
+                viewH = win.height();
+                drawnScale = wanted;
+                // The picture is finished at the window's own size, rounded down to the 16 pixels the display's
+                // stages want (the system stretches the last few); only the size it is computed at follows the
+                // governor, and the upscaler rebuilds the rest from frame to frame.
+                let shown : LuxSize = luxShownSize(viewW, viewH);
+                let size : LuxSize = luxComputedSize(shown, wanted);
+                if (size.w != session.frame.w || size.h != session.frame.h || windowChanged) {
+                    session.resize(size.w, size.h, shown.w, shown.h);
+                    println("dusk: the picture is computed at ${size.w}x${size.h} and shown at ${shown.w}x${shown.h}");
+                    if (windowChanged) {
+                        screen.close();
+                        screen = new Surface(shown.w, shown.h);
+                    }
+                }
+            }
+
+            let dt : f32 = pacer.tick(mut clock) as f32;
+            events.pump(mut win, mut clock);
+            while (events.hasNext()) {
+                LumenApp::handleEvent(mut ui, events.next(), mut session, mut events, screen);
+            }
+
+            if (ui.captured) {
+                LumenApp::look(ui, mut session, events);
+            }
+            LumenApp::fly(mut session, events, dt);
+            LumenApp::moved(ui, mut session, events, dt);
+            // The world's clock runs whether or not the camera moves: the water keeps moving when the mouse rests.
+            animation = animation + (dt as f64);
+            session.env.setTime(animation as f32);
+
+            let began : i64 = nowNanos();
+            let tracedBefore : i64 = session.spent[0] + session.spent[1];
+            if (win.minimised() || !session.pass()) {
+                continue;
+            }
+            session.show(screen.pixels(), dt, false);
+            // Only frames that drew are measured: a converged picture costs nothing and would pull the scale up. The
+            // trace and its temporal stage grow with the computed picture; the rest is the output's own.
+            let traced : i64 = session.spent[0] + session.spent[1] - tracedBefore;
+            budget.endFrameSplit(nowNanos() - began, traced);
+            if (dt > 0.0) {
+                fps = fps + ((1.0 as f32) / dt - fps) * FPS_EASE;
+            }
+            if (ui.hud) {
+                LumenApp::overlay(screen.frame(), font, session, fps);
+            }
+            screen.present(win);
+        }
+        screen.close();
+        win.close();
+        session.close();
+        return 0;
+    }
+
+    // A window for the picture: over the whole primary screen when `full` (a borderless pop-up, which Windows places
+    // at the corner), else `w` by `h` that the user may resize.
+    static fn openWindow(platform : Platform, full : bool, w : i32, h : i32) : Window ! PlatformError {
+        if (full) {
+            return platform.open(WindowDesc {
+                title: "Dusk",
+                w: Display::width(),
+                h: Display::height(),
+                borderless: true,
+            });
+        }
+        return platform.open(WindowDesc { title: "Dusk", w: w, h: h, resizable: true });
+    }
+
+    // Puts the governor at the share of the window's resolution where the picture has about `GOVERNOR_START_PIXELS`
+    // (never above the window's own resolution), and lets it move unless the size was named on the command line.
+    static fn startGovernor(mut budget : LuxBudget, win : Window, scale : i32, chosen : bool) : void {
+        budget.holdScale(luxStartScale(luxShownSize(win.width(), win.height()), GOVERNOR_START_PIXELS));
+        if (!chosen) {
+            budget.release();
+        }
+    }
+
+    // Mouse look: yaw follows the pointer, pitch follows it flipped when the vertical axis is inverted.
+    static fn look(ui : LumenUi, mut session : LumenSession, events : Events) : void {
+        let flip : f32 = LumenApp::turnSign(ui.inverted);
+        session.cam.yaw = session.cam.yaw + (events.mouseDX() as f32) * TURN;
+        session.cam.pitch = session.cam.pitch - (events.mouseDY() as f32) * TURN * flip;
+    }
+
+    // Applies the time-of-day keys and answers whether anything on screen changed this frame: a moved
+    // sun or camera restarts the picture, which also advances the animation clock.
+    static fn moved(ui : LumenUi, mut session : LumenSession, events : Events, dt : f32) : bool {
+        var moved : bool = session.dirty;
+        let dayStep : f64 = DAY_RATE * (dt as f64);
+        if (events.isKeyDown(Scancode::Q)) {
+            session.setDay(session.day - dayStep);
+            moved = true;
+        }
+        if (events.isKeyDown(Scancode::E)) {
+            session.setDay(session.day + dayStep);
+            moved = true;
+        }
+        if (ui.autoDay) {
+            session.setDay(session.day + dayStep * AUTO_DAY_RATE);
+            moved = true;
+        }
+        if (!session.cam.same(session.frame.cam)) {
+            moved = true;
+        }
+        return moved;
+    }
+
+    // One event: quitting, mouse capture, the view keys and the one-key toggles.
+    static fn handleEvent(
+        mut ui : LumenUi,
+        e : Event,
+        mut session : LumenSession,
+        mut events : Events,
+        screen : Surface
+    ) : void {
+        if (e.kind == EventKind::Quit) {
+            ui.running = false;
+            return;
+        }
+        // The wheel zooms: it narrows or widens the field of view, within what a lens of a game would show.
+        if (e.kind == EventKind::MouseWheel) {
+            let fov : f32 = session.cam.fov - (e.wheel as f32) * FOV_STEP;
+            session.cam.fov = min(max(fov, FOV_MIN), FOV_MAX);
+            return;
+        }
+        if (e.kind == EventKind::MouseButtonDown && !ui.captured) {
+            ui.captured = true;
+            events.setRelativeMouse(true);
+            return;
+        }
+        if (e.kind != EventKind::KeyDown || e.repeat) {
+            return;
+        }
+
+        match e.scancode {
+            Scancode::Escape => LumenApp::escape(mut ui, mut events),
+            Scancode::I => ui.inverted = !ui.inverted,
+            Scancode::T => ui.autoDay = !ui.autoDay,
+            Scancode::H => ui.hud = !ui.hud,
+            Scancode::F11 => ui.toggleScreen = true,
+            Scancode::F3 => ui.fps = LumenApp::nextFps(ui.fps),
+            Scancode::F12 => LumenApp::screenshot(screen),
+            _ => LumenApp::toggle(mut session, e.scancode),
+        }
+    }
+
+    // Escape releases a captured mouse, and quits when it is free.
+    static fn escape(mut ui : LumenUi, mut events : Events) : void {
+        if (ui.captured) {
+            ui.captured = false;
+            events.setRelativeMouse(false);
+            return;
+        }
+        ui.running = false;
+    }
+
+    // The frame rate F3 moves to from `fps`: 30, 40, 60, then 30 again.
+    static fn nextFps(fps : i32) : i32 {
+        if (fps >= FPS_HIGH) {
+            return FPS_LOW;
+        }
+        if (fps >= FPS_MID) {
+            return FPS_HIGH;
+        }
+        return FPS_MID;
+    }
+
+    // Writes the picture on screen to `SCREENSHOT_FILE`.
+    static fn screenshot(screen : Surface) : void {
+        if (Bmp::write(SCREENSHOT_FILE, screen.frame())) {
+            println("wrote ${SCREENSHOT_FILE}");
+        }
+    }
+
+    // Movement keys: WASD along the view's horizontal heading, Space and Ctrl for height, Shift to sprint.
+    static fn fly(mut session : LumenSession, events : Events, dt : f32) : void {
+        var speed : f32 = WALK;
+        if (events.isKeyDown(Scancode::LeftControl)) {
+            speed = SPRINT;
+        }
+        let step : f32 = speed * dt;
+        let sy : f32 = Trig32::sin(session.cam.yaw);
+        let cy : f32 = Trig32::cos(session.cam.yaw);
+        var dx : f32 = 0.0;
+        var dz : f32 = 0.0;
+        if (events.isKeyDown(Scancode::W)) {
+            dx = dx + sy;
+            dz = dz - cy;
+        }
+        if (events.isKeyDown(Scancode::S)) {
+            dx = dx - sy;
+            dz = dz + cy;
+        }
+        if (events.isKeyDown(Scancode::D)) {
+            dx = dx + cy;
+            dz = dz + sy;
+        }
+        if (events.isKeyDown(Scancode::A)) {
+            dx = dx - cy;
+            dz = dz - sy;
+        }
+        session.cam.x = session.cam.x + dx * step;
+        session.cam.z = session.cam.z + dz * step;
+        if (events.isKeyDown(Scancode::Space)) {
+            session.cam.y = session.cam.y + step;
+        }
+        if (events.isKeyDown(Scancode::LeftShift)) {
+            session.cam.y = session.cam.y - step;
+        }
+        session.cam.keepInside(WORLD_XZ as f32, FLY_TOP);
+    }
+
+    // The vertical turn: 1 as usual, -1 when inverted.
+    static fn turnSign(on : bool) : f32 {
+        if (on) {
+            return -1.0;
+        }
+        return 1.0;
+    }
+
+    // The one-key toggles and viewpoints.
+    static fn toggle(mut session : LumenSession, key : Scancode) : void {
+        var s : LumenSettings = session.env.settings;
+        match key {
+            Scancode::Num1 => session.goTo(LumenSession::shot(1)),
+            Scancode::Num2 => session.goTo(LumenSession::shot(2)),
+            Scancode::Num3 => session.goTo(LumenSession::shot(3)),
+            Scancode::Num4 => session.goTo(LumenSession::shot(4)),
+            Scancode::Num5 => session.goTo(LumenSession::shot(5)),
+            Scancode::V => s.view = lumenViewNext(s.view),
+            Scancode::B => s.bounce = !s.bounce,
+            Scancode::L => s.lamps = !s.lamps,
+            Scancode::G => s.godRays = !s.godRays,
+            Scancode::F => s.fog = s.fog > 0.0 ? (0.0 as f32) : (1.0 as f32),
+            Scancode::O => s.bloom = s.bloom > 0.0 ? (0.0 as f32) : BLOOM_ON,
+            Scancode::X => s.autoExposure = !s.autoExposure,
+            Scancode::R => s.denoise = !s.denoise,
+            _ => {},
+        }
+        session.dirty = true;
+    }
+
+    // Status text in the corner: time, samples, speed and what is switched on.
+    static fn overlay(f : Frame, font : BitmapFont, session : LumenSession, fps : f32) : void {
+        let s : LumenSettings = session.env.settings;
+        let total : i32 = (session.day * MINUTES_PER_DAY) as i32;
+        let hh : i32 = total / MINUTES_PER_HOUR;
+        let mm : i32 = total % MINUTES_PER_HOUR;
+        var pad : string = "";
+        if (mm < 10) {
+            pad = "0";
+        }
+        let still : i32 = session.frame.still;
+        let maxSamples : i32 = s.maxSamples;
+        let fpsShown : i32 = fps as i32;
+        let exposure : i32 = session.frame.post.exposure as i32;
+        let view : string = lumenViewName(s.view);
+        let bounce : string = LumenApp::flag(s.bounce);
+        let lamps : string = LumenApp::flag(s.lamps);
+        let shafts : string = LumenApp::flag(s.godRays);
+        let bloom : string = LumenApp::flag(s.bloom > 0.0);
+
+        let rw : i32 = session.frame.w;
+        let rh : i32 = session.frame.h;
+        let fovShown : i32 = (session.cam.fov * (57.29578 as f32) + (0.5 as f32)) as i32;
+        let line1 : string = "${hh}:${pad}${mm}   ${still}/${maxSamples} frames   ${fpsShown} fps   ${rw}x${rh}   fov ${fovShown}   exposure ${exposure}";
+        let line2 : string = "view ${view}  bounce ${bounce}  lamps ${lamps}  shafts ${shafts}  bloom ${bloom}";
+        let y2 : i32 = OVERLAY_Y + OVERLAY_LEADING;
+        font.draw(f, OVERLAY_X + OVERLAY_SHADOW, OVERLAY_Y + OVERLAY_SHADOW, line1, SHADOW_INK);
+        font.draw(f, OVERLAY_X, OVERLAY_Y, line1, INK);
+        font.draw(f, OVERLAY_X + OVERLAY_SHADOW, y2 + OVERLAY_SHADOW, line2, SHADOW_INK);
+        font.draw(f, OVERLAY_X, y2, line2, INK);
+    }
+
+    static fn flag(on : bool) : string {
+        if (on) {
+            return "on";
+        }
+        return "off";
+    }
+}

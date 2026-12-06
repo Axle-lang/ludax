@@ -1,0 +1,774 @@
+// worker — follows a ray through the world and returns the radiance that travels back along it.
+//
+// One worker per thread of a frame, with its own scratch space. A ray ends in the sky, on a surface (shaded by `shade`),
+// on the water, or on a thin surface it goes on through (the portal). The mathematics of the water and of thin
+// surfaces are the engine's (`ludax` `lux/medium`, `lux/look/lux_thin`, handbook 3.17): the boundary's microsurface,
+// Fresnel, the reflection held above the plane, the sky's blur, Snell's window from inside, the medium's transmittance
+// and glow. This file only traces the rays they ask for, through the bay's own world, and reads its textures and light.
+//
+// Nothing is random. Textures are read through a mip chain chosen from the size of a pixel on the surface, so a
+// distant texel is an average and not a coin toss; the light comes baked from the engine's volumes; and the fog
+// is voxel-axle's aerial perspective, a function of depth alone: a surface dissolves into the colour of the air
+// behind it by `1 - exp(-(z / scale)^2)`. The sun's light shafts are not found here at all: they are a pass over
+// the finished picture (see `frame`), which follows the silhouettes and so can never shine through a wall.
+
+use calx::{Ray3f, Vec3f};
+use ludax::{
+    ClassSet, SurfaceHit, FOG_SCALE, max, lightLog2, smoothstep, LUX_MOTION_FAR, LUX_FIELD_SLOT, LuxChange,
+    LuxInterface, LuxSurface, LumenLightSample, LumenPoint, LumenView, LuxExit, luxBoundaryDistance, luxExit,
+    luxAcrossBoundary, luxDepthSource, LuxFaceAxes, luxFaceAxes, luxThinOnward, luxThinSeen, LuxFluidQuality,
+    LuxMicrosurface, luxFlatMicrosurface, luxMicrosurfaceOf, luxPlaneFootprint, luxMicroRoughness,
+    luxReflectAbove, luxReflectOpen, LuxTapPlan, luxTapPlan, LuxWaterDebug, LuxWaterDebugInput,
+    luxWaterDebugColor, luxViewFresnel, luxSkyBlur, luxFresnelMix, LuxFootprint, LuxWaterSample, LuxMedium,
+    LuxRefraction, luxMediumGlow, luxMediumSegment, luxMediumSource, luxRefract, vec3MaxComponent
+};
+
+use crate::light::lamps::LumenLampScratch;
+use crate::light::shade::{
+    LumenLit, lumenShade, lumenSimpleSurface, lumenImmersedSurface, lumenImmersedSurfaceIn, shProbe
+};
+use crate::render::env::LumenEnv;
+use crate::render::point::lumenPoint;
+use crate::world::blocks::{LumenKind, LumenObstacle};
+
+/** A surface seen edge-on is treated as at least this square on, so the texture level stays finite. */
+const WORKER_MIN_SLANT : f32 = 0.2;
+
+/** A primary ray's depth is measured along the view axis, but never as less than this share of the ray's length. */
+const WORKER_MIN_FACING : f32 = 0.2;
+
+/** Texels across a cell: the footprint of a pixel is counted in them. */
+const WORKER_TEXELS : f32 = 16.0;
+
+/** The level is this much sharper than the footprint asks for, and a reflection this much coarser. */
+const WORKER_LEVEL_SHARPEN : f32 = 0.5;
+const WORKER_MIRROR_COARSER : f32 = 1.0;
+
+// The angle, in radians, the rippled water scatters a reflected ray through: the patch it covers widens by this much a
+// metre of distance. Where that patch passes a cell across, the glow it reads is the wall's mean (`farGlow`); the most
+// cells it averages across are twice `WORKER_FAR_RADIUS` and one, and the share of a lit block's texture that glows is
+// the mean of the texture's glow channel over a window.
+const WORKER_MIRROR_CONE : f32 = 0.05;
+const WORKER_FAR_FROM : f32 = 1.0;
+const WORKER_FAR_RADIUS : i32 = 3;
+const WORKER_FAR_GLOW : f32 = 0.6;
+
+// How many thin surfaces deep a ray may go on through (a portal seen through a portal), then the last one only glows.
+const WORKER_THIN_DEPTH : i32 = 3;
+
+// A water pixel moves with the image of what it reflects as the reflection becomes the picture: not at all below this
+// Fresnel reflectance, wholly from the next one up (a view within about 20 degrees of the surface). From above, the
+// picture is the waves' shading and what is seen through them, which move with the surface. Between the two the pixel
+// moves by a blend of both, so no line on the water marks where one rule gives way to the other.
+const WORKER_MIRROR_FOLLOW_FROM : f32 = 0.2;
+const WORKER_MIRROR_FOLLOW_FULL : f32 = 0.5;
+
+// Where a sky ray's hit is recorded, far along it: the sky does not move with the eye (`LUX_MOTION_FAR`).
+const WORKER_SKY_DIST : f32 = LUX_MOTION_FAR;
+
+// A fog share below this is not worth blending.
+const WORKER_FOG_MIN : f32 = 0.002;
+
+// A surface smoother than this reflects a traced ray; the deepest mirror bounce.
+const WORKER_MIRROR_ROUGH : f32 = 0.3;
+const WORKER_MIRROR_DEPTH : i32 = 2;
+
+// How far off a surface a secondary ray starts, so it does not re-hit the face it left.
+const WORKER_LIFT : f32 = 0.01;
+
+// What makes a hit unfilterable across pixels: it is a mirror, a metal, or it glows.
+const WORKER_METAL_MIN : f32 = 0.5;
+const WORKER_EMIT_MIN : f32 = 0.05;
+
+// The darkest albedo the history divides by, so a near-black surface is still stable.
+const WORKER_ALBEDO_MIN : f32 = 0.03;
+
+// How fast the depth view falls to black.
+const WORKER_DEPTH_SCALE : f32 = 0.04;
+
+/** The kinds of ray the worker counts: the camera's, a smooth surface's mirror, the water's mirror, the water's
+ * refraction down to the bed. */
+pub const WORKER_RAY_PRIMARY : i32 = 0;
+pub const WORKER_RAY_MIRROR : i32 = 1;
+pub const WORKER_RAY_WATER_MIRROR : i32 = 2;
+pub const WORKER_RAY_WATER_BED : i32 = 3;
+pub const WORKER_RAY_KINDS : i32 = 4;
+
+/** `gSid` for a primary ray that reached the sky. */
+pub const WORKER_SKY : i32 = -1;
+
+/** `gSid` for a primary ray that hit water. */
+pub const WORKER_WATER : i32 = -2;
+
+/** `gSid` for a hit whose light must not be filtered across pixels: mirrors, metals, glowing blocks. */
+pub const WORKER_UNFILTERED : i32 = -3;
+
+/**
+ * One tracing chunk's tracer: made once per chunk of rows, with its own scratch for the nearby lamps, sized by
+ * the lamps' own worst neighbourhood so not one lamp is dropped for lack of room.
+ */
+pub class LumenWorker {
+    near : LumenLampScratch;
+
+    /** Albedo of the surface the last primary ray hit (white for sky and water). */
+    pub gAlb : Vec3f = Vec3f { x: 1.0, y: 1.0, z: 1.0 };
+
+    /** Where the last primary ray hit; for the sky, far along the ray. */
+    pub gPos : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /**
+     * Where the thing the last primary ray shows is, when that is not the surface it hit: the virtual image a water
+     * pixel's reflection makes, the point its reflected ray struck turned over the water's plane (far along the ray for
+     * the sky). A reflection moves with what it shows and not with the water, so the temporal stages follow this point
+     * to move the pixel's history (`gSeenOn`).
+     */
+    pub gSeen : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** True when the last primary ray's pixel shows mostly a reflection, and `gSeen` is where it moves with. */
+    pub gSeenOn : bool = false;
+
+    /** True when the last primary ray's pixel shows a reflection of something solid (not of the sky): its edges smear in a long history. */
+    pub gStruck : bool = false;
+
+    // Where the last ray of the first bounce struck, or far along it when it struck nothing.
+    seenAt : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /**
+     * What the last primary ray hit, as the temporal stages need to know: a surface plane (`workerPlane`'s
+     * packing of face and plane coordinate, always positive), or one of `WORKER_SKY`, `WORKER_WATER` and
+     * `WORKER_UNFILTERED`.
+     */
+    pub gSid : i32 = WORKER_SKY;
+
+    /** How far a ray may run, cells: generous by default; each frame sets it to the world's own diagonal. */
+    pub far : f32 = 760.0;
+
+    /** How much sky light the eye sees by; set once per frame, it scales the fog so a cave has none. */
+    pub open : f32 = 1.0;
+
+    /** The camera's forward axis: fog is a function of depth along it, so it does not vignette the picture. */
+    pub fwd : Vec3f = Vec3f { x: 0.0, y: 0.0, z: -1.0 };
+
+    /** The angle one pixel covers, radians: what turns a distance into the size of a pixel on a surface. */
+    pub pixel : f32 = 0.003;
+
+    /**
+     * For a primary ray that hit water: the share of the water's slope variance this pixel could not resolve (0 near,
+     * toward 1 far away); 0 for anything else. The frame keeps a longer history where it is high.
+     */
+    pub gDrawn : f32 = 0.0;
+
+    /**
+     * How fast the light of the last primary ray's pixel changes with the animation time (the engine's `LuxChange`): the pixel itself is water, a portal, an animated texture or lit by a flickering
+     * lamp (restless); or only what it reflects is (slow); or nothing in its rays moves (steady). The upscaler keeps a
+     * restless pixel a short memory and a steady one a long one, which stops the 16-frame ripple of its sub-pixel
+     * offsets.
+     */
+    pub gChange : LuxChange = LuxChange::Steady;
+
+    /** Rays walked and cells they visited, per `WORKER_RAY_*` kind: what `--bench` reports. */
+    pub rays  : i64[];
+    pub steps : i64[];
+
+    /**
+     * How much wider than the pixel the waves seen from above are filtered, 1 or more: the less history the picture has
+     * (a fast move), the more the waves are averaged within the frame, so their aliasing does not show as grain.
+     */
+    pub waterWiden : f32 = 1.0;
+
+    /** True when the eye is inside the water: the camera's rays start in the medium (`immersedView`). */
+    pub immersed : bool = false;
+
+    // True when the last `radiance` call ended in the sky (its own ray, not the rays it spawned).
+    missed : bool = false;
+
+    // The scratch the looks evaluate their fields in (`LuxFx.shade`), sized for the world's tape on first use.
+    regs : f32[];
+
+    // Obstacle classes the next `radiance` walk passes through: a sheet's own class for the ray that goes on behind it.
+    passing : i32 = 0;
+
+    // The kind of the next ray `radiance` walks, set by the caller of a secondary ray.
+    kind : i32 = WORKER_RAY_PRIMARY;
+
+    /** A worker with its own lamp scratch, `nearMax` indices wide. */
+    constructor(nearMax : i32) {
+        self.near = new LumenLampScratch(nearMax);
+        self.regs = new f32[1];
+        self.rays = new i64[WORKER_RAY_KINDS as i64];
+        self.steps = new i64[WORKER_RAY_KINDS as i64];
+        for (k of 0..WORKER_RAY_KINDS) {
+            self.rays[k] = 0;
+            self.steps[k] = 0;
+        }
+    }
+
+    // Counts a walk of `kind` that visited `steps` cells.
+    fn count(mut self, kind : i32, steps : i32) : void {
+        self.rays[kind] = self.rays[kind] + 1;
+        self.steps[kind] = self.steps[kind] + steps as i64;
+    }
+
+    /**
+     * The radiance along the ray from `o` in the unit direction `d`. `depth` counts mirror and refraction
+     * bounces; `primary` marks the camera's ray, which records what it hit and may show a debug view.
+     */
+    pub fn radiance(
+        mut self,
+        env : Shared<LumenEnv>,
+        o : Vec3f,
+        d : Vec3f,
+        depth : i32,
+        primary : bool
+    ) : Vec3f {
+        if (primary) {
+            self.gChange = LuxChange::Steady;
+            self.gSeenOn = false;
+            self.gStruck = false;
+        }
+        if (primary && self.immersed) {
+            return self.immersedPrimary(env, o, d);
+        }
+        let ray : Ray3f = Ray3f::make(o, d);
+        let pass : i32 = self.passing;
+        self.passing = 0;
+        let hit : SurfaceHit = env.scene.trace(ray, self.far, false, pass);
+        var walked : i32 = self.kind;
+        if (primary) {
+            walked = WORKER_RAY_PRIMARY;
+        }
+        self.count(walked, hit.steps);
+        if (primary) {
+            self.gSid = WORKER_SKY;
+            self.gDrawn = 0.0;
+            self.gAlb = Vec3f::splat(1.0);
+            self.gPos = o.plus(d.scaled(WORKER_SKY_DIST));
+        }
+        if (depth == 1) {
+            self.seenAt = o.plus(d.scaled(hit.hit ? hit.t : WORKER_SKY_DIST));
+        }
+        if (!hit.hit) {
+            self.missed = true;
+            if (!env.settings.sky) {
+                return Vec3f::zero();
+            }
+            return env.sky.view(d, o).times(hit.tr);
+        }
+        let kind : LumenKind = LumenKind::fromCode(env.scene.pal.kindOf(hit.block));
+        let look : i32 = env.fx.lookOf(hit.block);
+        var c : Vec3f = Vec3f::zero();
+        if (look >= 0 && env.fx.looks.interfaceOf(look) == LuxInterface::Thin) {
+            c = self.thin(env, o, d, hit, depth, primary, look);
+        } else if (kind == LumenKind::Water && !(primary && env.settings.view != LumenView::Final)) {
+            if (primary) {
+                self.gSid = WORKER_WATER;
+                self.gPos = o.plus(d.scaled(hit.t));
+            }
+            c = self.water(env, o, d, hit, depth);
+        } else {
+            c = self.surface(env, o, d, hit, depth, primary);
+        }
+        c = c.times(hit.tr);
+        if (primary && env.settings.view != LumenView::Final) {
+            return c;
+        }
+        // The surface and the water above call `radiance` for their own rays; this ray struck the world.
+        self.missed = false;
+        var z : f32 = hit.t;
+        if (primary) {
+            z = hit.t * max(d.dot(self.fwd), WORKER_MIN_FACING);
+        }
+        return self.fog(env, c, d, z);
+    }
+
+    // Records that something that moves with the time was met at `depth` of the pixel's rays: the pixel's own surface
+    // (depth 0) makes it restless, a reflection or refraction of it (deeper) only slow.
+    fn stir(mut self, depth : i32) : void {
+        self.gChange = self.gChange.orMore(depth == 0 ? LuxChange::Restless : LuxChange::Slow);
+    }
+
+    // A thin, perforated surface struck at `hit` (a portal): its look's surface glows, and the ray goes on through it,
+    // bent by the look's field and tinted, to whatever is behind (`lux_thin`, handbook 3.17). The face's two axes are
+    // the look's coordinates, so a wall of such cells is one continuous field. Its pixels move with the field: to the
+    // temporal stages they are water.
+    fn thin(
+        mut self,
+        env : Shared<LumenEnv>,
+        o : Vec3f,
+        d : Vec3f,
+        hit : SurfaceHit,
+        depth : i32,
+        primary : bool,
+        look : i32
+    ) : Vec3f {
+        self.stir(depth);
+        let p : Vec3f = o.plus(d.scaled(hit.t));
+        let axes : LuxFaceAxes = luxFaceAxes(hit.normal());
+        let fp : f32 = hit.t * self.pixel * (1.0 as f32 + depth as f32);
+        let need : i64 = (env.fx.fields.count() as i64) * LUX_FIELD_SLOT;
+        if (self.regs.length < need) {
+            self.regs = env.fx.fields.registers();
+        }
+        let s : LuxSurface = env.fx.shade(look, p.dot(axes.u), p.dot(axes.v), fp, mut self.regs);
+        if (primary) {
+            self.gSid = WORKER_WATER;
+            self.gPos = p;
+            self.gAlb = Vec3f::splat(1.0);
+        }
+        if (depth >= WORKER_THIN_DEPTH) {
+            return s.emit;
+        }
+        self.passing = env.scene.pal.classOf(hit.block);
+        let behind : Vec3f = self.radiance(
+            env,
+            p,
+            luxThinOnward(d, axes, s.bendU, s.bendV),
+            depth + 1,
+            false
+        );
+        return luxThinSeen(behind, env.fx.looks.tintOf(look), s.emit);
+    }
+
+    // A camera ray from an eye inside the water: the view, and what the temporal stages need to know of the pixel.
+    // Every such pixel is water to them (its light moves with the surface above).
+    fn immersedPrimary(mut self, env : Shared<LumenEnv>, o : Vec3f, d : Vec3f) : Vec3f {
+        self.gSid = WORKER_WATER;
+        self.gChange = LuxChange::Restless;
+        self.gAlb = Vec3f::splat(1.0);
+        self.gDrawn = 0.0;
+        self.gPos = o.plus(d.scaled(env.fluid.immersedReach));
+        return self.immersedView(env, o, d, 0);
+    }
+
+    // What an eye inside the water sees along `d` from `o` (`lux_immersion`, handbook 3.14 §3.9 and 3.17): the ray
+    // crosses the water as air up to the first solid or the surface; a solid shows through the medium, the surface
+    // shows Snell's window (the world above within it, the underside's reflection outside), nothing shows the glow.
+    fn immersedView(mut self, env : Shared<LumenEnv>, o : Vec3f, d : Vec3f, depth : i32) : Vec3f {
+        let m : LuxMedium = env.water;
+        let q : LuxFluidQuality = env.fluid;
+        let source : Vec3f = luxDepthSource(m, env.sky.deep, max(env.seaTop - o.y, 0.0 as f32));
+        let pass : i32 = ClassSet::only(LumenObstacle::Water.bit()).mask();
+        let hit : SurfaceHit = env.scene.trace(Ray3f::make(o, d), q.immersedReach, false, pass);
+        self.count(WORKER_RAY_WATER_BED, hit.steps);
+        let surfaceAt : f32 = luxBoundaryDistance(o, d, env.seaTop, q);
+
+        if (hit.hit && hit.t < surfaceAt) {
+            let lod : f32 = self.lod(hit.t, d, hit.normal(), depth);
+            let pt : LumenPoint = lumenPoint(env.scene.pal, env.scene.atlas, hit, o, d, env.time, lod);
+            if (depth == 0) {
+                self.gPos = pt.pos;
+            }
+            // `lumenImmersedSurface` brought the light down through the water; only the way to the eye remains.
+            let lit : Vec3f = lumenImmersedSurface(env, pt.pos, pt.n, pt.albedo, pt.emissive);
+            return luxMediumSegment(m, lit, hit.t, source);
+        }
+        if (surfaceAt >= q.immersedReach) {
+            return luxMediumGlow(m, q.immersedReach, source);
+        }
+
+        let ps : Vec3f = o.plus(d.scaled(surfaceAt));
+        if (depth == 0) {
+            self.gPos = ps;
+        }
+        let up : Vec3f = self.fluidSurface(
+            env,
+            ps.x,
+            ps.z,
+            luxPlaneFootprint(surfaceAt, self.pixel, depth, d, d.y, q),
+            false
+        ).normal;
+        let exit : LuxExit = luxExit(d, up, m);
+
+        // The underside's reflection: once more through the water below, then only the depths' glow.
+        var underside : Vec3f = luxMediumGlow(m, q.immersedReach, source);
+        if (depth < q.immersedBounces) {
+            underside = self.immersedView(
+                env,
+                ps.minus(Vec3f { x: 0.0, y: q.offset, z: 0.0 }),
+                exit.mirror,
+                depth + 1
+            );
+        }
+        var atSurface : Vec3f = underside;
+        if (!exit.total) {
+            self.kind = WORKER_RAY_WATER_MIRROR;
+            let beyond : Vec3f = self.radiance(
+                env,
+                ps.plus(Vec3f { x: 0.0, y: q.offset, z: 0.0 }),
+                exit.dir,
+                depth + 1,
+                false
+            );
+            atSurface = luxAcrossBoundary(beyond, underside, exit);
+        }
+        return luxMediumSegment(m, atSurface, surfaceAt, source);
+    }
+
+    // The sky mirrored in the water towards `r`, blurred by the waves the pixel cannot resolve; black with the sky off.
+    fn skyMirror(self, env : Shared<LumenEnv>, r : Vec3f, micro : LuxMicrosurface) : Vec3f {
+        if (!env.settings.sky) {
+            return Vec3f::zero();
+        }
+        return env.sky.prefiltered(r, luxMicroRoughness(micro));
+    }
+
+    // The water pixel as the debug colour of the mode asked for (`lux_water_debug`): the numbers the rendering above
+    // works from, each as a flat colour.
+    fn debugWater(
+        self,
+        env : Shared<LumenEnv>,
+        p : Vec3f,
+        d : Vec3f,
+        hit : SurfaceHit,
+        micro : LuxMicrosurface,
+        fresnel : f32
+    ) : Vec3f {
+        let q : LuxFluidQuality = env.fluid;
+        let fp : LuxFootprint = luxPlaneFootprint(hit.t, self.pixel, 0, d, -d.y, q);
+        let plan : LuxTapPlan = luxTapPlan(fp);
+        return luxWaterDebugColor(env.settings.waterDebug, LuxWaterDebugInput {
+            micro: micro,
+            fresnel: fresnel,
+            open: luxReflectOpen(d, micro.normal, q),
+            across: fp.across,
+            plan: plan,
+            keeps: env.ocean.cascadeKeeps(plan.fade),
+            reflect: Vec3f { x: d.x, y: -d.y, z: d.z },
+            x: p.x,
+            z: p.z,
+        });
+    }
+
+    // What the eye sees through the surface at `p`, of resolved normal `n`, looking along `d` (handbook 3.14 §3.8):
+    // the ray refracted down to the bed, the bed through the water it crossed (`luxMediumSegment`), or the glow of the
+    // depths when it meets nothing. The bed is lit by `lumenImmersedSurface`, the sun refracted down through the water.
+    fn belowSurface(
+        mut self,
+        env : Shared<LumenEnv>,
+        d : Vec3f,
+        n : Vec3f,
+        p : Vec3f,
+        hit : SurfaceHit,
+        depth : i32
+    ) : Vec3f {
+        let m : LuxMedium = self.immersed ? env.water : env.clearer();
+        let q : LuxFluidQuality = env.fluid;
+        let into : LuxRefraction = luxRefract(d, n, 1.0, m.index);
+        if (into.total) {
+            return Vec3f::zero();
+        }
+        let from : Vec3f = p.minus(Vec3f { x: 0.0, y: q.offset, z: 0.0 });
+        let bed : SurfaceHit = env.scene.trace(
+            Ray3f::make(from, into.dir),
+            q.throughReach,
+            true,
+            ClassSet::only(LumenObstacle::Water.bit()).mask()
+        );
+        self.count(WORKER_RAY_WATER_BED, bed.steps);
+        let deep : Vec3f = self.immersed ? env.sky.deep : env.sky.deep.times(env.deepAir);
+        let source : Vec3f = luxMediumSource(m, deep);
+        if (!bed.hit) {
+            return luxMediumGlow(m, q.throughReach, source);
+        }
+
+        let lod : f32 = self.lod(hit.t + bed.t, d, hit.normal(), depth + 1);
+        let pt : LumenPoint = lumenPoint(env.scene.pal, env.scene.atlas, bed, from, into.dir, env.time, lod);
+        // `lumenImmersedSurface` brought the light down through the water; only the way to the eye remains.
+        let lit : Vec3f = lumenImmersedSurfaceIn(env, m, pt.pos, pt.n, pt.albedo, pt.emissive);
+        return luxMediumSegment(m, lit, bed.t, source);
+    }
+
+    // The texture level for a pixel on a surface `dist` away seen along `d` against the normal `n`: the size of
+    // the pixel's footprint on the face in texels (a texel is a sixteenth of a cell), as a power of two. A
+    // reflection is blurrier than the camera's own view, so it is read one level coarser.
+    fn lod(self, dist : f32, d : Vec3f, n : Vec3f, depth : i32) : f32 {
+        let slant : f32 = max(-d.dot(n), WORKER_MIN_SLANT);
+        let footprint : f32 = dist * self.pixel / slant * WORKER_TEXELS;
+        if (footprint <= 1.0) {
+            return 0.0;
+        }
+        // Half a level sharper than the pixel footprint asks for: the sub-pixel jitter anti-aliases the rest, and a
+        // texture read exactly at its footprint looks soft once the picture is scaled up.
+        var level : f32 = lightLog2(footprint) - WORKER_LEVEL_SHARPEN;
+        if (level < 0.0) {
+            level = 0.0;
+        }
+        if (depth > 0) {
+            level = level + WORKER_MIRROR_COARSER;
+        }
+        return level;
+    }
+
+    // Aerial perspective: the surface dissolves into the air behind it with depth, as in voxel-axle.
+    fn fog(self, env : Shared<LumenEnv>, c : Vec3f, d : Vec3f, z : f32) : Vec3f {
+        let amount : f32 = env.settings.fog;
+        if (amount <= 0.0) {
+            return c;
+        }
+        let t : f32 = z * amount / FOG_SCALE;
+        let fogShare : f32 = ((1.0 as f32) - ludax::lightExp(-t * t)) * self.open;
+        if (fogShare <= WORKER_FOG_MIN) {
+            return c;
+        }
+        return c.lerp(env.sky.haze(d), fogShare);
+    }
+
+    // The shading of an opaque hit, or the debug view of it.
+    fn surface(
+        mut self,
+        env : Shared<LumenEnv>,
+        o : Vec3f,
+        d : Vec3f,
+        hit : SurfaceHit,
+        depth : i32,
+        primary : bool
+    ) : Vec3f {
+        let lod : f32 = self.lod(hit.t, d, hit.normal(), depth);
+        let pt : LumenPoint = lumenPoint(env.scene.pal, env.scene.atlas, hit, o, d, env.time, lod);
+        if (env.scene.atlas.animates(hit.block) || env.lamps.flickersAt(mut self.near, pt.pos)) {
+            self.stir(depth);
+        }
+        if (depth > 0) {
+            // Seen in a reflection: baked light and the sun are enough, and it costs a fifth of full shading. Its own
+            // mirror is not traced: the cheap shading never reads it (it used to be traced and dropped, 250 to 450 ns
+            // a ray, for nothing in the picture).
+            return lumenSimpleSurface(
+                env,
+                pt.pos,
+                pt.n,
+                pt.albedo,
+                self.farGlow(env, hit, pt.emissive, depth),
+                false
+            );
+        }
+        let view : Vec3f = d.negated();
+        var traced : bool = false;
+        var mirror : Vec3f = Vec3f::zero();
+        if (pt.rough < WORKER_MIRROR_ROUGH && depth < WORKER_MIRROR_DEPTH
+            && !(primary && env.settings.view != LumenView::Final)) {
+            let r : Vec3f = d.reflected(pt.n);
+            let from : Vec3f = pt.pos.plus(pt.ng.scaled(WORKER_LIFT));
+            self.kind = WORKER_RAY_MIRROR;
+            mirror = self.radiance(env, from, r, depth + 1, false);
+            traced = true;
+        }
+
+        let lit : LumenLit = lumenShade(env, pt, view, traced, mirror, mut self.near);
+        if (!primary) {
+            return lit.total();
+        }
+        self.gPos = pt.pos;
+        if (traced || pt.metal > WORKER_METAL_MIN || vec3MaxComponent(pt.emissive) > WORKER_EMIT_MIN) {
+            self.gSid = WORKER_UNFILTERED;
+        } else {
+            self.gSid = workerPlane(hit);
+            self.gAlb = Vec3f {
+                x: max(pt.albedo.x, WORKER_ALBEDO_MIN),
+                y: max(pt.albedo.y, WORKER_ALBEDO_MIN),
+                z: max(pt.albedo.z, WORKER_ALBEDO_MIN),
+            };
+        }
+
+        return match env.settings.view {
+            LumenView::Albedo => pt.albedo,
+            LumenView::Normal => pt.n.scaled(0.5).plus(Vec3f::splat(0.5)),
+            LumenView::Direct => lit.direct,
+            LumenView::Indirect => lit.ambient,
+            LumenView::Depth => Vec3f::splat(1.0 / (1.0 + hit.t * WORKER_DEPTH_SCALE)),
+            LumenView::Flood => self.probe(env, pt).block,
+            LumenView::Access => Vec3f::splat(self.probe(env, pt).access),
+            LumenView::Final => lit.total(),
+            LumenView::Raw => lit.total(),
+        };
+    }
+
+    // The glow a reflected ray reads off the block it struck. A window a long way off covers a sliver of the patch a pixel
+    // of the reflection sees, so tracing one ray per pixel finds it or misses it, and a facade shows as scattered points
+    // that change with every sample. The patch's expected glow is the mean over the blocks of the wall it covers: past
+    // `WORKER_FAR_FROM` metres across the glow is that mean (scaled by the share of a lit block's texture that glows,
+    // `WORKER_FAR_GLOW`), blended in from the exact one over a metre or two. The cone of the rippled water widens the patch
+    // with distance (`WORKER_MIRROR_CONE`). The view from under the water keeps the exact glow: its picture is pinned.
+    pub fn farGlow(self, env : Shared<LumenEnv>, hit : SurfaceHit, exact : Vec3f, depth : i32) : Vec3f {
+        let reach : f32 = hit.t * (self.pixel * ((1.0 as f32) + depth as f32) + WORKER_MIRROR_CONE);
+        let weight : f32 = smoothstep(WORKER_FAR_FROM, WORKER_FAR_FROM + (2.0 as f32), reach);
+        if (weight <= 0.0 || self.immersed) {
+            return exact;
+        }
+        // The cells round the struck block in the plane of its wall: along y and z for a face on x, x and z for a face on y,
+        // x and y for a face on z.
+        var radius : i32 = (reach * (0.5 as f32)) as i32;
+        if (radius < 1) {
+            radius = 1;
+        }
+        if (radius > WORKER_FAR_RADIUS) {
+            radius = WORKER_FAR_RADIUS;
+        }
+        let normalAxis : i32 = hit.face / 2;
+        var sum : Vec3f = Vec3f::zero();
+        var cells : i32 = 0;
+        for (a of (0 - radius)..(radius + 1)) {
+            for (b of (0 - radius)..(radius + 1)) {
+                var x : i32 = hit.x;
+                var y : i32 = hit.y;
+                var z : i32 = hit.z;
+                if (normalAxis == 0) {
+                    y = y + a;
+                    z = z + b;
+                } else if (normalAxis == 1) {
+                    x = x + a;
+                    z = z + b;
+                } else {
+                    x = x + a;
+                    y = y + b;
+                }
+                sum = sum.plus(env.scene.pal.emitOf(env.scene.at(x, y, z)));
+                cells = cells + 1;
+            }
+        }
+        let mean : Vec3f = sum.scaled(WORKER_FAR_GLOW / (cells as f32));
+        return exact.lerp(mean, weight);
+    }
+
+    // The light volume at the point, asked just off the surface so the probe is in air.
+    fn probe(self, env : Shared<LumenEnv>, pt : LumenPoint) : LumenLightSample {
+        return shProbe(env, pt.pos, pt.ng);
+    }
+
+    // The water's surface at (x, z) for a pixel covering the patch `fp`: the normal of the wind's waves it resolves
+    // (`LuxOcean`) and what it cannot resolve (`luxMicrosurfaceOf`, handbook 3.14 §3.6).
+    fn fluidSurface(
+        self,
+        env : Shared<LumenEnv>,
+        x : f32,
+        z : f32,
+        fp : LuxFootprint,
+        drifting : bool
+    ) : LuxMicrosurface {
+        var s : LuxWaterSample = env.ocean.sampleFootprint(x, z, fp);
+        if (!drifting) {
+            s = env.ocean.sampleFootprintFlat(x, z, fp);
+        }
+        return luxMicrosurfaceOf(s.slopeX, s.slopeZ, s.lost, env.ocean.meanSquareSlope(), env.fluid);
+    }
+
+    // The water seen from the air (`lux_interface`, handbook 3.14 and 3.17): Fresnel mixes the traced reflection of
+    // the waves the pixel resolves with the ray refracted down to the bed. The waves it cannot resolve blur the
+    // reflection where it reached the sky; where it struck the world it is kept (a blurred building, not sky). The
+    // prefiltered sky and its roughness are asked for only where they are read.
+    fn water(mut self, env : Shared<LumenEnv>, o : Vec3f, d : Vec3f, hit : SurfaceHit, depth : i32) : Vec3f {
+        self.stir(depth);
+        let q : LuxFluidQuality = env.fluid;
+        let p : Vec3f = o.plus(d.scaled(hit.t));
+        var micro : LuxMicrosurface = luxFlatMicrosurface(hit.normal());
+        // The lattices drift only for an eye in the air: from under the surface the waves are the ones that view was
+        // approved with.
+        if (hit.ny > 0 && env.settings.waves) {
+            micro = self.fluidSurface(
+                env,
+                p.x,
+                p.z,
+                luxPlaneFootprint(
+                    hit.t,
+                    self.pixel * (self.immersed ? (1.0 as f32) : self.waterWiden),
+                    depth,
+                    d,
+                    -d.y,
+                    q
+                ),
+                !self.immersed
+            );
+        }
+        if (depth == 0) {
+            self.gDrawn = micro.unresolved;
+        }
+        let fresnel : f32 = luxViewFresnel(micro.normal, d, q.f0);
+        if (depth == 0 && env.settings.waterDebug.paintedByShading()) {
+            if (env.settings.waterDebug == LuxWaterDebug::Echo) {
+                // The echo colours the mirror image of the far sky: it moves as the real reflection does.
+                let r : Vec3f = luxReflectAbove(d, micro.normal, q);
+                let struck : Vec3f = p.plus(r.scaled(WORKER_SKY_DIST));
+                let seen : Vec3f = Vec3f { x: struck.x, y: (2.0 as f32) * p.y - struck.y, z: struck.z };
+                let follow : f32 = smoothstep(WORKER_MIRROR_FOLLOW_FROM, WORKER_MIRROR_FOLLOW_FULL, fresnel);
+                if (follow > 0.0) {
+                    self.gSeen = p.plus(seen.minus(p).scaled(follow));
+                    self.gSeenOn = true;
+                }
+            }
+            return self.debugWater(env, p, d, hit, micro, fresnel);
+        }
+        let r : Vec3f = luxReflectAbove(d, micro.normal, q);
+        var mirror : Vec3f = Vec3f::zero();
+        var seen : Vec3f = Vec3f::zero();
+        var isTraced : bool = false;
+        var struckWorld : bool = false;
+        if (!env.settings.reflection) {
+            // Only what is seen through the surface; the reflection is not traced. With that off too, the body of the
+            // water alone: its deep colour, shaded by the slope the waves give it towards the sun. It is a colour to
+            // look at, not a light: a ray that comes from another surface (a reflection in glass) finds nothing.
+            if (!env.settings.transmission) {
+                if (depth > 0) {
+                    return Vec3f::zero();
+                }
+                let lit : f32 = (0.4 as f32) + (0.6 as f32) * saturate(micro.normal.dot(env.sky.sunDir));
+                return env.sky.deep.scaled(lit);
+            }
+            return self.belowSurface(env, d, micro.normal, p, hit, depth);
+        }
+        if (depth >= q.mirrorDepth) {
+            mirror = self.skyMirror(env, r, micro);
+        } else {
+            self.kind = WORKER_RAY_WATER_MIRROR;
+            let traced : Vec3f = self.radiance(
+                env,
+                p.plus(Vec3f { x: 0.0, y: WORKER_LIFT, z: 0.0 }),
+                r,
+                depth + 1,
+                false
+            );
+            // The reflected thing as the mirror shows it: behind the water, the point it struck turned over the plane
+            // of the surface, which for flat water projects on this very pixel.
+            let struck : Vec3f = self.seenAt;
+            seen = Vec3f { x: struck.x, y: (2.0 as f32) * p.y - struck.y, z: struck.z };
+            isTraced = true;
+            struckWorld = !self.missed;
+            mirror = traced;
+            if (self.missed) {
+                mirror = luxSkyBlur(traced, self.skyMirror(env, r, micro), micro);
+            }
+        }
+        if (!env.settings.transmission) {
+            return mirror;
+        }
+        let below : Vec3f = self.belowSurface(env, d, micro.normal, p, hit, depth);
+        // A reflection that skims the crests ahead strikes one (`luxReflectOpen`): that part shows the water.
+        mirror = below.lerp(mirror, luxReflectOpen(d, micro.normal, q));
+        if (depth == 0 && isTraced) {
+            // The pixel moves with the reflected thing as far as the reflection is the picture, by the Fresnel reflectance alone:
+            // the brightness of what is reflected (a lit window against a dark sea) would make neighbours move apart.
+            self.gStruck = struckWorld && fresnel >= WORKER_MIRROR_FOLLOW_FROM;
+            let follow : f32 = smoothstep(WORKER_MIRROR_FOLLOW_FROM, WORKER_MIRROR_FOLLOW_FULL, fresnel);
+            if (follow > 0.0) {
+                self.gSeen = p.plus(seen.minus(p).scaled(follow));
+                self.gSeenOn = true;
+            }
+        }
+        return luxFresnelMix(mirror, below, fresnel);
+    }
+}
+
+// The plane a hit face lies in, as one positive id the temporal stages compare: the plane's coordinate along
+// its normal and the face (which side of which axis) it was seen from, packed as coordinate * 8 + face. Six
+// faces fit in the 8, so the id holds for any world that fits an i32 coordinate — the old face * 1024 + plane
+// fell apart past a thousand cells, silently, in the middle of the reprojection.
+fn workerPlane(hit : SurfaceHit) : i32 {
+    var plane : i32 = hit.x;
+    if (hit.ny != 0) {
+        plane = hit.y;
+    } else if (hit.nz != 0) {
+        plane = hit.z;
+    }
+    if (hit.nx > 0 || hit.ny > 0 || hit.nz > 0) {
+        plane = plane + 1;
+    }
+    return plane * 8 + hit.face;
+}

@@ -1,0 +1,959 @@
+// options — the command line.
+//
+//   --frame FILE      render one picture to a BMP and exit (no window)
+//   --shot N          start at hero viewpoint 1..5 (default 1)
+//   --time T          time of day 0..1: 0.25 sunrise, 0.5 noon, 0.75 sunset, 0 midnight
+//   --yaw A           turn the viewpoint to the heading A in radians, 0 to 6.28 (0 faces north, 1.57 east)
+//   --x X, --z Z      put the viewpoint at world column X or Z (the world is 320 cells across)
+//   --down A          tip the viewpoint down by A radians, -1.5 (up) to 1.5
+//   --altitude Y      put the viewpoint at height Y cells, 1 to 62
+//   --fullscreen      open the window over the whole screen (F11 toggles it while playing)
+//   --no-upscale      show the computed picture stretched, without rebuilding it at the window's size
+//   --fov DEG         the field of view, degrees of the picture's height, 20 to 100 (70); the wheel changes it
+//   --fps N           the frame rate the resolution governor holds, 20 to 240 (30): lower buys resolution; F3 cycles 30, 40, 60 while playing
+//   --samples N       samples per pixel for --frame (default 64)
+//   --size WxH        render size, e.g. 960x540
+//   --scale N         show the picture N times larger than it is rendered (default 1)
+//   --view N          debug view: 0 final 1 albedo 2 normal 3 direct 4 indirect 5 depth 6 flood 7 access 8 raw
+//   --threads N       worker threads (default: all but one)
+//   --drift           turn and move the camera during the --frame render, to judge the picture in motion
+//   --map FILE        write a top-down map of the world to a BMP, one pixel a column, and exit
+//   --bench           time the stages of a frame at the chosen viewpoint and exit
+//   --flicker         measure how much a still picture changes from frame to frame and exit
+//   --steady          with --flicker: the history grows as for a player standing still (the shimmer that stays)
+//   --shown WxH       with a measuring mode and --upscale: show the picture at WxH, as a window of that size does
+//   --turn R          with --flicker --steady: turn the camera R radians a frame for a while, then hold it, and write
+//                     the whole transition with --dump (the moving artefacts, then the settling)
+//   --clarity K       how clear the water seen from the air is: 2 sees twice as far, 0.5 half as far (default 1)
+//   --sideways M, --ahead M, --back M   with --turn: step the camera to its right, ahead or back along its heading, M metres a frame
+//   --walk M          with --turn: also step the camera M metres sideways a frame (a translation shows the parallax)
+//   --clock S         with --flicker --steady: world seconds a frame (0.016 real time); more shows slow drifts
+//   --dump PREFIX     with --flicker --steady: write the measured frames as PREFIX_<k>.bmp
+//   --fixed-exposure  with --flicker: freeze the exposure where it settled after the warm-up (tells its share)
+//   --settle          turn the camera, stop, and measure how much each frame after the stop changes, and exit
+//   --prof            time the renderer's inner loops one call at a time and exit
+//   --memory          print what the session's buffers hold, by owner, at the chosen size, and exit
+//   --no-lamps        lamps cast no shadows or highlights (their baked light stays)
+//   --no-bounce       no traced diffuse bounce: the baked tint only
+//   --no-rays         no light shafts
+//   --debug-water M   paint the water with one quantity of its rendering as a colour: normal, unresolved, fresnel,
+//                     blocked, taps, cascades or checker (no auto exposure, bloom or fog)
+//   --features LIST   keep only the named features (`waves,reflection`), or drop some (`-reflection,-fog`): lamps, bounce,
+//                     shafts, bloom, fog, waves, reflection, transmission, sun, sky; `all` and `none` are the ends
+//   --denoise         switch the spatial filter on (off by default: the light is baked, there is no noise)
+//   --fog F           fog density scale, 0 off, 1 default
+//   --bloom F         bloom strength, 0 off, 0.32 default
+//   --exposure S      exposure compensation in stops, -4 to 4
+//   --softness R      angular radius of the sun's shadows in radians, 0 to 0.2 (default 0.03)
+//   --selftest        check the light of the world against known answers and exit
+//   --help            print this
+
+use std::lang::IndexOutOfBoundsException;
+use std::sys::process::{argc, argAt};
+
+use ludax::{
+    JobPool, LuxWind, LumenCamera, LumenFeature, LumenFeatureChoice, LumenSettings, LumenView,
+    LUMEN_FEATURES_ALL, LUX_WATER_DEBUG_NAMES, LuxWaterDebug, lumenFeaturesParse
+};
+
+use crate::render::env::ENV_SEA_DEPTH;
+
+// The ASCII codes `number`, `decimal` and `size` look for.
+const CLI_ZERO : i32 = 48;
+const CLI_NINE : i32 = 57;
+const CLI_DOT : i32 = 46;
+const CLI_X : i32 = 120;
+const CLI_MINUS : i32 = 45;
+
+// The ranges the numeric options accept: the hero viewpoints, fog and bloom strengths, exposure stops, and the
+// sun's angular radius in radians.
+const SHOT_MAX : i32 = 5;
+const STRENGTH_MAX : f64 = 8.0;
+const EXPOSURE_MAX : f64 = 4.0;
+const SOFTNESS_MAX : f64 = 0.2;
+
+// The ranges of the options that take numbers: a full turn, radians; the world's side and its highest cell; the
+// strongest wind; the largest count (samples, threads, views) and display scale anyone asks for.
+const CLI_TURN : f64 = 6.2832;
+const CLI_WORLD : f64 = 320.0;
+const CLI_TOP : f64 = 62.0;
+const CLI_WIND_MAX : f64 = 30.0;
+const CLI_COUNT_MAX : i32 = 100000;
+const CLI_SCALE_MAX : i32 = 8;
+
+/** What the command line asked for. */
+pub class Options {
+    /** File to render to, or empty for the window. */
+    pub frame : string = "";
+
+    /** Hero viewpoint, 1..5. */
+    pub shot : i32 = 1;
+
+    /** Time of day override, or -1 to take the viewpoint's own. */
+    pub time : f64 = -1.0;
+
+    /** Heading override in radians, or -1 for the viewpoint's own. */
+    pub yaw : f64 = -1.0;
+
+    /** Column override x, or -1 for the viewpoint's own. */
+    pub atX : f64 = -1.0;
+
+    /** Column override z, or -1 for the viewpoint's own. */
+    pub atZ : f64 = -1.0;
+
+    /** Downward tilt in radians (negative looks up), or -999 to keep the viewpoint's own. */
+    pub down : f64 = -999.0;
+
+    /** Altitude override, or -1 for the viewpoint's own. */
+    pub altitude : f64 = -1.0;
+
+    /** True to open the window over the whole screen. */
+    pub fullscreen : bool = false;
+
+    /** True to show the computed picture scaled instead of rebuilding it at the window's size. */
+    pub noUpscale : bool = false;
+
+    /** True for a `--frame` picture rebuilt at `--scale` times `--size` by the upscaler, as the window draws it. */
+    pub upscale : bool = false;
+
+    /** The field of view, degrees of the picture's height; 0 keeps the camera's own. */
+    pub fov : f64 = 0.0;
+
+    /** The frame rate the resolution governor holds; 0 for the default, 60. */
+    pub fps : i32 = 0;
+
+    /** Samples per pixel of a --frame render. */
+    pub samples : i32 = 64;
+
+    /** Render width. */
+    pub width : i32 = 0;
+
+    /** Render height. */
+    pub height : i32 = 0;
+
+    /** For the measuring modes: the size the picture is shown at, upscaled as the window does (0: `--scale`'s). */
+    pub shownW : i32 = 0;
+    pub shownH : i32 = 0;
+
+    /** For `--flicker --steady`: write the last frames as `PREFIX_<k>.bmp` (empty: none), to analyse them elsewhere. */
+    pub dump : string = "";
+
+    /** For `--flicker --steady`: world seconds that pass each frame (0.016 is real time; more shows slow drifts). */
+    pub clockStep : f64 = 0.016;
+
+    /** True for `--fixed-exposure`: with `--flicker`, the exposure is frozen where it settled after the warm-up. */
+    pub fixedExposure : bool = false;
+
+    /** Display scale. */
+    pub scale : i32 = 1;
+
+    /** Debug view. */
+    pub view : i32 = 0;
+
+    /** Worker threads, or 0 for the default. */
+    pub threads : i32 = 0;
+
+    /** Move the camera while rendering a --frame picture. */
+    pub drift : bool = false;
+
+    /** Measure how much the picture changes from frame to frame instead. */
+    pub flicker : bool = false;
+
+    /** True for `--settle`: measure the shimmer of the frames after the camera stops. */
+    pub settle : bool = false;
+
+    /** `--wind`: the wind's speed in metres a second; negative keeps the default. */
+    pub windSpeed : f64 = -1.0;
+
+    /** `--wind-dir`: the direction it blows toward, radians (0 is +x); negative keeps the default. */
+    pub windAngle : f64 = -1.0;
+
+    /** True for `--golden`: print the exact fingerprints of reference frames, the gate of every optimisation. */
+    pub golden : bool = false;
+
+    /** True for `--settle-instant`: the same, with the exposure jumping to its target, to tell it apart. */
+    pub settleInstant : bool = false;
+
+    /** True for `--steady`: `--flicker` with the camera held still as a player standing, its history growing to its cap. */
+    pub steady : bool = false;
+
+    /** True: lamps are baked light only, with no shadows or highlights of their own. */
+    pub noLamps : bool = false;
+
+    /** True: no traced diffuse bounce. */
+    pub noBounce : bool = false;
+
+    /** True: no light shafts. */
+    pub noRays : bool = false;
+
+    /** The features kept, one bit each (`LumenFeature::bit`); all of them unless `--features` says otherwise. */
+    pub features : i32 = LUMEN_FEATURES_ALL;
+
+    /** What the water is painted with (`--debug-water`): itself unless a mode is named. */
+    pub waterDebug : LuxWaterDebug = LuxWaterDebug::Off;
+
+    /** For `--flicker --steady --turn`: metres the camera steps sideways each frame while it moves. */
+    pub walk : f64 = 0.0;
+
+    /** For `--flicker --steady --turn`: metres a frame the camera steps to its right, ahead and back along its heading. */
+    pub sideways : f64 = 0.0;
+    pub ahead    : f64 = 0.0;
+    pub back     : f64 = 0.0;
+
+    /** How clear the water seen from the air is, relative to the default (`--clarity`): 2 is twice as far to see. */
+    pub clarity : f64 = 1.0;
+
+    /** For `--flicker --steady`: radians the camera turns each frame while it moves (0: it holds still). */
+    pub turn : f64 = 0.0;
+
+    /** True: switch the spatial filter on. */
+    pub denoise : bool = false;
+
+    /** Fog density scale, or -1 to keep the default. */
+    pub fog : f64 = -1.0;
+
+    /** Bloom strength, or -1 to keep the default. */
+    pub bloom : f64 = -1.0;
+
+    /** Sun shadow softness in radians, or -1 to keep the default. */
+    pub softness : f64 = -1.0;
+
+    /** Exposure compensation in stops, added to the automatic exposure. */
+    pub exposure : f64 = 0.0;
+
+    /** File to write the map of the world to, or empty. */
+    pub map : string = "";
+
+    /** Time the stages of a frame instead of rendering a picture. */
+    pub bench : bool = false;
+
+    /** True: measure the renderer's inner loops one call at a time. */
+    pub prof : bool = false;
+
+    /** True: print what the session's buffers hold, by owner. */
+    pub memory : bool = false;
+
+    /** Run the checks instead. */
+    pub selftest : bool = false;
+
+    /** Print the usage. */
+    pub help : bool = false;
+
+    /** A mistake in the arguments, or empty. */
+    pub problem : string = "";
+
+    /** Options with every default. */
+    constructor() {}
+
+    /** The number of worker threads to start: the one asked for, else every core but one. */
+    pub fn workerCount(self) : i32 {
+        if (self.threads < 1) {
+            return JobPool::defaultWorkers();
+        }
+        return self.threads;
+    }
+
+    /** The debug view the `--view` number stands for. */
+    pub fn viewChosen(self) : LumenView {
+        return match self.view {
+            1 => LumenView::Albedo,
+            2 => LumenView::Normal,
+            3 => LumenView::Direct,
+            4 => LumenView::Indirect,
+            5 => LumenView::Depth,
+            6 => LumenView::Flood,
+            7 => LumenView::Access,
+            8 => LumenView::Raw,
+            _ => LumenView::Final,
+        };
+    }
+
+    /** The wind the command line asks for, or none: the defaults of `LuxWind` with the speed and angle given. */
+    pub fn windChosen(self) : LuxWind {
+        var w : LuxWind = LuxWind { depth: ENV_SEA_DEPTH };
+        if (self.windSpeed >= 0.0) {
+            w.speed = self.windSpeed as f32;
+        }
+        if (self.windAngle >= 0.0) {
+            w.angle = self.windAngle as f32;
+        }
+        return w;
+    }
+
+    /** Sets the field of view of `cam` when the command line named one. */
+    pub fn applyFov(self, mut cam : LumenCamera) : void {
+        if (self.fov > 0.0) {
+            cam.fov = (self.fov * 0.017453292519943295) as f32;
+        }
+    }
+
+    /** The frame rate the resolution governor holds. */
+    pub fn fpsTarget(self) : i32 {
+        if (self.fps <= 0) {
+            return 30;
+        }
+        return self.fps;
+    }
+
+    /** True when the command line changes the wind. */
+    pub fn hasWind(self) : bool {
+        return self.windSpeed >= 0.0 || self.windAngle >= 0.0;
+    }
+
+    /** Puts every renderer option the command line named into `s`; the ones it did not name stay as they are. */
+    pub fn applyTo(self, mut s : LumenSettings) : void {
+        s.view = self.viewChosen();
+        s.lamps = !self.noLamps;
+        s.bounce = !self.noBounce;
+        s.godRays = !self.noRays;
+        s.denoise = self.denoise;
+        s.exposureBias = self.exposure as f32;
+        if (self.fog >= 0.0) {
+            s.fog = self.fog as f32;
+        }
+        if (self.bloom >= 0.0) {
+            s.bloom = self.bloom as f32;
+        }
+        if (self.softness >= 0.0) {
+            s.sunSoftness = self.softness as f32;
+        }
+        s.waterClarity = self.clarity as f32;
+        s.keepOnlyIn(self.features);
+        s.waterDebug = self.waterDebug;
+        if (self.waterDebug != LuxWaterDebug::Off) {
+            // The colours are the answer, not light: no exposure that follows the picture, no glow round them.
+            s.autoExposure = false;
+            s.exposure = 1.0;
+            s.bloom = 0.0;
+            s.fog = 0.0;
+        }
+    }
+}
+
+/**
+ * Every option of the command line, resolved once from its name (`fromName`): the one list the parser, the "takes a
+ * value" test and the dispatch all read, so an option added here and forgotten in the dispatch fails to compile
+ * instead of falling into another option's branch.
+ */
+enum CliOption as i8 {
+    /** Not an option. */
+    Unknown = 0,
+    Selftest = 1,
+    Flicker = 2,
+    Golden = 3,
+    Settle = 4,
+    SettleInstant = 5,
+    Bench = 6,
+    Prof = 7,
+    Fullscreen = 8,
+    NoUpscale = 9,
+    Upscale = 10,
+    Drift = 11,
+    NoLamps = 12,
+    NoBounce = 13,
+    NoRays = 14,
+    Denoise = 15,
+    Help = 16,
+    Map = 17,
+    Frame = 18,
+    Fps = 19,
+    Fov = 20,
+    Shot = 21,
+    Time = 22,
+    Yaw = 23,
+    Down = 24,
+    AtX = 25,
+    AtZ = 26,
+    Altitude = 27,
+    Samples = 28,
+    Size = 29,
+    Scale = 30,
+    View = 31,
+    Fog = 32,
+    Bloom = 33,
+    Exposure = 34,
+    Softness = 35,
+    Wind = 36,
+    WindDir = 37,
+    Threads = 38,
+    Memory = 39,
+    Steady = 40,
+    Shown = 41,
+    FixedExposure = 42,
+    Dump = 43,
+    Clock = 44,
+    Features = 45,
+    DebugWater = 46,
+    Turn = 47,
+    Walk = 48,
+    Sideways = 49,
+    Ahead = 50,
+    Back = 51,
+    Clarity = 52,
+
+    /** The option named `name` (`-h` is `--help`), `Unknown` for anything else. */
+    static fn fromName(name : string) : CliOption {
+        if (name == "--selftest") {
+            return CliOption::Selftest;
+        }
+        if (name == "--flicker") {
+            return CliOption::Flicker;
+        }
+        if (name == "--golden") {
+            return CliOption::Golden;
+        }
+        if (name == "--settle") {
+            return CliOption::Settle;
+        }
+        if (name == "--settle-instant") {
+            return CliOption::SettleInstant;
+        }
+        if (name == "--bench") {
+            return CliOption::Bench;
+        }
+        if (name == "--prof") {
+            return CliOption::Prof;
+        }
+        if (name == "--fullscreen") {
+            return CliOption::Fullscreen;
+        }
+        if (name == "--no-upscale") {
+            return CliOption::NoUpscale;
+        }
+        if (name == "--upscale") {
+            return CliOption::Upscale;
+        }
+        if (name == "--drift") {
+            return CliOption::Drift;
+        }
+        if (name == "--no-lamps") {
+            return CliOption::NoLamps;
+        }
+        if (name == "--no-bounce") {
+            return CliOption::NoBounce;
+        }
+        if (name == "--no-rays") {
+            return CliOption::NoRays;
+        }
+        if (name == "--denoise") {
+            return CliOption::Denoise;
+        }
+        if (name == "--help" || name == "-h") {
+            return CliOption::Help;
+        }
+        if (name == "--memory") {
+            return CliOption::Memory;
+        }
+        if (name == "--steady") {
+            return CliOption::Steady;
+        }
+        if (name == "--shown") {
+            return CliOption::Shown;
+        }
+        if (name == "--fixed-exposure") {
+            return CliOption::FixedExposure;
+        }
+        if (name == "--dump") {
+            return CliOption::Dump;
+        }
+        if (name == "--clock") {
+            return CliOption::Clock;
+        }
+        if (name == "--features") {
+            return CliOption::Features;
+        }
+        if (name == "--debug-water") {
+            return CliOption::DebugWater;
+        }
+        if (name == "--turn") {
+            return CliOption::Turn;
+        }
+        if (name == "--walk") {
+            return CliOption::Walk;
+        }
+        if (name == "--sideways") {
+            return CliOption::Sideways;
+        }
+        if (name == "--ahead") {
+            return CliOption::Ahead;
+        }
+        if (name == "--back") {
+            return CliOption::Back;
+        }
+        if (name == "--clarity") {
+            return CliOption::Clarity;
+        }
+        if (name == "--map") {
+            return CliOption::Map;
+        }
+        if (name == "--frame") {
+            return CliOption::Frame;
+        }
+        if (name == "--fps") {
+            return CliOption::Fps;
+        }
+        if (name == "--fov") {
+            return CliOption::Fov;
+        }
+        if (name == "--shot") {
+            return CliOption::Shot;
+        }
+        if (name == "--time") {
+            return CliOption::Time;
+        }
+        if (name == "--yaw") {
+            return CliOption::Yaw;
+        }
+        if (name == "--down") {
+            return CliOption::Down;
+        }
+        if (name == "--x") {
+            return CliOption::AtX;
+        }
+        if (name == "--z") {
+            return CliOption::AtZ;
+        }
+        if (name == "--altitude") {
+            return CliOption::Altitude;
+        }
+        if (name == "--samples") {
+            return CliOption::Samples;
+        }
+        if (name == "--size") {
+            return CliOption::Size;
+        }
+        if (name == "--scale") {
+            return CliOption::Scale;
+        }
+        if (name == "--view") {
+            return CliOption::View;
+        }
+        if (name == "--fog") {
+            return CliOption::Fog;
+        }
+        if (name == "--bloom") {
+            return CliOption::Bloom;
+        }
+        if (name == "--exposure") {
+            return CliOption::Exposure;
+        }
+        if (name == "--softness") {
+            return CliOption::Softness;
+        }
+        if (name == "--wind") {
+            return CliOption::Wind;
+        }
+        if (name == "--wind-dir") {
+            return CliOption::WindDir;
+        }
+        if (name == "--threads") {
+            return CliOption::Threads;
+        }
+        return CliOption::Unknown;
+    }
+
+    /** True when the option takes the argument that follows it as its value. */
+    fn takesValue(self) : bool {
+        return match self {
+            CliOption::Map | CliOption::Frame | CliOption::Fps | CliOption::Fov | CliOption::Shot | CliOption::Time | CliOption::Yaw | CliOption::Down | CliOption::AtX | CliOption::AtZ | CliOption::Altitude | CliOption::Samples | CliOption::Size | CliOption::Shown | CliOption::Dump | CliOption::Clock | CliOption::Features | CliOption::DebugWater | CliOption::Turn | CliOption::Walk | CliOption::Sideways | CliOption::Ahead | CliOption::Back | CliOption::Clarity | CliOption::Scale | CliOption::View | CliOption::Fog | CliOption::Bloom | CliOption::Exposure | CliOption::Softness | CliOption::Wind | CliOption::WindDir | CliOption::Threads => true,
+            _ => false,
+        };
+    }
+}
+
+// Two whole numbers read from `WxH`; -1 for one that is not there.
+struct CliSize {
+    w : i32 = -1;
+    h : i32 = -1;
+}
+
+/** Command-line parsing. */
+pub class Cli {
+    /** Reads the arguments of the running program. */
+    pub static fn parse() : Options {
+        var o : Options = new Options();
+        var i : i32 = 1;
+        while (i < argc() && o.problem.length == 0) {
+            let arg : string = Cli::argument(i);
+            let option : CliOption = CliOption::fromName(arg);
+            if (option == CliOption::Unknown) {
+                o.problem = "unknown argument ${arg}";
+            } else if (option.takesValue()) {
+                i = i + 1;
+                if (i >= argc()) {
+                    o.problem = "${arg} needs a value";
+                } else {
+                    Cli::withValue(mut o, option, arg, Cli::argument(i));
+                }
+            } else {
+                Cli::flag(mut o, option);
+            }
+            i = i + 1;
+        }
+        return o;
+    }
+
+    static fn argument(i : i32) : string {
+        try {
+            return argAt(i) + "";
+        } catch e : IndexOutOfBoundsException {
+            return "";
+        }
+    }
+
+    // An option that takes no value.
+    static fn flag(mut o : Options, option : CliOption) : void {
+        match option {
+            CliOption::Selftest => o.selftest = true,
+            CliOption::Flicker => o.flicker = true,
+            CliOption::Golden => o.golden = true,
+            CliOption::Settle => o.settle = true,
+            CliOption::SettleInstant => Cli::settleInstant(mut o),
+            CliOption::Bench => o.bench = true,
+            CliOption::Prof => o.prof = true,
+            CliOption::Fullscreen => o.fullscreen = true,
+            CliOption::NoUpscale => o.noUpscale = true,
+            CliOption::Upscale => o.upscale = true,
+            CliOption::Drift => o.drift = true,
+            CliOption::NoLamps => o.noLamps = true,
+            CliOption::NoBounce => o.noBounce = true,
+            CliOption::NoRays => o.noRays = true,
+            CliOption::Denoise => o.denoise = true,
+            CliOption::Help => o.help = true,
+            CliOption::Memory => o.memory = true,
+            CliOption::Steady => o.steady = true,
+            CliOption::FixedExposure => o.fixedExposure = true,
+            _ => o.problem = "an option that takes a value was read as a flag",
+        }
+    }
+
+    static fn settleInstant(mut o : Options) : void {
+        o.settle = true;
+        o.settleInstant = true;
+    }
+
+    // An option with its value `value`, `name` as typed (for the messages). Each is checked against its range: a value
+    // out of it, or text that is not a number, is a problem, never a silent default.
+    static fn withValue(mut o : Options, option : CliOption, name : string, value : string) : void {
+        match option {
+            CliOption::Map => o.map = value,
+            CliOption::Frame => o.frame = value,
+            CliOption::Time => o.time = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                1.0,
+                "--time needs a number from 0 to 1"
+            ),
+            CliOption::Yaw => o.yaw = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                CLI_TURN,
+                "--yaw needs a number from 0 to 6.28"
+            ),
+            CliOption::Down => Cli::tilt(mut o, value),
+            CliOption::AtX => o.atX = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                CLI_WORLD,
+                "--x needs a number from 0 to 320"
+            ),
+            CliOption::AtZ => o.atZ = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                CLI_WORLD,
+                "--z needs a number from 0 to 320"
+            ),
+            CliOption::Altitude => o.altitude = Cli::ranged(
+                mut o,
+                value,
+                1.0,
+                CLI_TOP,
+                "--altitude needs a number from 1 to 62"
+            ),
+            CliOption::Size => Cli::size(mut o, value),
+            CliOption::Shown => Cli::shown(mut o, value),
+            CliOption::Dump => o.dump = value,
+            CliOption::Features => Cli::features(mut o, value),
+            CliOption::DebugWater => Cli::debugWater(mut o, value),
+            CliOption::Clarity => o.clarity = Cli::ranged(
+                mut o,
+                value,
+                0.1,
+                10.0,
+                "--clarity needs a number from 0.1 to 10"
+            ),
+            CliOption::Sideways => o.sideways = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                2.0,
+                "--sideways needs metres a frame from 0 to 2"
+            ),
+            CliOption::Ahead => o.ahead = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                2.0,
+                "--ahead needs metres a frame from 0 to 2"
+            ),
+            CliOption::Back => o.back = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                2.0,
+                "--back needs metres a frame from 0 to 2"
+            ),
+            CliOption::Walk => o.walk = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                1.0,
+                "--walk needs metres a frame from 0 to 1"
+            ),
+            CliOption::Turn => o.turn = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                0.2,
+                "--turn needs radians a frame from 0 to 0.2"
+            ),
+            CliOption::Clock => o.clockStep = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                600.0,
+                "--clock needs seconds a frame from 0 to 600"
+            ),
+            CliOption::Fog => o.fog = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                STRENGTH_MAX,
+                "--fog needs a number from 0 to 8"
+            ),
+            CliOption::Bloom => o.bloom = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                STRENGTH_MAX,
+                "--bloom needs a number from 0 to 8"
+            ),
+            CliOption::Softness => o.softness = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                SOFTNESS_MAX,
+                "--softness needs a number from 0 to 0.2"
+            ),
+            CliOption::Exposure => Cli::stops(mut o, value),
+            CliOption::Wind => o.windSpeed = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                CLI_WIND_MAX,
+                "--wind needs a speed from 0 to 30 metres a second"
+            ),
+            CliOption::WindDir => o.windAngle = Cli::ranged(
+                mut o,
+                value,
+                0.0,
+                CLI_TURN,
+                "--wind-dir needs an angle from 0 to 6.28"
+            ),
+            CliOption::Fov => o.fov = Cli::ranged(
+                mut o,
+                value,
+                20.0,
+                100.0,
+                "--fov needs degrees from 20 to 100"
+            ),
+            CliOption::Fps => o.fps = Cli::whole(mut o, name, value, 20, 240),
+            CliOption::Shot => o.shot = Cli::whole(mut o, name, value, 1, SHOT_MAX),
+            CliOption::Samples => o.samples = Cli::whole(mut o, name, value, 0, CLI_COUNT_MAX),
+            CliOption::Scale => o.scale = Cli::whole(mut o, name, value, 1, CLI_SCALE_MAX),
+            CliOption::View => o.view = Cli::whole(mut o, name, value, 0, CLI_COUNT_MAX),
+            CliOption::Threads => o.threads = Cli::whole(mut o, name, value, 0, CLI_COUNT_MAX),
+            _ => o.problem = "${name} takes no value",
+        }
+    }
+
+    // `value` as a decimal in [`lo`, `hi`]; anything else (out of range, or not a number) sets `message` as the problem.
+    static fn ranged(mut o : Options, value : string, lo : f64, hi : f64, message : string) : f64 {
+        let v : f64 = Cli::decimal(value);
+        if (v < lo || v > hi) {
+            o.problem = message;
+        }
+        return v;
+    }
+
+    // `value` as a whole number in [`lo`, `hi`]; anything else sets a problem naming the option `name`.
+    static fn whole(mut o : Options, name : string, value : string, lo : i32, hi : i32) : i32 {
+        let n : i32 = Cli::number(value);
+        if (n < lo || n > hi) {
+            o.problem = "${name} needs a whole number from ${lo} to ${hi}, not ${value}";
+        }
+        return n;
+    }
+
+    // Reads --debug-water: the name of a mode; anything else is a problem that lists them.
+    static fn debugWater(mut o : Options, value : string) : void {
+        o.waterDebug = LuxWaterDebug::fromName(value);
+        if (o.waterDebug == LuxWaterDebug::Off) {
+            o.problem = "--debug-water needs one of: ${LUX_WATER_DEBUG_NAMES}";
+        }
+    }
+
+    // Reads --features: the list of features to keep; a name that is not one is a problem.
+    static fn features(mut o : Options, value : string) : void {
+        let choice : LumenFeatureChoice = lumenFeaturesParse(value);
+        o.features = choice.kept;
+        if (choice.problem.length > 0) {
+            o.problem = "--features: ${choice.problem}";
+            return;
+        }
+        let lights : i32 = LumenFeature::Sun.bit() | LumenFeature::Sky.bit() | LumenFeature::Flood.bit()
+            | LumenFeature::Emission.bit()
+            | LumenFeature::Lamps.bit();
+        if ((choice.kept & lights) == 0) {
+            println("dusk: --features keeps no light (sun, sky, flood, emission, lamps): only the water's body can show");
+        }
+    }
+
+    // Reads --down, a decimal with an optional minus sign (a negative tilt looks up).
+    static fn tilt(mut o : Options, value : string) : void {
+        var digits : string = value;
+        let negative : bool = value.length > 0 && value.byteAt(0) == CLI_MINUS;
+        if (negative) {
+            try {
+                digits = value.substring(1, value.byteLength as i32);
+            } catch e : IndexOutOfBoundsException {
+                o.problem = "--down needs a number of radians from -1.5 to 1.5";
+                return;
+            }
+        }
+        let v : f64 = Cli::decimal(digits);
+        if (v < 0.0) {
+            o.problem = "--down needs a number of radians from -1.5 to 1.5";
+            return;
+        }
+        o.down = v;
+        if (negative) {
+            o.down = -v;
+        }
+    }
+
+    // Reads the exposure compensation, a decimal with an optional minus sign.
+    static fn stops(mut o : Options, value : string) : void {
+        var digits : string = value;
+        let negative : bool = value.length > 0 && value.byteAt(0) == CLI_MINUS;
+        if (negative) {
+            try {
+                digits = value.substring(1, value.byteLength as i32);
+            } catch e : IndexOutOfBoundsException {
+                o.problem = "--exposure needs a number of stops from -4 to 4";
+                return;
+            }
+        }
+        let v : f64 = Cli::decimal(digits);
+        if (v < 0.0 || v > EXPOSURE_MAX) {
+            o.problem = "--exposure needs a number of stops from -4 to 4";
+            return;
+        }
+        o.exposure = v;
+        if (negative) {
+            o.exposure = -v;
+        }
+    }
+
+    // Reads WxH.
+    static fn size(mut o : Options, value : string) : void {
+        let d : CliSize = Cli::dimensions(value);
+        o.width = d.w;
+        o.height = d.h;
+        if (d.w < 16 || d.h < 16) {
+            o.problem = "--size needs WxH of at least 16x16, e.g. 960x540";
+        }
+    }
+
+    static fn shown(mut o : Options, value : string) : void {
+        let d : CliSize = Cli::dimensions(value);
+        o.shownW = d.w;
+        o.shownH = d.h;
+        if (d.w < 16 || d.h < 16) {
+            o.problem = "--shown needs WxH of at least 16x16, e.g. 1280x720";
+        }
+    }
+
+    // The two whole numbers of `WxH`, or -1 for what is not one.
+    static fn dimensions(value : string) : CliSize {
+        var at : i32 = -1;
+        for (i of 0..value.byteLength) {
+            if (value.byteAt(i) == CLI_X) {
+                at = i as i32;
+            }
+        }
+        if (at < 1) {
+            return CliSize { w: -1, h: -1 };
+        }
+        try {
+            return CliSize {
+                w: Cli::number(value.substring(0, at)),
+                h: Cli::number(value.substring(at + 1, value.byteLength as i32)),
+            };
+        } catch e : IndexOutOfBoundsException {
+            return CliSize { w: -1, h: -1 };
+        }
+    }
+
+    // The non-negative whole number written in `s`, or -1.
+    static fn number(s : string) : i32 {
+        if (s.length == 0) {
+            return -1;
+        }
+        var n : i32 = 0;
+        for (i of 0..s.byteLength) {
+            let d : i32 = s.byteAt(i);
+            if (d < CLI_ZERO || d > CLI_NINE) {
+                return -1;
+            }
+            n = n * 10 + (d - CLI_ZERO);
+        }
+        return n;
+    }
+
+    // A decimal like 0.25, or -1 when it is not one.
+    static fn decimal(s : string) : f64 {
+        if (s.length == 0) {
+            return -1.0;
+        }
+        var whole : f64 = 0.0;
+        var frac : f64 = 0.0;
+        var scale : f64 = 1.0;
+        var seenDot : bool = false;
+        for (i of 0..s.byteLength) {
+            let d : i32 = s.byteAt(i);
+            if (d == CLI_DOT && !seenDot) {
+                seenDot = true;
+            } else if (d < CLI_ZERO || d > CLI_NINE) {
+                return -1.0;
+            } else if (seenDot) {
+                scale = scale / 10.0;
+                frac = frac + (d - CLI_ZERO) as f64 * scale;
+            } else {
+                whole = whole * 10.0 + (d - CLI_ZERO) as f64;
+            }
+        }
+        return whole + frac;
+    }
+
+    /** The usage text. */
+    pub static fn usage() : string {
+        return "dusk [--map FILE.bmp] [--frame FILE.bmp] [--shot 1..5] [--time 0..1] [--yaw A] [--down A] [--x X] [--z Z] [--altitude Y] [--fullscreen] [--no-upscale] [--upscale] [--fps N] [--fov DEG] [--samples N] [--size WxH] [--scale N] [--view N] [--threads N] [--drift] [--flicker] [--steady] [--shown WxH] [--dump PREFIX] [--clock S] [--turn R] [--walk M] [--fixed-exposure] [--golden] [--settle] [--settle-instant] [--bench] [--prof] [--memory] [--no-lamps] [--no-bounce] [--no-rays] [--features LIST] [--debug-water MODE] [--denoise] [--fog F] [--bloom F] [--exposure S] [--softness R] [--wind M/S] [--wind-dir A] [--selftest]\n"
+            + "  click captures the mouse (Esc releases), WASD move, Space up, Shift down, Ctrl sprint, Q/E time of day, T auto time, 1-5 viewpoints, wheel field of view, F3 frame rate 30/40/60, F11 whole screen\n"
+            + "  V cycle debug view, B bounce, L lamps, G light shafts, F fog, O bloom, X exposure, R spatial filter, I invert mouse, F12 screenshot, Esc quit";
+    }
+}

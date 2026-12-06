@@ -1,0 +1,286 @@
+// shade — the valley's side of shading: the probe of its dense volumes, the lamps, the cheap surface seen in a reflection.
+//
+// The terms every picture shares (sun and moon through their baked shadows, the dome through the sky light and bounce
+// tint, the mirror, the flooded block light, emission) are `lumenShadeCore` in Ludax's `render/pathlight`. What stays
+// here needs the valley's world: the volume read at a probe point, the point lights with their hard shadow rays and
+// GGX highlights, and the water test that turns on the caustics.
+
+use calx::{Ray3f, Vec3f};
+use ludax::{
+    LightSource, LightPrepared, LightIncident, LightBrdfTerms, LightReason, lightBrdf, lightIncidence, max,
+    PI, LumenBody, LumenLightSample, lumenBodyShare, LumenSky, LumenPoint, LumenLit, LumenMirror, LumenParts,
+    lumenShadeCorePrepared, lumenCloudShade, lumenPrepare, shSkyShare, SHADE_FLOOD, SHADE_HORIZON, LuxMedium,
+    LuxSunInside, luxCaustic, luxMediumTransmit, luxSunInside, luxSunPath, vec3MaxComponent
+};
+
+use crate::render::env::LumenEnv;
+use crate::world::blocks::LumenBlock;
+
+/** How far off a surface the light volume is sampled, so the probe is in air, not in the wall. */
+const SHADE_PROBE : f32 = 0.55;
+
+/** How far a bed point is lifted along its normal before the sun's ray is cast from it, so the ray starts clear of its own block. */
+const SHADE_SUN_LIFT : f32 = 0.05;
+
+/** A lamp dimmer than this contributes nothing a surface could show. */
+const SHADE_LAMP_MIN : f32 = 0.0005;
+
+/** Above this night factor the cheap reflected surface adds the moon. */
+const SHADE_NIGHT_SIMPLE : f32 = 0.2;
+
+/** How far a lamp's shadow ray starts off the surface along its geometric normal, clear of the surface itself. */
+const SHADE_RAY_BIAS : f32 = 0.004;
+
+/** The share of the sky the surface of the water reflects back up, averaged over the dome: Fresnel's for water. */
+const SHADE_WATER_SKY_FRESNEL : f32 = 0.066;
+
+/** How far short of the lamp its shadow ray stops, so the lamp's own block does not shadow it. */
+const SHADE_LAMP_CLEARANCE : f32 = 0.9;
+
+/** The light volume sampled `SHADE_PROBE` off a surface along `normal`, so the probe is in air and not in the wall. */
+pub(crate) fn shProbe(env : Shared<LumenEnv>, pos : Vec3f, normal : Vec3f) : LumenLightSample {
+    let off : Vec3f = pos.plus(normal.scaled(SHADE_PROBE));
+    return env.lightAt(off);
+}
+
+// The colour the baked sky rays hit, or white when the bounce is switched off.
+fn shTint(env : Shared<LumenEnv>, probe : LumenLightSample) : Vec3f {
+    if (env.settings.bounce) {
+        return probe.tint;
+    }
+    return Vec3f::splat(1.0);
+}
+
+// The direct light of the lamps around the point: the bucketed lamps that reach it and the far reaching ones.
+fn shLamps(
+    env : Shared<LumenEnv>,
+    pt : LumenPoint,
+    prepared : LightPrepared,
+    view : Vec3f,
+    mut near : LumenLampScratch
+) : Vec3f {
+    var sum : Vec3f = Vec3f::zero();
+    let found : i32 = near.query(env.lamps, pt.pos);
+    let from : Vec3f = pt.pos.plus(pt.ng.scaled(SHADE_RAY_BIAS));
+    for (k of 0..found) {
+        let index : i32 = near.buf[k as i64];
+        if (env.lamps.reaches(index, pt.pos)) {
+            sum = sum.plus(shLamp(env, index, pt, prepared, view, from));
+        }
+    }
+    for (k of 0..env.lamps.far.len()) {
+        let index : i32 = env.lamps.far.get(k);
+        if (env.lamps.reaches(index, pt.pos)) {
+            sum = sum.plus(shLamp(env, index, pt, prepared, view, from));
+        }
+    }
+    return sum;
+}
+
+// One lamp on one point: the spec's flicker, layers and reach through `lightIncidence`, then, if the lamp wants a
+// shadow, a ray that ignores the obstacle classes the lamp's light passes through.
+fn shLamp(
+    env : Shared<LumenEnv>,
+    index : i32,
+    pt : LumenPoint,
+    prepared : LightPrepared,
+    view : Vec3f,
+    from : Vec3f
+) : Vec3f {
+    let light : LightSource = env.lamps.ready.get(index);
+    let inc : LightIncident = lightIncidence(light, pt.pos, pt.n, pt.ng, pt.layer, 0);
+    if (inc.reason != LightReason::None || inc.irradiance < SHADE_LAMP_MIN) {
+        return Vec3f::zero();
+    }
+    var seen : Vec3f = Vec3f::splat(1.0);
+    if (env.lamps.castsShadow(index)) {
+        let delta : Vec3f = light.position.minus(from);
+        let dist : f32 = delta.length();
+        let dir : Vec3f = delta.scaled((1.0 as f32) / max(dist, 0.001));
+        let ray : Ray3f = Ray3f::make(from, dir);
+        seen = env.scene.visibility(ray, dist - SHADE_LAMP_CLEARANCE, env.lamps.passBits(index));
+        if (vec3MaxComponent(seen) <= 0.0) {
+            return Vec3f::zero();
+        }
+    }
+    let brdf : LightBrdfTerms = lightBrdf(prepared, pt.n, view, inc.toLight);
+    return brdf.diffuse.plus(brdf.specular).times(light.color.scaled(inc.irradiance)).times(seen);
+}
+
+/**
+ * The radiance a Lambertian surface of `albedo` and normal `n` at `p` shows under the baked light, the sun and moon
+ * through it (with the clouds' shade, and the caustics when `caustic`): the cheap shading of what is seen in a
+ * reflection or through water, where nobody can tell the difference.
+ * `caustic` modulates the sun under water by the pattern of the waves above.
+ */
+pub fn lumenSimpleSurface(
+    env : Shared<LumenEnv>,
+    p : Vec3f,
+    n : Vec3f,
+    albedo : Vec3f,
+    emit : Vec3f,
+    caustic : bool
+) : Vec3f {
+    let probe : LumenLightSample = shProbe(env, p, n);
+    let sky : LumenSky = env.sky;
+    let tint : Vec3f = shTint(env, probe);
+    var light : Vec3f = Vec3f::zero();
+    if (env.settings.sky) {
+        light = sky.dome.irradiance(n).scaled(shSkyShare(probe)).times(tint);
+    }
+    if (env.settings.flood) {
+        light = light.plus(probe.block.scaled(SHADE_FLOOD));
+    }
+    let sunCos : f32 = n.dot(sky.sunDir);
+    // In the baked shadow (`probe.sun` is +0) the sun adds +0 whatever the clouds and the caustics say: they are
+    // not asked (exact: every other factor is finite, and `light` is a sum of positive terms).
+    if (env.settings.sun && sunCos > 0.0 && sky.sunDir.y > SHADE_HORIZON && probe.sun > 0.0) {
+        var sun : Vec3f = sky.sunIrr.scaled(probe.sun * lumenCloudShade(p, sky.sunDir, env.time) * sunCos
+            / PI);
+        if (caustic) {
+            sun = sun.scaled(luxCaustic(
+                env.ocean,
+                p.x,
+                p.z,
+                max(env.seaTop - p.y, 0.0 as f32),
+                env.causticReach
+            ));
+        }
+        light = light.plus(sun);
+    }
+    let moonCos : f32 = n.dot(sky.moonDir);
+    if (env.settings.sun && moonCos > 0.0 && sky.moonDir.y > SHADE_HORIZON
+        && sky.night > SHADE_NIGHT_SIMPLE) {
+        let moonSeen : f32 = lumenBodyShare(probe, LumenBody::Moon);
+        light = light.plus(sky.moonIrr.scaled(moonSeen * moonCos / PI));
+    }
+    if (!env.settings.emission) {
+        return albedo.times(light);
+    }
+    return albedo.times(light).plus(emit);
+}
+
+// True when a solid block lies on the straight path of `length` metres from `from` along the unit `toward`, which crosses
+// water and glass as light does.
+fn lumenSunBlocked(env : Shared<LumenEnv>, from : Vec3f, toward : Vec3f, length : f32) : bool {
+    return env.scene.trace(Ray3f::make(from, toward), length, true, 0).hit;
+}
+
+/**
+ * The cheap shading of a surface inside the water (`lux_immersion`, handbook 3.14 §3.8): the baked volumes carry the
+ * sun in a straight line through the water, which at dusk crosses dozens of cells and leaves the bed black, where the
+ * real sun bends into the water within asin(1/n) of the vertical. Here the sun crosses the surface with Fresnel's
+ * transmission, refracts (`luxSunInside`), and is dimmed by the medium along its refracted path, with the caustics of
+ * the waves above; the sky comes down the same way, near the vertical. What shades the water from above (the pier,
+ * the bridge, the city) is read in the volume where the sun's refracted ray crosses the surface: one lookup, no ray.
+ * The lamps keep their flooded light at the point.
+ */
+pub fn lumenImmersedSurface(
+    env : Shared<LumenEnv>,
+    p : Vec3f,
+    n : Vec3f,
+    albedo : Vec3f,
+    emit : Vec3f
+) : Vec3f {
+    return lumenImmersedSurfaceIn(env, env.water, p, n, albedo, emit);
+}
+
+/** `lumenImmersedSurface` through the water medium `m`: the view from the air has its own, clearer one (`LumenEnv.waterAir`). */
+pub fn lumenImmersedSurfaceIn(
+    env : Shared<LumenEnv>,
+    m : LuxMedium,
+    p : Vec3f,
+    n : Vec3f,
+    albedo : Vec3f,
+    emit : Vec3f
+) : Vec3f {
+    let sky : LumenSky = env.sky;
+    let up : Vec3f = Vec3f::make(0.0, 1.0, 0.0);
+    let depth : f32 = max(env.seaTop - p.y, 0.0 as f32);
+    let here : LumenLightSample = shProbe(env, p, n);
+    var light : Vec3f = Vec3f::zero();
+    if (env.settings.flood) {
+        light = here.block.scaled(SHADE_FLOOD);
+    }
+
+    // The sky, through the surface near the vertical and down `depth` metres of water.
+    let overhead : Vec3f = Vec3f { x: p.x, y: env.seaTop + SHADE_PROBE, z: p.z };
+    let open : LumenLightSample = env.lightAt(overhead);
+    let skyShare : f32 = shSkyShare(open) * ((0.5 as f32) + (0.5 as f32) * n.y);
+    let skyIn : Vec3f = sky.dome
+        .irradiance(up)
+        .scaled(skyShare * ((1.0 as f32) - SHADE_WATER_SKY_FRESNEL))
+        .times(shTint(env, open));
+    if (env.settings.sky) {
+        light = light.plus(skyIn.times(luxMediumTransmit(m, depth)));
+    }
+
+    if (env.settings.sun && sky.sunDir.y > SHADE_HORIZON) {
+        let sun : LuxSunInside = luxSunInside(sky.sunDir, m);
+        let sunCos : f32 = n.dot(sun.toSun);
+        if (sunCos > 0.0) {
+            let path : f32 = luxSunPath(sun, depth);
+            let cross : Vec3f = p.plus(sun.toSun.scaled(path));
+            let lit : LumenLightSample = env.lightAt(Vec3f {
+                x: cross.x,
+                y: env.seaTop + SHADE_PROBE,
+                z: cross.z,
+            });
+            // Shaded from above (`lit.sun` is +0), the sun adds +0: the clouds, the caustics and the path's
+            // transmittance are not asked. The volume says whether the sky is open where the ray reaches the surface, not
+            // whether the ray got there: a bed against a wall has its refracted sun ray run through the wall, and ends
+            // under open sky above it. The path is walked, through water and glass, and a solid on it shades the bed.
+            if (lit.sun > 0.0 && !lumenSunBlocked(env, p.plus(n.scaled(SHADE_SUN_LIFT)), sun.toSun, path)) {
+                let share : f32 = lit.sun * lumenCloudShade(cross, sky.sunDir, env.time) * sun.crossed;
+                let sunLight : Vec3f = sky.sunIrr.scaled(share * sunCos / PI
+                    * luxCaustic(env.ocean, p.x, p.z, depth, env.causticReach));
+                light = light.plus(sunLight.times(luxMediumTransmit(m, path)));
+            }
+        }
+    }
+    if (!env.settings.emission) {
+        return albedo.times(light);
+    }
+    return albedo.times(light).plus(emit);
+}
+
+/**
+ * Shades `pt` seen along the unit vector `view` (pointing at the eye). `reflected` is the radiance along the mirror
+ * direction when the caller traced it (`traced` true), for smooth surfaces. `near` is the caller's scratch for
+ * lamp indices, `LumenLamps::nearMax` entries long.
+ */
+pub fn lumenShade(
+    env : Shared<LumenEnv>,
+    pt : LumenPoint,
+    view : Vec3f,
+    traced : bool,
+    reflected : Vec3f,
+    mut near : LumenLampScratch
+) : LumenLit {
+    let probe : LumenLightSample = shProbe(env, pt.pos, pt.ng);
+    let water : bool = env.scene.at(pt.pos.x as i32, (pt.pos.y + 0.5) as i32, pt.pos.z as i32)
+        == LumenBlock::Water.id();
+    // The split-sum terms are prepared once and shared by the sky's and baked terms and by the lamps.
+    let prepared : LightPrepared = lumenPrepare(env.dfg, pt, view);
+    var lit : LumenLit = lumenShadeCorePrepared(
+        env.sky,
+        LumenParts {
+            bounce: env.settings.bounce,
+            sun: env.settings.sun,
+            sky: env.settings.sky,
+            flood: env.settings.flood,
+            emission: env.settings.emission,
+        },
+        env.time,
+        water,
+        pt,
+        view,
+        LumenMirror { traced: traced, radiance: reflected },
+        probe,
+        prepared
+    );
+    if (env.settings.lamps) {
+        lit.direct = lit.direct.plus(shLamps(env, pt, prepared, view, mut near));
+    }
+    return lit;
+}

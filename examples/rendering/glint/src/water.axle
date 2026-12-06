@@ -1,0 +1,259 @@
+// water — the sky, the light and the shading of one water pixel.
+//
+// A pixel of the sea looks at the plane of the water, reads the waves it can resolve at its footprint (`LuxOcean`), and
+// shows Fresnel's share of what the tilted surface reflects over what is seen through it. What it reflects is a sky with
+// one big light and, optionally, a row of small ones; the waves it cannot resolve blur the reflection toward the sky
+// prefiltered by their slopes. This is the engine's own water path (`lux_interface`) with no world behind it.
+
+use calx::{Trig32, Vec3f};
+use ludax::{
+    LuxFluidQuality, LuxFootprint, LuxMicrosurface, LuxOcean, LuxTapPlan, LuxWaterDebug, LuxWaterDebugInput,
+    LuxWaterSample, LuxWind, lightExp, luxFresnelMix, luxMicrosurfaceOf, luxPlaneFootprint, luxReflectAbove,
+    luxReflectOpen, luxSkyBlur, luxTapPlan, luxViewFresnel, luxWaterDebugColor, saturate, smoothstep, sqrt
+};
+
+use crate::knobs::Knobs;
+
+// The colour of the light and of the water seen through the surface.
+const GLINT_LIGHT_R : f32 = 1.0;
+const GLINT_LIGHT_G : f32 = 0.72;
+const GLINT_LIGHT_B : f32 = 0.38;
+const GLINT_DEEP_R : f32 = 0.004;
+const GLINT_DEEP_G : f32 = 0.022;
+const GLINT_DEEP_B : f32 = 0.026;
+
+// The colour of a post, dark against the evening sky.
+const GLINT_POST_R : f32 = 0.03;
+const GLINT_POST_G : f32 = 0.022;
+const GLINT_POST_B : f32 = 0.012;
+
+// The sky's colours, horizon and zenith, and how fast the horizon's warmth gives way upward.
+const GLINT_HORIZON_R : f32 = 1.1;
+const GLINT_HORIZON_G : f32 = 0.55;
+const GLINT_HORIZON_B : f32 = 0.28;
+const GLINT_ZENITH_R : f32 = 0.10;
+const GLINT_ZENITH_G : f32 = 0.20;
+const GLINT_ZENITH_B : f32 = 0.42;
+const GLINT_SKY_RISE : f32 = 3.0;
+
+// The spread of the row of lamps across the view, radians, and their height over the horizon.
+const GLINT_LAMP_SPREAD : f32 = 0.9;
+const GLINT_LAMP_HEIGHT : f32 = 0.03;
+
+// The weight of a pixel's reflection in its motion rises from this Fresnel reflectance to the next one.
+const GLINT_FOLLOW_FROM : f32 = 0.2;
+const GLINT_FOLLOW_FULL : f32 = 0.5;
+
+/** What one shaded pixel is: its colour, the surface point it moves with, and whether its light moves with the waves. */
+pub struct GlintPixel {
+    /** Linear radiance. */
+    pub colour : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** Where the pixel's surface is: the point on the water, or a far point for the sky. */
+    pub at : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The point whose parallax the pixel's picture follows (`at` unless it shows a reflection). */
+    pub follows : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** True for a pixel of water, whose light moves with the waves. */
+    pub water : bool = false;
+
+    /** The share of the water's waves the pixel could not resolve, 0 (near) to 1 (far). */
+    pub unresolved : f32 = 0.0;
+
+    /** True when the pixel shows a reflection of something solid, whose edges a long history smears. */
+    pub struck : bool = false;
+}
+
+/** The scene: lights, sky and sea. */
+pub class GlintScene {
+    pub knobs   : Shared<Knobs>;
+    pub ocean   : LuxOcean;
+    pub quality : LuxFluidQuality = LuxFluidQuality {};
+    pub debug   : LuxWaterDebug;
+    lightDir    : Vec3f;
+    lampDirs    : Vec3f[];
+
+    constructor(knobs : Shared<Knobs>, wind : LuxWind, seed : i64) {
+        self.knobs = knobs;
+        self.ocean = new LuxOcean(wind, seed);
+        self.debug = LuxWaterDebug::fromName(knobs.debug);
+        let el : f32 = knobs.lightElevation;
+        let az : f32 = knobs.lightAzimuth;
+        self.lightDir = Vec3f {
+            x: Trig32::sin(az) * Trig32::cos(el),
+            y: Trig32::sin(el),
+            z: -Trig32::cos(az) * Trig32::cos(el),
+        };
+        self.lampDirs = new Vec3f[(knobs.lamps + 1) as i64];
+        for (k of 0..knobs.lamps) {
+            let t : f32 = ((k as f32) + (0.5 as f32)) / (knobs.lamps as f32) - (0.5 as f32);
+            // A deterministic scatter in height, so the row is not a ruler.
+            let wobble : f32 = (((k * 37) % 11) as f32) * (0.004 as f32);
+            let a : f32 = t * GLINT_LAMP_SPREAD;
+            let e : f32 = GLINT_LAMP_HEIGHT + wobble;
+            self.lampDirs[k as i64] = Vec3f {
+                x: Trig32::sin(a) * Trig32::cos(e),
+                y: Trig32::sin(e),
+                z: -Trig32::cos(a) * Trig32::cos(e),
+            };
+        }
+    }
+
+    /** The waves advance to `seconds`. */
+    pub fn tick(mut self, seconds : f32) : void {
+        self.ocean.update(seconds);
+    }
+
+    // The radiance of a light of angular `radius` and `power` seen along `d` from its centre direction `c`, its disc
+    // widened by `spread` (the variance of the angle the unresolved waves scatter a ray through): a hard disc when
+    // `spread` is 0, a soft blob of the same energy otherwise.
+    fn light(self, d : Vec3f, c : Vec3f, radius : f32, power : f32, spread : f32) : f32 {
+        let gap : f32 = (1.0 as f32) - d.dot(c);
+        let angle2 : f32 = gap * (2.0 as f32);
+        let r2 : f32 = radius * radius;
+        if (spread <= 0.0) {
+            return angle2 < r2 ? power : 0.0;
+        }
+        let w2 : f32 = r2 + spread;
+        return power * (r2 / w2) * lightExp(-angle2 / w2);
+    }
+
+    // The distance along the ray from `o` along `d` to the nearest of the posts, or -1: upright cylinders from the water's
+    // level to `postHeight`, in a row across the view `postDistance` metres ahead.
+    fn post(self, o : Vec3f, d : Vec3f) : f32 {
+        let k : Shared<Knobs> = self.knobs;
+        let a : f32 = d.x * d.x + d.z * d.z;
+        if (a < 0.000001) {
+            return -1.0;
+        }
+        var best : f32 = (0.0 as f32) - (1.0 as f32);
+        for (n of 0..k.posts) {
+            let cx : f32 = (((n as f32) - ((k.posts - 1) as f32) * (0.5 as f32)) * k.postSpacing);
+            let cz : f32 = (0.0 as f32) - k.postDistance;
+            let ox : f32 = o.x - cx;
+            let oz : f32 = o.z - cz;
+            let b : f32 = ox * d.x + oz * d.z;
+            let c : f32 = ox * ox + oz * oz - k.postRadius * k.postRadius;
+            let disc : f32 = b * b - a * c;
+            if (disc >= 0.0) {
+                let t : f32 = ((0.0 as f32) - b - sqrt(disc)) / a;
+                let y : f32 = o.y + d.y * t;
+                if (t > 0.0 && y >= 0.0 && y <= k.postHeight && (best < 0.0 || t < best)) {
+                    best = t;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** The radiance of the sky along `d`, lights included, the lights widened by `spread` (0 for sharp ones). */
+    pub fn sky(self, d : Vec3f, spread : f32) : Vec3f {
+        let up : f32 = saturate(sqrt(saturate(d.y * GLINT_SKY_RISE)));
+        let horizon : Vec3f = Vec3f { x: GLINT_HORIZON_R, y: GLINT_HORIZON_G, z: GLINT_HORIZON_B };
+        let zenith : Vec3f = Vec3f { x: GLINT_ZENITH_R, y: GLINT_ZENITH_G, z: GLINT_ZENITH_B };
+        let c : Vec3f = horizon.lerp(zenith, up);
+        var bright : f32 = self.light(
+            d,
+            self.lightDir,
+            self.knobs.lightRadius,
+            self.knobs.lightPower,
+            spread
+        );
+        for (k of 0..self.knobs.lamps) {
+            bright = bright
+                + self.light(d, self.lampDirs[k as i64], self.knobs.lampRadius, self.knobs.lampPower, spread);
+        }
+        return c.plus(Vec3f { x: GLINT_LIGHT_R, y: GLINT_LIGHT_G, z: GLINT_LIGHT_B }.scaled(bright));
+    }
+
+    /** The pixel seen from `eye` along the unit `d`, whose angle is `pixel` radians. */
+    pub fn shade(self, eye : Vec3f, d : Vec3f, pixel : f32) : GlintPixel {
+        var out : GlintPixel = GlintPixel {};
+        let tp : f32 = self.post(eye, d);
+        let tw : f32 = d.y > -0.0001 ? (1.0e30 as f32) : eye.y / -d.y;
+        if (tp > 0.0 && tp < tw) {
+            let hit : Vec3f = eye.plus(d.scaled(tp));
+            out.colour = Vec3f { x: GLINT_POST_R, y: GLINT_POST_G, z: GLINT_POST_B };
+            out.at = hit;
+            out.follows = hit;
+            return out;
+        }
+        if (d.y > -0.0001) {
+            let far : Vec3f = eye.plus(d.scaled(self.knobs.skyDistance));
+            out.colour = self.sky(d, 0.0);
+            out.at = far;
+            out.follows = far;
+            return out;
+        }
+        let t : f32 = tw;
+        let p : Vec3f = eye.plus(d.scaled(t));
+        let q : LuxFluidQuality = self.quality;
+        let fp : LuxFootprint = luxPlaneFootprint(t, pixel, 0, d, -d.y, q);
+        let s : LuxWaterSample = self.ocean.sampleFootprint(p.x, p.z, fp);
+        let micro : LuxMicrosurface = luxMicrosurfaceOf(
+            s.slopeX,
+            s.slopeZ,
+            s.lost,
+            self.ocean.meanSquareSlope(),
+            q
+        );
+        let fresnel : f32 = luxViewFresnel(micro.normal, d, q.f0);
+        out.water = true;
+        out.unresolved = micro.unresolved;
+        out.at = p;
+        out.follows = p;
+        if (self.debug == LuxWaterDebug::Echo && self.knobs.mirrorFollow != 0) {
+            // The echo colours the mirror image of the far sky: it moves as the real reflection does.
+            let r : Vec3f = luxReflectAbove(d, micro.normal, q);
+            let struck : Vec3f = p.plus(r.scaled(self.knobs.skyDistance));
+            let seen : Vec3f = Vec3f { x: struck.x, y: -struck.y, z: struck.z };
+            out.follows = p.plus(seen
+                .minus(p)
+                .scaled(smoothstep(GLINT_FOLLOW_FROM, GLINT_FOLLOW_FULL, fresnel)));
+        }
+        if (self.debug != LuxWaterDebug::Off && self.debug != LuxWaterDebug::Motion) {
+            let plan : LuxTapPlan = luxTapPlan(fp);
+            out.colour = luxWaterDebugColor(self.debug, LuxWaterDebugInput {
+                micro: micro,
+                fresnel: fresnel,
+                open: luxReflectOpen(d, micro.normal, q),
+                across: fp.across,
+                plan: plan,
+                keeps: self.ocean.cascadeKeeps(plan.fade),
+                reflect: Vec3f { x: d.x, y: -d.y, z: d.z },
+                x: p.x,
+                z: p.z,
+            });
+            return out;
+        }
+        let r : Vec3f = luxReflectAbove(d, micro.normal, q);
+        let tr : f32 = self.post(p, r);
+        let struckPost : bool = tr > 0.0;
+        var traced : Vec3f = self.sky(r, 0.0);
+        var blurred : Vec3f = self.sky(r, micro.lost * (4.0 as f32));
+        if (struckPost) {
+            // A reflection that struck the world is kept, not blurred toward the sky.
+            traced = Vec3f { x: GLINT_POST_R, y: GLINT_POST_G, z: GLINT_POST_B };
+            blurred = traced;
+        }
+        let below : Vec3f = Vec3f { x: GLINT_DEEP_R, y: GLINT_DEEP_G, z: GLINT_DEEP_B };
+        var spread : LuxMicrosurface = copy micro;
+        spread.unresolved = ludax::max(micro.unresolved, self.knobs.prefilter);
+        let mirror : Vec3f = below.lerp(
+            luxSkyBlur(traced, blurred, spread),
+            luxReflectOpen(d, micro.normal, q)
+        );
+        out.colour = luxFresnelMix(mirror, below, fresnel);
+        out.struck = struckPost;
+        if (self.knobs.mirrorFollow != 0) {
+            // The mirror image of the reflected far point: where a flat mirror would show it.
+            let struck : Vec3f = p.plus(r.scaled(struckPost ? tr : self.knobs.skyDistance));
+            let seen : Vec3f = Vec3f { x: struck.x, y: -struck.y, z: struck.z };
+            out.follows = p.plus(seen
+                .minus(p)
+                .scaled(smoothstep(GLINT_FOLLOW_FROM, GLINT_FOLLOW_FULL, fresnel)));
+        }
+        return out;
+    }
+}

@@ -1,0 +1,183 @@
+// view — one picture of the sea each frame, through the engine's temporal super-resolution.
+//
+// The computed picture is small and its samples are shifted by a different sub-pixel offset every frame; the upscaler
+// (`LuxUpscale`) rebuilds the shown picture from the history of those samples, moved by how each pixel's surface moved
+// between the two cameras. That is the stage in which a game's water blurs while the eye moves, so this demo feeds it
+// exactly as a game does: a computed picture, and a `motion` buffer with each pixel's previous place and its memory.
+
+use calx::{Trig32, Vec3f};
+use ludax::{
+    LUX_MOTION_STRIDE, LightPrepared, LumenCamera, LuxChange, LuxOcean, LuxUpscale, LuxUpscalePolicy, LuxWind,
+    lightDisplay, lightSrgbEncode8, luxMotionWrite, luxWaterWiden, luxUpscaleOffsetX, luxUpscaleOffsetY,
+    LIGHT_TONE_KNEE
+};
+
+use crate::knobs::Knobs;
+use crate::water::{GlintPixel, GlintScene};
+
+// The seed of the sea: the same waves every run.
+const VIEW_SEED : i64 = 20261127;
+
+// The luminance weights of red, green and blue.
+const VIEW_LUMA_R : f32 = 0.2126;
+const VIEW_LUMA_G : f32 = 0.7152;
+const VIEW_LUMA_B : f32 = 0.0722;
+
+// The luminance change, as a share of the pixel's luminance, at which the `change` debug view is fully red.
+const VIEW_CHANGE_FULL : f32 = 0.5;
+
+// The luminance below which a pixel is not asked for its relative change.
+const VIEW_CHANGE_FLOOR : f32 = 0.02;
+
+/** The sea, the camera and the temporal stage. */
+pub class GlintView {
+    pub knobs  : Shared<Knobs>;
+    pub scene  : GlintScene;
+    pub cam    : LumenCamera;
+    pub policy : LuxUpscalePolicy;
+    prev       : LumenCamera;
+    up         : LuxUpscale;
+    low        : f32[];
+    motion     : f32[];
+    lastLuma   : f32[];
+    index      : i32 = 0;
+    time       : f32 = 0.0;
+
+    constructor(knobs : Shared<Knobs>, policy : LuxUpscalePolicy) {
+        self.knobs = knobs;
+        self.policy = policy;
+        let wind : LuxWind = LuxWind {
+            speed: knobs.windSpeed,
+            angle: knobs.windAngle,
+            shelter: knobs.shelter,
+        };
+        self.scene = new GlintScene(knobs, wind, VIEW_SEED);
+        self.cam = new LumenCamera(0.0, knobs.eyeHeight, 0.0, 0.0, knobs.pitch, knobs.fov);
+        self.prev = new LumenCamera(0.0, knobs.eyeHeight, 0.0, 0.0, knobs.pitch, knobs.fov);
+        self.cam.aim((knobs.w as f32) / (knobs.h as f32));
+        self.prev.copyFrom(self.cam);
+        self.up = new LuxUpscale();
+        self.up.fit(knobs.ow, knobs.oh);
+        self.low = new f32[((knobs.w * knobs.h) as i64) * 3];
+        self.motion = new f32[((knobs.w * knobs.h) as i64) * (LUX_MOTION_STRIDE as i64)];
+        self.lastLuma = new f32[(knobs.ow * knobs.oh) as i64];
+    }
+
+    /** Moves the eye `side` metres to its right and `ahead` metres forward along its heading, level. */
+    pub fn move(mut self, side : f32, ahead : f32) : void {
+        let right : Vec3f = self.cam.rightward();
+        let fwd : Vec3f = self.cam.forward();
+        let flat : f32 = ludax::max(ludax::sqrt(fwd.x * fwd.x + fwd.z * fwd.z), 0.000001 as f32);
+        self.cam.x = self.cam.x + right.x * side + (fwd.x / flat) * ahead;
+        self.cam.z = self.cam.z + right.z * side + (fwd.z / flat) * ahead;
+    }
+
+    // Where a pixel's surface `p` was on the previous picture, and how its history is written (`LuxUpscale`'s `motion`):
+    // a pixel showing a reflection moves by the parallax of the image it reflects (`follows`), not by the surface's.
+    fn motionOf(mut self, i : i64, px : GlintPixel, cap : f32) : void {
+        var was : Vec3f = self.prev.project(px.at);
+        let same : bool = px.follows.x == px.at.x && px.follows.y == px.at.y && px.follows.z == px.at.z;
+        if (!same) {
+            let before : Vec3f = self.prev.project(px.follows);
+            let now : Vec3f = self.cam.project(px.follows);
+            let here : Vec3f = self.cam.project(px.at);
+            if (before.z > 0.0 && now.z > 0.0) {
+                was = Vec3f { x: here.x + (before.x - now.x), y: here.y + (before.y - now.y), z: was.z };
+            }
+        }
+        luxMotionWrite(mut self.motion, i, px.at, was, self.prev.eye(), self.cam.eye(), cap);
+    }
+
+    /** Draws one frame: `moving` is whether the eye moved since the last one (the temporal memory is shorter then). */
+    pub fn frame(mut self, moving : bool) : void {
+        self.scene.tick(self.time);
+        self.time = self.time + self.knobs.clock;
+        self.cam.aim((self.knobs.w as f32) / (self.knobs.h as f32));
+        let jx : f32 = luxUpscaleOffsetX(self.policy, self.index);
+        let jy : f32 = luxUpscaleOffsetY(self.policy, self.index);
+        let w : i32 = self.knobs.w;
+        let h : i32 = self.knobs.h;
+        var pixel : f32 = (2.0 as f32) * Trig32::tan(self.knobs.fov * (0.5 as f32)) / (h as f32);
+        // The waves are filtered wider the faster the eye moves, as the game does (`luxWaterWiden`).
+        let turn : f32 = ludax::abs(self.cam.yaw - self.prev.yaw)
+            + ludax::abs(self.cam.pitch - self.prev.pitch);
+        pixel = pixel * luxWaterWiden(self.cam.eye().minus(self.prev.eye()).length(), turn, self.knobs.widen);
+        let eye : Vec3f = self.cam.eye();
+        for (j of 0..h) {
+            for (i of 0..w) {
+                let u : f32 = ((i as f32) + (0.5 as f32) + jx) / (w as f32);
+                let v : f32 = ((j as f32) + (0.5 as f32) + jy) / (h as f32);
+                let px : GlintPixel = self.scene.shade(eye, self.cam.ray(u, v), pixel);
+                let n : i64 = (j * w + i) as i64;
+                self.low[n * 3] = px.colour.x;
+                self.low[n * 3 + 1] = px.colour.y;
+                self.low[n * 3 + 2] = px.colour.z;
+                let change : LuxChange = px.water ? LuxChange::Restless : LuxChange::Steady;
+                var cap : f32 = self.policy.cap(change, moving);
+                if (px.water) {
+                    cap = cap + (ludax::min(cap, self.knobs.capFar) - cap) * px.unresolved;
+                }
+                if (px.struck && moving) {
+                    cap = ludax::min(cap, self.knobs.capStruck);
+                }
+                if (self.knobs.history == 0) {
+                    cap = 1.0;
+                }
+                self.motionOf(n, px, cap);
+            }
+        }
+        self.up.rows(self.low, self.motion, w, h, jx, jy, 0, self.knobs.oh);
+        self.up.swap();
+        self.prev.copyFrom(self.cam);
+        self.index = self.index + 1;
+    }
+
+    /**
+     * Writes the picture the eye sees now, drawn straight at the shown size with no history and no jitter, display-encoded
+     * as `paint` does: what the temporal stage is trying to reproduce.
+     */
+    pub fn truth(mut self, mut out : i32[]) : void {
+        self.cam.aim((self.knobs.w as f32) / (self.knobs.h as f32));
+        let ow : i32 = self.knobs.ow;
+        let oh : i32 = self.knobs.oh;
+        let pixel : f32 = (2.0 as f32) * Trig32::tan(self.knobs.fov * (0.5 as f32)) / (oh as f32);
+        let eye : Vec3f = self.cam.eye();
+        for (j of 0..oh) {
+            for (i of 0..ow) {
+                let u : f32 = ((i as f32) + (0.5 as f32)) / (ow as f32);
+                let v : f32 = ((j as f32) + (0.5 as f32)) / (oh as f32);
+                let px : GlintPixel = self.scene.shade(eye, self.cam.ray(u, v), pixel);
+                let shown : Vec3f = lightDisplay(px.colour, self.knobs.exposure, LIGHT_TONE_KNEE);
+                out[((j * ow + i) as i64)] = (lightSrgbEncode8(shown.x) << 16)
+                    | (lightSrgbEncode8(shown.y) << 8)
+                    | lightSrgbEncode8(shown.z);
+            }
+        }
+    }
+
+    /** Writes the finished picture, display-encoded, into `out` (`ow` by `oh` packed 0xRRGGBB). */
+    pub fn paint(mut self, mut out : i32[]) : void {
+        let src : f32[] = self.up.latest();
+        let total : i32 = self.knobs.ow * self.knobs.oh;
+        let changeView : bool = self.knobs.debug == "change";
+        for (i of 0..total) {
+            let at : i64 = (i as i64) * 3;
+            let c : Vec3f = Vec3f { x: src[at], y: src[at + 1], z: src[at + 2] };
+            let luma : f32 = c.x * VIEW_LUMA_R + c.y * VIEW_LUMA_G + c.z * VIEW_LUMA_B;
+            var shown : Vec3f = lightDisplay(c, self.knobs.exposure, LIGHT_TONE_KNEE);
+            if (changeView) {
+                let delta : f32 = ludax::abs(luma - self.lastLuma[i as i64])
+                    / ludax::max(luma, VIEW_CHANGE_FLOOR);
+                let t : f32 = ludax::saturate(delta / VIEW_CHANGE_FULL);
+                shown = Vec3f {
+                    x: t,
+                    y: (1.0 as f32) - ludax::abs((2.0 as f32) * t - (1.0 as f32)),
+                    z: (1.0 as f32) - t,
+                };
+            }
+            self.lastLuma[i as i64] = luma;
+            out[i as i64] = (lightSrgbEncode8(shown.x) << 16) | (lightSrgbEncode8(shown.y) << 8)
+                | lightSrgbEncode8(shown.z);
+        }
+    }
+}

@@ -1,0 +1,1081 @@
+// scene — the voxel world as the renderer sees it: one flat array of block ids and the ray walker over it.
+//
+// The light engine keeps blocks in 16-cell chunks behind a hash map, which is right for editing and for
+// bakes; a camera ray wants one load per cell. So the renderer takes a flat copy at start-up and walks that
+// with the Amanatides-Woo traversal. A walk never tests the cell it starts in (the origin of a secondary ray is
+// already pushed off the surface it left), steps the axis whose boundary is nearest, and reports the face it
+// entered, which is the geometric normal.
+//
+// Clear blocks (glass, ice, and water for shadow rays) are walked through with their tint accumulated in
+// `tr`; leaves and window frames are decided per texel, so a ray passes through a hole in a leaf.
+
+use calx::{Ray3f, Vec3f};
+use ludax::{lnFloor, MaterialTable, SurfaceHit, ShapeHit, VoxelGrid, sqrt, vec3MaxComponent};
+
+use crate::world::blocks::{BLOCK_COUNT, LumenBlock, LumenKind};
+use crate::world::texture::{LumenAtlas, lumenTexelAt, lumenLeafHole, lumenGlassFrame};
+
+// A boundary time no ray can reach, for the axes a ray never crosses.
+const SCENE_NEVER : f32 = 1000000000.0;
+
+// A direction component below this is parallel enough that its axis never steps.
+const SCENE_PARALLEL : f32 = 0.0000001;
+
+// The walker's guard against a malformed ray that would otherwise loop forever.
+const SCENE_STEP_GUARD : i32 = 4000;
+
+// Below this transmittance a shadow ray is blocked: the remaining light could not show.
+const SCENE_TR_MIN : f32 = 0.01;
+
+/**
+ * Holes in leaves and the frames of glass are texel-sized detail. Past this distance a texel is smaller than a
+ * pixel and whether a ray lands in a hole is a coin toss that changes with every sub-pixel jitter. A shadow ray
+ * has no pixel to average over, so past it a shadow ray takes the mean transmittance of the detail instead
+ * (below). A seen ray keeps resolving the texels at every distance: its frames accumulate, which averages the
+ * coin toss, and a canopy or a window that stopped being hit past the detail distance would vanish.
+ */
+pub const SCENE_DETAIL : f32 = 26.0;
+
+// The mean of the texel detail past `SCENE_DETAIL`: a pane's wooden frame covers 43.75 per cent of its texels
+// and a canopy's holes are 32 per cent of theirs, so a shadow ray through a pane or a leaf there transmits
+// exactly that complement. Near texels and the far mean then agree, and a shadow does not pop at the distance.
+const SCENE_FRAME_PASS : f32 = 0.5625;
+const SCENE_LEAF_PASS : f32 = 0.68;
+
+// How many block ids a byte can name: the size of the tracing table, so a `u8` index never leaves it.
+const SCENE_IDS : i32 = 256;
+
+// The ray walker steps over bricks of 8 x 8 x 8 cells that hold only air in one move.
+const SCENE_BRICK : i32 = 8;
+const SCENE_BRICK_SHIFT : i32 = 3;
+
+// The wide columns: 32 x 32 cells (four bricks a side), crossed in one move by a ray above all they hold.
+const SCENE_WIDE_SHIFT : i32 = 5;
+
+// A ceiling above every cell of any world: what `ceilingOf` answers outside the world.
+const SCENE_NO_CEILING : i32 = 1000000;
+
+/** What a walk keeps of its ray: the origin, the direction, the time to cross a cell per axis, the step signs. */
+struct SceneRay {
+    pub(file) ox    : f32 = 0.0;
+    pub(file) oy    : f32 = 0.0;
+    pub(file) oz    : f32 = 0.0;
+    pub(file) dx    : f32 = 0.0;
+    pub(file) dy    : f32 = 0.0;
+    pub(file) dz    : f32 = 0.0;
+    pub(file) tdx   : f32 = 0.0;
+    pub(file) tdy   : f32 = 0.0;
+    pub(file) tdz   : f32 = 0.0;
+    pub(file) stepX : i32 = 1;
+    pub(file) stepZ : i32 = 1;
+
+    // When the ray leaves the span of `width` cells starting at `low` along x; never if it does not move along x.
+    pub(file) fn leaveX(self, low : i32, width : i32) : f32 {
+        return sceneLeave(low, width, self.ox, self.dx, self.tdx);
+    }
+
+    // The same along z.
+    pub(file) fn leaveZ(self, low : i32, width : i32) : f32 {
+        return sceneLeave(low, width, self.oz, self.dz, self.tdz);
+    }
+
+    // When the ray leaves, sideways, the column `1 << shift` cells wide holding column (cx, cz).
+    pub(file) fn leaveColumn(self, cx : i32, cz : i32, shift : i32) : f32 {
+        let ex : f32 = self.leaveX((cx >> shift) << shift, 1 << shift);
+        let ez : f32 = self.leaveZ((cz >> shift) << shift, 1 << shift);
+        return ex < ez ? ex : ez;
+    }
+
+    // When the ray reaches the next boundary of cell column `c` along x, counted from its origin.
+    pub(file) fn nextX(self, c : i32) : f32 {
+        return sceneNext(c, self.ox, self.dx, self.tdx);
+    }
+
+    // The same along y.
+    pub(file) fn nextY(self, c : i32) : f32 {
+        return sceneNext(c, self.oy, self.dy, self.tdy);
+    }
+
+    // The same along z.
+    pub(file) fn nextZ(self, c : i32) : f32 {
+        return sceneNext(c, self.oz, self.dz, self.tdz);
+    }
+}
+
+/** A move over a column of bricks: whether it is possible, when it ends, the cell it enters and the face it crosses. */
+struct SceneJump {
+    pub(file) t      : f32 = 0.0;
+    pub(file) cx     : i32 = 0;
+    pub(file) cy     : i32 = 0;
+    pub(file) cz     : i32 = 0;
+    pub(file) alongX : bool = false;
+}
+
+/** The flat world. */
+pub class LumenScene {
+    /** Width of the world in cells. */
+    pub sx : i32;
+
+    /** Height of the world in cells. */
+    pub sy : i32;
+
+    /** Depth of the world in cells. */
+    pub sz : i32;
+
+    /** The material and tracing table every block id is read through. */
+    pub pal : MaterialTable;
+
+    /** The boxes of the blocks that do not fill their cell. */
+    pub shapes : ShapeBank;
+
+    /** The tabulated textures, shared by every face. */
+    pub atlas : LumenAtlas;
+
+    // One byte a cell: the block ids are unsigned bytes (255 of them before the schema must grow), and the
+    // flat world is the renderer's largest array — a word a cell would quadruple it for nothing.
+    blocks : u8[];
+
+    // The tracing word of each block id: the kind in the low byte, the obstacle class above it. The walkers
+    // read one word per block instead of walking two palette tables through two calls. The table spans all
+    // `SCENE_IDS` byte ids, so the u8 index needs no bounds check for LLVM to prove it: every check left in the walk
+    // loop is one the optimiser cannot see past.
+    pack   : i32[];
+    bricks : i8[];
+
+    // One byte a column: one more than the height of its highest non-air cell, 0 for an empty column. A cell at or
+    // above it is air, which the walkers learn from this 100 KB map (it stays in the second-level cache) instead of
+    // from the 9.8 MB flat world, where nearly every step through open air was a cache miss. The test only skips a
+    // load that would have answered air, so a walk visits the same cells and computes the same times as before.
+    tops : u8[];
+
+    // One byte per column of bricks (8 x 8 columns): the highest `tops` of its columns. A ray in a cell at or above
+    // it, which stays at or above it until it leaves the column of bricks, meets nothing there and crosses it in one
+    // move: over the bay a ray skims the water through bricks the water makes non-empty, and walked them a cell at
+    // a time (94 cells for the mirror ray of a water pixel).
+    ceil : u8[];
+
+    // The same one level up: the highest `tops` of each column of 32 x 32 cells. Over open water a ray crosses the
+    // bay four times faster in these than in the columns of bricks.
+    ceilWide : u8[];
+    nwx      : i32;
+    nbx      : i32;
+    nby      : i32;
+    nbz      : i32;
+
+    /** A copy of the `sx * sy * sz` cells of `grid` from the origin up. */
+    constructor(grid : Shared<VoxelGrid>, sx : i32, sy : i32, sz : i32, own pal : MaterialTable) {
+        self.sx = sx;
+        self.sy = sy;
+        self.sz = sz;
+        self.pal = pal;
+        self.shapes = lumenShapes();
+        self.pack = new i32[SCENE_IDS as i64];
+        for (id of 0..BLOCK_COUNT) {
+            self.pack[id as i64] = (self.pal.classOf(id) << 8) | self.pal.kindOf(id);
+        }
+        // An id past the block list walks like air: no kind, no class.
+        for (id of BLOCK_COUNT..SCENE_IDS) {
+            self.pack[id as i64] = 0;
+        }
+        self.atlas = new LumenAtlas(self.pal);
+        self.blocks = new u8[(sx as i64) * sy * sz];
+        self.nbx = (sx + SCENE_BRICK - 1) / SCENE_BRICK;
+        self.nby = (sy + SCENE_BRICK - 1) / SCENE_BRICK;
+        self.nbz = (sz + SCENE_BRICK - 1) / SCENE_BRICK;
+        self.bricks = new i8[(self.nbx as i64) * self.nby * self.nbz];
+        for (i of 0..((self.nbx as i64) * self.nby * self.nbz)) {
+            self.bricks[i] = 0;
+        }
+        self.ceil = new u8[(self.nbx as i64) * self.nbz];
+        self.nwx = (sx + (1 << SCENE_WIDE_SHIFT) - 1) >> SCENE_WIDE_SHIFT;
+        let nwz : i32 = (sz + (1 << SCENE_WIDE_SHIFT) - 1) >> SCENE_WIDE_SHIFT;
+        self.ceilWide = new u8[(self.nwx as i64) * nwz];
+        for (i of 0..((self.nwx as i64) * nwz)) {
+            self.ceilWide[i] = 0;
+        }
+        self.tops = new u8[(sx as i64) * sz];
+        for (i of 0..((sx as i64) * sz)) {
+            self.tops[i] = 0;
+        }
+        for (y of 0..sy) {
+            for (z of 0..sz) {
+                for (x of 0..sx) {
+                    let b : i32 = grid.blockAt(x, y, z);
+                    self.blocks[self.index(x, y, z)] = b as u8;
+                    if (b != 0) {
+                        self.bricks[self.brickOf(x, y, z)] = 1;
+                        self.tops[(z as i64) * (sx as i64) + (x as i64)] = (y + 1) as u8;
+                    }
+                }
+            }
+        }
+        for (i of 0..((self.nbx as i64) * self.nbz)) {
+            self.ceil[i] = 0;
+        }
+        // Each ceiling is the highest top of the columns it covers, the narrow one over 8 x 8, the wide one 32 x 32.
+        for (z of 0..sz) {
+            for (x of 0..sx) {
+                let top : u8 = self.tops[(z as i64) * (sx as i64) + (x as i64)];
+                let narrow : i64 = ((z >> SCENE_BRICK_SHIFT) as i64) * (self.nbx as i64)
+                    + ((x >> SCENE_BRICK_SHIFT) as i64);
+                let wide : i64 = ((z >> SCENE_WIDE_SHIFT) as i64) * (self.nwx as i64)
+                    + ((x >> SCENE_WIDE_SHIFT) as i64);
+                if (top > self.ceil[narrow]) {
+                    self.ceil[narrow] = top;
+                }
+                if (top > self.ceilWide[wide]) {
+                    self.ceilWide[wide] = top;
+                }
+            }
+        }
+    }
+
+    // The brick holding cell (x, y, z): a cube of SCENE_BRICK cells a side, marked when any cell in it is not air.
+    fn brickOf(self, x : i32, y : i32, z : i32) : i64 {
+        return ((y >> SCENE_BRICK_SHIFT) as i64 * self.nbz + (z >> SCENE_BRICK_SHIFT) as i64) * self.nbx
+            + (x >> SCENE_BRICK_SHIFT) as i64;
+    }
+
+    /** Bytes the scene holds: its cells, the column tops and ceilings, the brick marks and the texture atlas. */
+    pub fn bytes(self) : i64 {
+        return self.blocks.length + self.tops.length + self.ceil.length + self.ceilWide.length
+            + self.bricks.length
+            + self.pack.length * 4
+            + self.atlas.bytes();
+    }
+
+    /** The flat index of cell (x, y, z); callers keep it in bounds. */
+    pub fn index(self, x : i32, y : i32, z : i32) : i64 {
+        return (x as i64) + (self.sx as i64) * ((z as i64) + (self.sz as i64) * (y as i64));
+    }
+
+    /** True when the cell lies inside the world. */
+    pub fn inside(self, x : i32, y : i32, z : i32) : bool {
+        return x >= 0 && x < self.sx && y >= 0 && y < self.sy && z >= 0 && z < self.sz;
+    }
+
+    /** The block at a cell; air outside the world. */
+    pub fn at(self, x : i32, y : i32, z : i32) : i32 {
+        if (!self.inside(x, y, z)) {
+            return 0;
+        }
+        return self.blocks[self.index(x, y, z)] as i32;
+    }
+
+    /** True for a block light does not pass: not air, not water, not glass. */
+    pub fn isSolid(self, x : i32, y : i32, z : i32) : bool {
+        let b : i32 = self.at(x, y, z);
+        if (b == 0) {
+            return false;
+        }
+        let k : LumenKind = LumenKind::fromCode(self.pal.kindOf(b));
+        return k != LumenKind::Water && k != LumenKind::Glass;
+    }
+
+    /** The longest straight line the world can hold: the reach a ray walker inside it needs. */
+    pub fn diagonal(self) : f32 {
+        return sqrt((self.sx * self.sx + self.sy * self.sy + self.sz * self.sz) as f32);
+    }
+
+    /** The height of the highest non-air cell in column (x, z), or -1 for an empty column. */
+    pub fn columnTop(self, x : i32, z : i32) : i32 {
+        var y : i32 = self.sy - 1;
+        while (y >= 0) {
+            if (self.blocks[self.index(x, y, z)] != 0) {
+                return y;
+            }
+            y = y - 1;
+        }
+        return -1;
+    }
+
+    /**
+     * Walks `ray` for at most `tmax`. `shadow` rays pass through water as well as glass, collecting its tint;
+     * other rays stop at water. A block whose obstacle class is in the `pass` mask is not there at all for this
+     * ray.
+     */
+    pub fn trace(self, ray : Ray3f, tmax : f32, shadow : bool, pass : i32) : SurfaceHit {
+        let ox : f32 = ray.origin.x;
+        let oy : f32 = ray.origin.y;
+        let oz : f32 = ray.origin.z;
+        let dx : f32 = ray.direction.x;
+        let dy : f32 = ray.direction.y;
+        let dz : f32 = ray.direction.z;
+        var r : SurfaceHit = SurfaceHit {};
+        var cx : i32 = lnFloor(ox);
+        var cy : i32 = lnFloor(oy);
+        var cz : i32 = lnFloor(oz);
+        if (!self.inside(cx, cy, cz)) {
+            return r;
+        }
+        var stepX : i32 = 1;
+        var stepY : i32 = 1;
+        var stepZ : i32 = 1;
+        var tdx : f32 = SCENE_NEVER;
+        var tdy : f32 = SCENE_NEVER;
+        var tdz : f32 = SCENE_NEVER;
+        var tmx : f32 = SCENE_NEVER;
+        var tmy : f32 = SCENE_NEVER;
+        var tmz : f32 = SCENE_NEVER;
+        if (dx > SCENE_PARALLEL) {
+            tdx = (1.0 as f32) / dx;
+            tmx = ((cx + 1) as f32 - ox) * tdx;
+        } else if (dx < -SCENE_PARALLEL) {
+            stepX = -1;
+            tdx = (-1.0 as f32) / dx;
+            tmx = (ox - cx as f32) * tdx;
+        }
+        if (dy > SCENE_PARALLEL) {
+            tdy = (1.0 as f32) / dy;
+            tmy = ((cy + 1) as f32 - oy) * tdy;
+        } else if (dy < -SCENE_PARALLEL) {
+            stepY = -1;
+            tdy = (-1.0 as f32) / dy;
+            tmy = (oy - cy as f32) * tdy;
+        }
+        if (dz > SCENE_PARALLEL) {
+            tdz = (1.0 as f32) / dz;
+            tmz = ((cz + 1) as f32 - oz) * tdz;
+        } else if (dz < -SCENE_PARALLEL) {
+            stepZ = -1;
+            tdz = (-1.0 as f32) / dz;
+            tmz = (oz - cz as f32) * tdz;
+        }
+        let walk : SceneRay = SceneRay {
+            ox: ox,
+            oy: oy,
+            oz: oz,
+            dx: dx,
+            dy: dy,
+            dz: dz,
+            tdx: tdx,
+            tdy: tdy,
+            tdz: tdz,
+            stepX: stepX,
+            stepZ: stepZ,
+        };
+        let strideX : i64 = stepX as i64;
+        let strideY : i64 = (stepY as i64) * (self.sx as i64) * (self.sz as i64);
+        let strideZ : i64 = (stepZ as i64) * (self.sx as i64);
+        // The brick of the current cell, carried across steps: only the axis the walk just stepped can have
+        // crossed a brick boundary, so the walk re-derives the brick there and not at every cell.
+        var bx : i32 = cx >> SCENE_BRICK_SHIFT;
+        var by : i32 = cy >> SCENE_BRICK_SHIFT;
+        var bz : i32 = cz >> SCENE_BRICK_SHIFT;
+        var brick : i64 = self.brickOf(cx, cy, cz);
+        var at : i64 = self.index(cx, cy, cz);
+        var nx : i32 = 0;
+        var ny : i32 = 0;
+        var nz : i32 = 0;
+        var t : f32 = 0.0;
+        var tr : Vec3f = Vec3f { x: 1.0, y: 1.0, z: 1.0 };
+        var guard : i32 = 0;
+        while (guard < SCENE_STEP_GUARD) {
+            guard = guard + 1;
+            // The narrow ceiling test is inline and cheap; the jump is worked out only above it.
+            var shift : i32 = 0;
+            if (cy >= self.ceilingOf(cx, cz, SCENE_BRICK_SHIFT)) {
+                shift = self.jumpShift(walk, cx, cy, cz, t);
+            }
+            if (shift > 0) {
+                let jump : SceneJump = self.columnJump(walk, cx, cz, shift);
+                // Above everything this column of bricks holds until the ray leaves it sideways: one move, then
+                // the walk is rebuilt in the cell beyond, whose block is tested below like any cell entered.
+                t = jump.t;
+                cx = jump.cx;
+                cy = jump.cy;
+                cz = jump.cz;
+                nx = jump.alongX ? -stepX : 0;
+                ny = 0;
+                nz = jump.alongX ? 0 : -stepZ;
+                if (t > tmax || !self.inside(cx, cy, cz)) {
+                    break;
+                }
+                bx = cx >> SCENE_BRICK_SHIFT;
+                by = cy >> SCENE_BRICK_SHIFT;
+                bz = cz >> SCENE_BRICK_SHIFT;
+                brick = self.brickOf(cx, cy, cz);
+                at = self.index(cx, cy, cz);
+                tmx = walk.nextX(cx);
+                tmy = walk.nextY(cy);
+                tmz = walk.nextZ(cz);
+            } else if (self.bricks[brick] == 0) {
+                // The brick is all air: leave it in one move, by the face the ray reaches first.
+                let lx : i32 = (cx >> SCENE_BRICK_SHIFT) << SCENE_BRICK_SHIFT;
+                let ly : i32 = (cy >> SCENE_BRICK_SHIFT) << SCENE_BRICK_SHIFT;
+                let lz : i32 = (cz >> SCENE_BRICK_SHIFT) << SCENE_BRICK_SHIFT;
+                var ex : f32 = SCENE_NEVER;
+                var ey : f32 = SCENE_NEVER;
+                var ez : f32 = SCENE_NEVER;
+                if (stepX > 0 && dx > SCENE_PARALLEL) {
+                    ex = ((lx + SCENE_BRICK) as f32 - ox) * tdx;
+                } else if (dx < -SCENE_PARALLEL) {
+                    ex = (ox - lx as f32) * tdx;
+                }
+                if (stepY > 0 && dy > SCENE_PARALLEL) {
+                    ey = ((ly + SCENE_BRICK) as f32 - oy) * tdy;
+                } else if (dy < -SCENE_PARALLEL) {
+                    ey = (oy - ly as f32) * tdy;
+                }
+                if (stepZ > 0 && dz > SCENE_PARALLEL) {
+                    ez = ((lz + SCENE_BRICK) as f32 - oz) * tdz;
+                } else if (dz < -SCENE_PARALLEL) {
+                    ez = (oz - lz as f32) * tdz;
+                }
+                nx = 0;
+                ny = 0;
+                nz = 0;
+                if (ex <= ey && ex <= ez) {
+                    t = ex;
+                    nx = -stepX;
+                } else if (ey <= ez) {
+                    t = ey;
+                    ny = -stepY;
+                } else {
+                    t = ez;
+                    nz = -stepZ;
+                }
+                if (t > tmax) {
+                    break;
+                }
+                // The cell the ray enters: the far side of the face it left by, the floor of its position on
+                // the other two axes. Then the walker's state is rebuilt from that cell.
+                if (nx != 0) {
+                    if (stepX > 0) {
+                        cx = lx + SCENE_BRICK;
+                    } else {
+                        cx = lx - 1;
+                    }
+                } else {
+                    cx = lnFloor(ox + dx * t);
+                }
+                if (ny != 0) {
+                    if (stepY > 0) {
+                        cy = ly + SCENE_BRICK;
+                    } else {
+                        cy = ly - 1;
+                    }
+                } else {
+                    cy = lnFloor(oy + dy * t);
+                }
+                if (nz != 0) {
+                    if (stepZ > 0) {
+                        cz = lz + SCENE_BRICK;
+                    } else {
+                        cz = lz - 1;
+                    }
+                } else {
+                    cz = lnFloor(oz + dz * t);
+                }
+                if (!self.inside(cx, cy, cz)) {
+                    break;
+                }
+                bx = cx >> SCENE_BRICK_SHIFT;
+                by = cy >> SCENE_BRICK_SHIFT;
+                bz = cz >> SCENE_BRICK_SHIFT;
+                brick = self.brickOf(cx, cy, cz);
+                at = self.index(cx, cy, cz);
+                if (dx > SCENE_PARALLEL) {
+                    tmx = ((cx + 1) as f32 - ox) * tdx;
+                } else if (dx < -SCENE_PARALLEL) {
+                    tmx = (ox - cx as f32) * tdx;
+                }
+                if (dy > SCENE_PARALLEL) {
+                    tmy = ((cy + 1) as f32 - oy) * tdy;
+                } else if (dy < -SCENE_PARALLEL) {
+                    tmy = (oy - cy as f32) * tdy;
+                }
+                if (dz > SCENE_PARALLEL) {
+                    tmz = ((cz + 1) as f32 - oz) * tdz;
+                } else if (dz < -SCENE_PARALLEL) {
+                    tmz = (oz - cz as f32) * tdz;
+                }
+            } else {
+                if (tmx < tmy && tmx < tmz) {
+                    cx = cx + stepX;
+                    at = at + strideX;
+                    t = tmx;
+                    tmx = tmx + tdx;
+                    nx = -stepX;
+                    ny = 0;
+                    nz = 0;
+                    let nbx : i32 = cx >> SCENE_BRICK_SHIFT;
+                    if (nbx != bx) {
+                        bx = nbx;
+                        brick = self.brickOf(cx, cy, cz);
+                    }
+                } else if (tmy < tmz) {
+                    cy = cy + stepY;
+                    at = at + strideY;
+                    t = tmy;
+                    tmy = tmy + tdy;
+                    nx = 0;
+                    ny = -stepY;
+                    nz = 0;
+                    let nby : i32 = cy >> SCENE_BRICK_SHIFT;
+                    if (nby != by) {
+                        by = nby;
+                        brick = self.brickOf(cx, cy, cz);
+                    }
+                } else {
+                    cz = cz + stepZ;
+                    at = at + strideZ;
+                    t = tmz;
+                    tmz = tmz + tdz;
+                    nx = 0;
+                    ny = 0;
+                    nz = -stepZ;
+                    let nbz : i32 = cz >> SCENE_BRICK_SHIFT;
+                    if (nbz != bz) {
+                        bz = nbz;
+                        brick = self.brickOf(cx, cy, cz);
+                    }
+                }
+                if (t > tmax || !self.inside(cx, cy, cz)) {
+                    break;
+                }
+            }
+            if (cy >= self.tops[(cz as i64) * (self.sx as i64) + (cx as i64)] as i32) {
+                continue;
+            }
+            let b : i32 = self.blocks[at] as i32;
+            if (b == 0) {
+                continue;
+            }
+            let pack : i32 = self.pack[b as i64];
+            if (pass != 0 && (pass & (pack >>> 8)) != 0) {
+                continue;
+            }
+            let kind : LumenKind = LumenKind::fromCode(pack & 255);
+            var face : i32 = 2;
+            if (nx > 0) {
+                face = 0;
+            } else if (nx < 0) {
+                face = 1;
+            } else if (ny > 0) {
+                face = 2;
+            } else if (ny < 0) {
+                face = 3;
+            } else if (nz > 0) {
+                face = 4;
+            } else {
+                face = 5;
+            }
+            var texel : i32 = 0;
+            if (kind == LumenKind::Cutout || kind == LumenKind::Glass) {
+                let fx : f32 = scUnit(ox + dx * t - cx as f32);
+                let fy : f32 = scUnit(oy + dy * t - cy as f32);
+                let fz : f32 = scUnit(oz + dz * t - cz as f32);
+                texel = lumenTexelAt(face, fx, fy, fz);
+            }
+            if (kind == LumenKind::Cutout) {
+                if (shadow && t >= SCENE_DETAIL) {
+                    // Far canopy seen by a shadow ray: the holes averaged into one transmittance.
+                    tr = tr.times(Vec3f::splat(SCENE_LEAF_PASS));
+                    continue;
+                }
+                // A seen ray resolves the texel at every distance: the jitter and the frames that follow average
+                // the holes, so the canopy thins smoothly instead of switching at a distance.
+                if (lumenLeafHole(texel)) {
+                    continue;
+                }
+            }
+            if (kind == LumenKind::Glass) {
+                if (b == LumenBlock::Ice.id()) {
+                    tr = tr.times(self.pal.passOf(b));
+                    continue;
+                }
+                if (shadow && t >= SCENE_DETAIL) {
+                    tr = tr.times(self.pal.passOf(b)).times(Vec3f::splat(SCENE_FRAME_PASS));
+                    continue;
+                }
+                // Likewise the frame of a pane is resolved at every distance, so a window never loses it.
+                if (!lumenGlassFrame(texel)) {
+                    tr = tr.times(self.pal.passOf(b));
+                    continue;
+                }
+            }
+            if (kind == LumenKind::Shape) {
+                // A few boxes in the cell: the ray stops at the nearest face it meets, or goes on past them.
+                let part : ShapeHit = self.shapes.intersect(
+                    b,
+                    cx,
+                    cy,
+                    cz,
+                    Vec3f { x: ox, y: oy, z: oz },
+                    Vec3f { x: dx, y: dy, z: dz },
+                    t
+                );
+                if (!part.hit || part.t > tmax) {
+                    continue;
+                }
+                r.hit = true;
+                r.t = part.t;
+                r.x = cx;
+                r.y = cy;
+                r.z = cz;
+                r.nx = part.nx;
+                r.ny = part.ny;
+                r.nz = part.nz;
+                r.face = scFaceOf(part.nx, part.ny, part.nz);
+                r.block = b;
+                r.texel = texel;
+                r.tr = tr;
+                r.steps = guard;
+                return r;
+            }
+            if (kind == LumenKind::Water && shadow) {
+                tr = tr.times(self.pal.passOf(b));
+                if (vec3MaxComponent(tr) < SCENE_TR_MIN) {
+                    r.hit = true;
+                    r.t = t;
+                    r.steps = guard;
+                    return r;
+                }
+                continue;
+            }
+            r.hit = true;
+            r.t = t;
+            r.x = cx;
+            r.y = cy;
+            r.z = cz;
+            r.nx = nx;
+            r.ny = ny;
+            r.nz = nz;
+            r.face = face;
+            r.block = b;
+            r.texel = texel;
+            r.tr = tr;
+            r.steps = guard;
+            return r;
+        }
+        r.tr = tr;
+        r.steps = guard;
+        return r;
+    }
+
+    // The ceiling of the column `1 << shift` cells wide holding column (cx, cz): the highest `tops` in it. A column
+    // outside the world has a ceiling no cell reaches, so no jump starts there; the walk's `inside` test ends the ray.
+    fn ceilingOf(self, cx : i32, cz : i32, shift : i32) : i32 {
+        if (cx < 0 || cz < 0 || cx >= self.sx || cz >= self.sz) {
+            return SCENE_NO_CEILING;
+        }
+        if (shift == SCENE_WIDE_SHIFT) {
+            return self.ceilWide[((cz >> shift) as i64) * (self.nwx as i64) + ((cx >> shift) as i64)] as i32;
+        }
+        return self.ceil[((cz >> shift) as i64) * (self.nbx as i64) + ((cx >> shift) as i64)] as i32;
+    }
+
+    // How wide a column a ray at time `t` in cell (cx, cy, cz) can cross in one move, as a shift: the wide column
+    // when it can, else the column of bricks, else 0. The caller has checked the cell is above the narrow ceiling.
+    fn jumpShift(self, walk : SceneRay, cx : i32, cy : i32, cz : i32, t : f32) : i32 {
+        if (cy >= self.ceilingOf(cx, cz, SCENE_WIDE_SHIFT)
+            && self.canJump(walk, cx, cz, t, SCENE_WIDE_SHIFT)) {
+            return SCENE_WIDE_SHIFT;
+        }
+        if (self.canJump(walk, cx, cz, t, SCENE_BRICK_SHIFT)) {
+            return SCENE_BRICK_SHIFT;
+        }
+        return 0;
+    }
+
+    // True when a ray at time `t` in a cell at or above the ceiling of its column (the caller has checked) is still
+    // at or above it where it leaves the column sideways: going up it only moves away, going down it is lowest at
+    // the exit. Then nothing in the column can stop it (handbook 3.13 §3.3).
+    fn canJump(self, walk : SceneRay, cx : i32, cz : i32, t : f32, shift : i32) : bool {
+        let exit : f32 = walk.leaveColumn(cx, cz, shift);
+        if (exit <= t) {
+            return false;
+        }
+        return walk.dy >= 0.0 || walk.oy + walk.dy * exit >= self.ceilingOf(cx, cz, shift) as f32;
+    }
+
+    // The move over the column `1 << shift` cells wide holding column (cx, cz): when it ends, and the cell beyond,
+    // across the face the ray leaves by and at the floor of its position on the two other axes.
+    fn columnJump(self, walk : SceneRay, cx : i32, cz : i32, shift : i32) : SceneJump {
+        let width : i32 = 1 << shift;
+        let lx : i32 = (cx >> shift) << shift;
+        let lz : i32 = (cz >> shift) << shift;
+        let ex : f32 = walk.leaveX(lx, width);
+        let ez : f32 = walk.leaveZ(lz, width);
+        let alongX : bool = ex <= ez;
+        let exit : f32 = alongX ? ex : ez;
+
+        var jx : i32 = lnFloor(walk.ox + walk.dx * exit);
+        var jz : i32 = lnFloor(walk.oz + walk.dz * exit);
+        if (alongX) {
+            jx = walk.stepX > 0 ? lx + width : lx - 1;
+        } else {
+            jz = walk.stepZ > 0 ? lz + width : lz - 1;
+        }
+        let jy : i32 = lnFloor(walk.oy + walk.dy * exit);
+        return SceneJump { t: exit, cx: jx, cy: jy, cz: jz, alongX: alongX };
+    }
+
+    /**
+     * How much of a light of `pass` reaches along `ray`, as a per-channel transmittance: 1 is clear, 0 is
+     * blocked. The same walk and rules as `trace` (leaf holes, glass frames, the water tint), without the
+     * description of what was struck, which a shadow ray does not need.
+     */
+    pub fn visibility(self, ray : Ray3f, tmax : f32, pass : i32) : Vec3f {
+        let ox : f32 = ray.origin.x;
+        let oy : f32 = ray.origin.y;
+        let oz : f32 = ray.origin.z;
+        let dx : f32 = ray.direction.x;
+        let dy : f32 = ray.direction.y;
+        let dz : f32 = ray.direction.z;
+        var cx : i32 = lnFloor(ox);
+        var cy : i32 = lnFloor(oy);
+        var cz : i32 = lnFloor(oz);
+        var tr : Vec3f = Vec3f { x: 1.0, y: 1.0, z: 1.0 };
+        if (!self.inside(cx, cy, cz)) {
+            return tr;
+        }
+        var stepX : i32 = 1;
+        var stepY : i32 = 1;
+        var stepZ : i32 = 1;
+        var tdx : f32 = SCENE_NEVER;
+        var tdy : f32 = SCENE_NEVER;
+        var tdz : f32 = SCENE_NEVER;
+        var tmx : f32 = SCENE_NEVER;
+        var tmy : f32 = SCENE_NEVER;
+        var tmz : f32 = SCENE_NEVER;
+        if (dx > SCENE_PARALLEL) {
+            tdx = (1.0 as f32) / dx;
+            tmx = ((cx + 1) as f32 - ox) * tdx;
+        } else if (dx < -SCENE_PARALLEL) {
+            stepX = -1;
+            tdx = (-1.0 as f32) / dx;
+            tmx = (ox - cx as f32) * tdx;
+        }
+        if (dy > SCENE_PARALLEL) {
+            tdy = (1.0 as f32) / dy;
+            tmy = ((cy + 1) as f32 - oy) * tdy;
+        } else if (dy < -SCENE_PARALLEL) {
+            stepY = -1;
+            tdy = (-1.0 as f32) / dy;
+            tmy = (oy - cy as f32) * tdy;
+        }
+        if (dz > SCENE_PARALLEL) {
+            tdz = (1.0 as f32) / dz;
+            tmz = ((cz + 1) as f32 - oz) * tdz;
+        } else if (dz < -SCENE_PARALLEL) {
+            stepZ = -1;
+            tdz = (-1.0 as f32) / dz;
+            tmz = (oz - cz as f32) * tdz;
+        }
+        let walk : SceneRay = SceneRay {
+            ox: ox,
+            oy: oy,
+            oz: oz,
+            dx: dx,
+            dy: dy,
+            dz: dz,
+            tdx: tdx,
+            tdy: tdy,
+            tdz: tdz,
+            stepX: stepX,
+            stepZ: stepZ,
+        };
+        let strideX : i64 = stepX as i64;
+        let strideY : i64 = (stepY as i64) * (self.sx as i64) * (self.sz as i64);
+        let strideZ : i64 = (stepZ as i64) * (self.sx as i64);
+        var bx : i32 = cx >> SCENE_BRICK_SHIFT;
+        var by : i32 = cy >> SCENE_BRICK_SHIFT;
+        var bz : i32 = cz >> SCENE_BRICK_SHIFT;
+        var brick : i64 = self.brickOf(cx, cy, cz);
+        var at : i64 = self.index(cx, cy, cz);
+        var axis : i32 = 0;
+        var t : f32 = 0.0;
+        var guard : i32 = 0;
+        while (guard < SCENE_STEP_GUARD) {
+            guard = guard + 1;
+            // The narrow ceiling test is inline and cheap; the jump is worked out only above it.
+            var shift : i32 = 0;
+            if (cy >= self.ceilingOf(cx, cz, SCENE_BRICK_SHIFT)) {
+                shift = self.jumpShift(walk, cx, cy, cz, t);
+            }
+            if (shift > 0) {
+                let jump : SceneJump = self.columnJump(walk, cx, cz, shift);
+                // Above the column of bricks until the ray leaves it sideways: one move, as in `trace`.
+                t = jump.t;
+                cx = jump.cx;
+                cy = jump.cy;
+                cz = jump.cz;
+                axis = jump.alongX ? 0 : 2;
+                if (t > tmax || !self.inside(cx, cy, cz)) {
+                    break;
+                }
+                bx = cx >> SCENE_BRICK_SHIFT;
+                by = cy >> SCENE_BRICK_SHIFT;
+                bz = cz >> SCENE_BRICK_SHIFT;
+                brick = self.brickOf(cx, cy, cz);
+                at = self.index(cx, cy, cz);
+                tmx = walk.nextX(cx);
+                tmy = walk.nextY(cy);
+                tmz = walk.nextZ(cz);
+            } else if (self.bricks[brick] == 0) {
+                let lx : i32 = (cx >> SCENE_BRICK_SHIFT) << SCENE_BRICK_SHIFT;
+                let ly : i32 = (cy >> SCENE_BRICK_SHIFT) << SCENE_BRICK_SHIFT;
+                let lz : i32 = (cz >> SCENE_BRICK_SHIFT) << SCENE_BRICK_SHIFT;
+                var ex : f32 = SCENE_NEVER;
+                var ey : f32 = SCENE_NEVER;
+                var ez : f32 = SCENE_NEVER;
+                if (stepX > 0 && dx > SCENE_PARALLEL) {
+                    ex = ((lx + SCENE_BRICK) as f32 - ox) * tdx;
+                } else if (dx < -SCENE_PARALLEL) {
+                    ex = (ox - lx as f32) * tdx;
+                }
+                if (stepY > 0 && dy > SCENE_PARALLEL) {
+                    ey = ((ly + SCENE_BRICK) as f32 - oy) * tdy;
+                } else if (dy < -SCENE_PARALLEL) {
+                    ey = (oy - ly as f32) * tdy;
+                }
+                if (stepZ > 0 && dz > SCENE_PARALLEL) {
+                    ez = ((lz + SCENE_BRICK) as f32 - oz) * tdz;
+                } else if (dz < -SCENE_PARALLEL) {
+                    ez = (oz - lz as f32) * tdz;
+                }
+                if (ex <= ey && ex <= ez) {
+                    t = ex;
+                    axis = 0;
+                } else if (ey <= ez) {
+                    t = ey;
+                    axis = 1;
+                } else {
+                    t = ez;
+                    axis = 2;
+                }
+                if (t > tmax) {
+                    break;
+                }
+                if (axis == 0) {
+                    if (stepX > 0) {
+                        cx = lx + SCENE_BRICK;
+                    } else {
+                        cx = lx - 1;
+                    }
+                } else {
+                    cx = lnFloor(ox + dx * t);
+                }
+                if (axis == 1) {
+                    if (stepY > 0) {
+                        cy = ly + SCENE_BRICK;
+                    } else {
+                        cy = ly - 1;
+                    }
+                } else {
+                    cy = lnFloor(oy + dy * t);
+                }
+                if (axis == 2) {
+                    if (stepZ > 0) {
+                        cz = lz + SCENE_BRICK;
+                    } else {
+                        cz = lz - 1;
+                    }
+                } else {
+                    cz = lnFloor(oz + dz * t);
+                }
+                if (!self.inside(cx, cy, cz)) {
+                    break;
+                }
+                bx = cx >> SCENE_BRICK_SHIFT;
+                by = cy >> SCENE_BRICK_SHIFT;
+                bz = cz >> SCENE_BRICK_SHIFT;
+                brick = self.brickOf(cx, cy, cz);
+                at = self.index(cx, cy, cz);
+                if (dx > SCENE_PARALLEL) {
+                    tmx = ((cx + 1) as f32 - ox) * tdx;
+                } else if (dx < -SCENE_PARALLEL) {
+                    tmx = (ox - cx as f32) * tdx;
+                }
+                if (dy > SCENE_PARALLEL) {
+                    tmy = ((cy + 1) as f32 - oy) * tdy;
+                } else if (dy < -SCENE_PARALLEL) {
+                    tmy = (oy - cy as f32) * tdy;
+                }
+                if (dz > SCENE_PARALLEL) {
+                    tmz = ((cz + 1) as f32 - oz) * tdz;
+                } else if (dz < -SCENE_PARALLEL) {
+                    tmz = (oz - cz as f32) * tdz;
+                }
+            } else {
+                if (tmx < tmy && tmx < tmz) {
+                    cx = cx + stepX;
+                    at = at + strideX;
+                    t = tmx;
+                    tmx = tmx + tdx;
+                    axis = 0;
+                    let nbx : i32 = cx >> SCENE_BRICK_SHIFT;
+                    if (nbx != bx) {
+                        bx = nbx;
+                        brick = self.brickOf(cx, cy, cz);
+                    }
+                } else if (tmy < tmz) {
+                    cy = cy + stepY;
+                    at = at + strideY;
+                    t = tmy;
+                    tmy = tmy + tdy;
+                    axis = 1;
+                    let nby : i32 = cy >> SCENE_BRICK_SHIFT;
+                    if (nby != by) {
+                        by = nby;
+                        brick = self.brickOf(cx, cy, cz);
+                    }
+                } else {
+                    cz = cz + stepZ;
+                    at = at + strideZ;
+                    t = tmz;
+                    tmz = tmz + tdz;
+                    axis = 2;
+                    let nbz : i32 = cz >> SCENE_BRICK_SHIFT;
+                    if (nbz != bz) {
+                        bz = nbz;
+                        brick = self.brickOf(cx, cy, cz);
+                    }
+                }
+                if (t > tmax || !self.inside(cx, cy, cz)) {
+                    break;
+                }
+            }
+            if (cy >= self.tops[(cz as i64) * (self.sx as i64) + (cx as i64)] as i32) {
+                continue;
+            }
+            let b : i32 = self.blocks[at] as i32;
+            if (b == 0) {
+                continue;
+            }
+            let pack : i32 = self.pack[b as i64];
+            if (pass != 0 && (pass & (pack >>> 8)) != 0) {
+                continue;
+            }
+            let kind : LumenKind = LumenKind::fromCode(pack & 255);
+            if (kind == LumenKind::Opaque) {
+                return Vec3f::zero();
+            }
+            if (kind == LumenKind::Shape) {
+                // A small thing shadows the lamp only where its boxes are: its own outline.
+                let part : ShapeHit = self.shapes.intersect(
+                    b,
+                    cx,
+                    cy,
+                    cz,
+                    Vec3f { x: ox, y: oy, z: oz },
+                    Vec3f { x: dx, y: dy, z: dz },
+                    t
+                );
+                if (part.hit && part.t <= tmax) {
+                    return Vec3f::zero();
+                }
+                continue;
+            }
+            if (kind == LumenKind::Water) {
+                tr = tr.times(self.pal.passOf(b));
+                if (vec3MaxComponent(tr) < SCENE_TR_MIN) {
+                    return Vec3f::zero();
+                }
+                continue;
+            }
+            // A far canopy and ice are averaged and never read a texel; the rest (near leaves and panes) is decided per
+            // texel, which needs the face the ray came through: it is found only for those.
+            if (kind == LumenKind::Cutout && t >= SCENE_DETAIL) {
+                tr = tr.times(Vec3f::splat(SCENE_LEAF_PASS));
+                continue;
+            }
+            if (kind != LumenKind::Cutout) {
+                if (b == LumenBlock::Ice.id()) {
+                    tr = tr.times(self.pal.passOf(b));
+                    continue;
+                }
+                if (t >= SCENE_DETAIL) {
+                    tr = tr.times(self.pal.passOf(b)).times(Vec3f::splat(SCENE_FRAME_PASS));
+                    continue;
+                }
+            }
+            var face : i32 = 1;
+            if (axis == 0 && stepX < 0) {
+                face = 0;
+            } else if (axis == 1) {
+                face = 3;
+                if (stepY < 0) {
+                    face = 2;
+                }
+            } else if (axis == 2) {
+                face = 5;
+                if (stepZ < 0) {
+                    face = 4;
+                }
+            }
+            let texel : i32 = lumenTexelAt(
+                face,
+                scUnit(ox + dx * t - cx as f32),
+                scUnit(oy + dy * t - cy as f32),
+                scUnit(oz + dz * t - cz as f32)
+            );
+            if (kind == LumenKind::Cutout) {
+                if (!lumenLeafHole(texel)) {
+                    return Vec3f::zero();
+                }
+                continue;
+            }
+            if (!lumenGlassFrame(texel)) {
+                tr = tr.times(self.pal.passOf(b));
+                continue;
+            }
+            return Vec3f::zero();
+        }
+        return tr;
+    }
+}
+
+fn scUnit(v : f32) : f32 {
+    if (v < 0.0) {
+        return 0.0;
+    }
+    if (v > 1.0) {
+        return 1.0;
+    }
+    return v;
+}
+
+// When a ray leaves the span of `width` cells starting at `low` along one axis; never for an axis it does not cross.
+fn sceneLeave(low : i32, width : i32, o : f32, d : f32, td : f32) : f32 {
+    if (d > SCENE_PARALLEL) {
+        return ((low + width) as f32 - o) * td;
+    }
+    if (d < -SCENE_PARALLEL) {
+        return (o - low as f32) * td;
+    }
+    return SCENE_NEVER;
+}
+
+// When a ray reaches the next boundary of cell `c` along one axis, from its origin; never if it does not move.
+fn sceneNext(c : i32, o : f32, d : f32, td : f32) : f32 {
+    if (d > SCENE_PARALLEL) {
+        return ((c + 1) as f32 - o) * td;
+    }
+    if (d < -SCENE_PARALLEL) {
+        return (o - c as f32) * td;
+    }
+    return SCENE_NEVER;
+}
+
+// The face index of an axis normal, as the walk numbers faces: +x 0, -x 1, +y 2, -y 3, +z 4, -z 5.
+fn scFaceOf(nx : i32, ny : i32, nz : i32) : i32 {
+    if (nx > 0) {
+        return 0;
+    }
+    if (nx < 0) {
+        return 1;
+    }
+    if (ny > 0) {
+        return 2;
+    }
+    if (ny < 0) {
+        return 3;
+    }
+    if (nz > 0) {
+        return 4;
+    }
+    return 5;
+}

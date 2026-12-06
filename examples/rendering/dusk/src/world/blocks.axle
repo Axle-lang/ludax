@@ -1,0 +1,363 @@
+// blocks — what every block is: its light behaviour for the flood and its material for the shader.
+//
+// The flood (ludax `BlockLightTable`) wants opacity, emission and a bounce albedo per id; the shader wants a
+// glTF-style material per id and a kind that tells the tracer how to treat the block. This file holds both, next to
+// each other, block by block (`lumenPalette` and `lumenLightTable`): they are two lists, kept apart on purpose where
+// the flood's integer opacity per cell and the shader's per-cell pass differ (water drinks red at 0.45 a cell in the
+// shader, 1 - 110/255 in the flood). Colours are written as sRGB bytes, as an artist would, and stored in linear light.
+//
+// The world is written in `LumenBlock`s, never in numbers: the grid stores an id, and `LumenBlock::id` is the one
+// place that turns a block into it. The same goes for obstacle classes and surface layers, which a lamp lists
+// as sets (`ClassSet`, from each enum's `bit`) instead of OR-ing numbers.
+
+use ludax::{
+    BlockLight, BlockLightTable, ClassSet, MaterialTable, ShapeBank, materialBlue, materialGreen, materialRed
+};
+
+/**
+ * Every block of the world. The number is the id the grid and the flat scene store: an unsigned byte, so the
+ * schema holds up to 255 blocks before it must grow, and a new block is one entry here plus its lines in the
+ * palette, the light table and — if it looks like something — a texture.
+ */
+pub enum LumenBlock as u8 {
+    /** Nothing. */
+    Air = 0,
+    /** The mountain's grey rock. */
+    Stone = 1,
+    /** The grass cover of the valley floor. */
+    Grass = 2,
+    /** The soil under the grass. */
+    Dirt = 3,
+    /** The shore and the lake bed. */
+    Sand = 4,
+    /** The lake: tinted and refracting. */
+    Water = 5,
+    /** A tree trunk. */
+    Log = 6,
+    /** Tree canopy with texel-sized holes. */
+    Leaves = 7,
+    /** The cabin's boards. */
+    Planks = 8,
+    /** Clear panes with a wooden frame. */
+    Glass = 9,
+    /** A warm glowing lamp block. */
+    Lantern = 10,
+    /** Molten rock, animated and glowing. */
+    Lava = 11,
+    /** A cold blue crystal, animated and glowing. */
+    CrystalBlue = 12,
+    /** A warm pink crystal, animated and glowing. */
+    CrystalPink = 13,
+    /** Snow on the high ground. */
+    Snow = 14,
+    /** Rough paving. */
+    Cobble = 15,
+    /** The cabin's and tower's shingles. */
+    Roof = 16,
+    /** A polished metal block for reflections. */
+    Gold = 17,
+    /** Clear, tinted ice. */
+    Ice = 18,
+    /** White wool. */
+    WoolWhite = 19,
+    /** Red wool. */
+    WoolRed = 20,
+    /** A mirror-smooth metal face. */
+    Mirror = 21,
+    /** The tower's beacon, the brightest emitter. */
+    Beacon = 22,
+    /** A pale tree trunk. */
+    Birch = 23,
+    /** Black volcanic glass with a purple sheen: the portal's frame. */
+    Obsidian = 24,
+    /** The sheet of a nether portal: drawn by its look (`render/looks`), a glow the ray goes through. */
+    Portal = 25,
+    /** A torch standing on the ground: a stick and a burning head, a small shape that lights its surroundings. */
+    Torch = 26,
+    /** A flower: a stem and a bloom; most light goes past it. */
+    Flower = 27,
+    /** A stone button on the face of the block west of it. */
+    Button = 28,
+    /** A lever on the face of the block west of it: a base and a handle. */
+    Lever = 29,
+
+    /** The id the grid stores for this block. */
+    pub fn id(self) : i32 {
+        return self as i32;
+    }
+}
+
+/** How many blocks there are: the size of every per-block table. */
+pub const BLOCK_COUNT : i32 = 30;
+
+/** How the tracer treats a block. */
+pub enum LumenKind as i8 {
+    /** Stops every ray. */
+    Opaque = 0,
+    /** Tinted and refracting: rays split at its surface. */
+    Water = 1,
+    /** Clear except for its frame; rays pass and take its tint. */
+    Glass = 2,
+    /** Decided per texel: leaves have holes. */
+    Cutout = 3,
+    /** A few boxes inside the cell (`ShapeBank`): rays meet their faces or go past them. */
+    Shape = 4,
+
+    /** The number the palette stores. */
+    pub fn code(self) : i32 {
+        return self as i32;
+    }
+
+    /** The kind stored as `n`; opaque for anything else. */
+    pub static fn fromCode(n : i32) : LumenKind {
+        return match n {
+            1 => LumenKind::Water,
+            2 => LumenKind::Glass,
+            3 => LumenKind::Cutout,
+            4 => LumenKind::Shape,
+            _ => LumenKind::Opaque,
+        };
+    }
+}
+
+/**
+ * The obstacle classes of the world: what a block is, for the lights that let some kinds of obstacle through.
+ * A block has exactly one; a lamp lists the classes it shines through in a `ClassSet`.
+ */
+pub enum LumenObstacle as u8 {
+    /** Ground, stone and buildings. */
+    Terrain = 1,
+    /** Leaves. */
+    Foliage = 2,
+    /** Glass and ice. */
+    Glass = 4,
+    /** Water. */
+    Water = 8,
+    /** A portal's sheet: what its own continuing ray passes, and what its lamp shines through. */
+    Portal = 16,
+
+    /** The bit this class has in a `ClassSet`. */
+    pub fn bit(self) : u32 {
+        return self as u32;
+    }
+}
+
+/** The surface layers lamps can include or exclude: what a lit surface is, for the lights that pick targets. */
+pub enum LumenLayer as u32 {
+    /** Ground, stone, snow, sand. */
+    Terrain = 1,
+    /** Leaves. */
+    Foliage = 2,
+    /** Planks, shingles, cobble and glass of buildings. */
+    Building = 4,
+    /** Water. */
+    Liquid = 8,
+    /** Lanterns, gold, mirrors and other small things. */
+    Props = 16,
+
+    /** The bit this layer has in a `ClassSet`. */
+    pub fn bit(self) : u32 {
+        return self as u32;
+    }
+}
+
+/** The materials of every block, from one list: tracing kind, colour, roughness, glow and the classes it is filed under. */
+pub fn lumenPalette() : MaterialTable {
+    let t : MaterialTable = new MaterialTable(BLOCK_COUNT);
+    t.define(LumenBlock::Stone.id(), LumenKind::Opaque.code(), 0x7D7E82, 0.85, 0.0);
+    t.define(LumenBlock::Grass.id(), LumenKind::Opaque.code(), 0x62963A, 0.95, 0.0);
+    t.define(LumenBlock::Dirt.id(), LumenKind::Opaque.code(), 0x76543A, 0.95, 0.0);
+    t.define(LumenBlock::Sand.id(), LumenKind::Opaque.code(), 0xDECD96, 0.9, 0.0);
+    t.define(LumenBlock::Water.id(), LumenKind::Water.code(), 0xFFFFFF, 0.02, 0.0);
+    t.define(LumenBlock::Log.id(), LumenKind::Opaque.code(), 0x684E30, 0.8, 0.0);
+    t.define(LumenBlock::Leaves.id(), LumenKind::Cutout.code(), 0x3C7C28, 0.8, 0.0);
+    t.define(LumenBlock::Planks.id(), LumenKind::Opaque.code(), 0xB08A56, 0.7, 0.0);
+    t.define(LumenBlock::Glass.id(), LumenKind::Glass.code(), 0xFFFFFF, 0.04, 0.0);
+    t.define(LumenBlock::Lantern.id(), LumenKind::Opaque.code(), 0xFFBE6E, 0.5, 0.0);
+    t.define(LumenBlock::Lava.id(), LumenKind::Opaque.code(), 0xFF6E1E, 0.6, 0.0);
+    t.define(LumenBlock::CrystalBlue.id(), LumenKind::Opaque.code(), 0x4696FF, 0.15, 0.0);
+    t.define(LumenBlock::CrystalPink.id(), LumenKind::Opaque.code(), 0xFF46C8, 0.15, 0.0);
+    t.define(LumenBlock::Snow.id(), LumenKind::Opaque.code(), 0xF0F4FA, 0.75, 0.0);
+    t.define(LumenBlock::Cobble.id(), LumenKind::Opaque.code(), 0x6E6E70, 0.9, 0.0);
+    t.define(LumenBlock::Roof.id(), LumenKind::Opaque.code(), 0x8C342C, 0.6, 0.0);
+    t.define(LumenBlock::Gold.id(), LumenKind::Opaque.code(), 0xFFCD50, 0.22, 1.0);
+    t.define(LumenBlock::Ice.id(), LumenKind::Glass.code(), 0xBEE1FF, 0.05, 0.0);
+    t.define(LumenBlock::WoolWhite.id(), LumenKind::Opaque.code(), 0xE8E8E8, 1.0, 0.0);
+    t.define(LumenBlock::WoolRed.id(), LumenKind::Opaque.code(), 0xB02424, 1.0, 0.0);
+    t.define(LumenBlock::Mirror.id(), LumenKind::Opaque.code(), 0xEBEEF5, 0.03, 1.0);
+    t.define(LumenBlock::Beacon.id(), LumenKind::Opaque.code(), 0xFFFAEB, 0.4, 0.0);
+    t.define(LumenBlock::Birch.id(), LumenKind::Opaque.code(), 0xD8D2BE, 0.8, 0.0);
+    t.define(LumenBlock::Obsidian.id(), LumenKind::Opaque.code(), 0x1B1028, 0.3, 0.0);
+    t.define(LumenBlock::Portal.id(), LumenKind::Opaque.code(), 0x7A2BD6, 0.5, 0.0);
+    // What the blocks look like when they glow, in scene radiance, where 1 is a white surface in full sun. A lamp
+    // is about as bright as that, not brighter: in daylight it does not dazzle, and it comes into its own as the
+    // exposure rises toward evening (bloom only takes what is above white once exposed). What they light is the
+    // lamps' business (see `LampSpec`), not the block's.
+    t.glow(LumenBlock::Lantern.id(), 0xFFAA50, 0.9);
+    t.glow(LumenBlock::Lava.id(), 0xFF500E, 1.6);
+    t.glow(LumenBlock::CrystalBlue.id(), 0x3C8CFF, 0.8);
+    t.glow(LumenBlock::CrystalPink.id(), 0xFF3CD2, 0.8);
+    t.glow(LumenBlock::Beacon.id(), 0xFFEBBE, 4.0);
+    // What clear blocks let through per cell (linear, per channel): water drinks red first.
+    t.passing(LumenBlock::Water.id(), 0.45, 0.8, 0.92);
+    t.passing(LumenBlock::Glass.id(), 0.92, 0.96, 0.97);
+    t.passing(LumenBlock::Ice.id(), 0.7, 0.88, 0.96);
+    t.sort(LumenBlock::Leaves.id(), LumenObstacle::Foliage.bit(), LumenLayer::Foliage.bit());
+    t.sort(LumenBlock::Glass.id(), LumenObstacle::Glass.bit(), LumenLayer::Building.bit());
+    t.sort(LumenBlock::Ice.id(), LumenObstacle::Glass.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::Water.id(), LumenObstacle::Water.bit(), LumenLayer::Liquid.bit());
+    t.sort(LumenBlock::Planks.id(), LumenObstacle::Terrain.bit(), LumenLayer::Building.bit());
+    t.sort(LumenBlock::Roof.id(), LumenObstacle::Terrain.bit(), LumenLayer::Building.bit());
+    t.sort(LumenBlock::Cobble.id(), LumenObstacle::Terrain.bit(), LumenLayer::Building.bit());
+    t.sort(LumenBlock::Log.id(), LumenObstacle::Terrain.bit(), LumenLayer::Building.bit());
+    t.sort(LumenBlock::Lantern.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::Gold.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::Mirror.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::Beacon.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::WoolWhite.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::WoolRed.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::Obsidian.id(), LumenObstacle::Terrain.bit(), LumenLayer::Building.bit());
+    t.sort(LumenBlock::Portal.id(), LumenObstacle::Portal.bit(), LumenLayer::Props.bit());
+    // The small things: shaped, so rays meet their parts and pass beside them.
+    t.define(LumenBlock::Torch.id(), LumenKind::Shape.code(), 0x8A6A3E, 0.8, 0.0);
+    t.define(LumenBlock::Flower.id(), LumenKind::Shape.code(), 0xD8402E, 0.85, 0.0);
+    t.define(LumenBlock::Button.id(), LumenKind::Shape.code(), 0x7D7E82, 0.8, 0.0);
+    t.define(LumenBlock::Lever.id(), LumenKind::Shape.code(), 0x6E6E70, 0.8, 0.0);
+    t.glow(LumenBlock::Torch.id(), 0xFFB45A, 2.6);
+    t.sort(LumenBlock::Torch.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::Flower.id(), LumenObstacle::Foliage.bit(), LumenLayer::Foliage.bit());
+    t.sort(LumenBlock::Button.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    t.sort(LumenBlock::Lever.id(), LumenObstacle::Terrain.bit(), LumenLayer::Props.bit());
+    return t;
+}
+
+// A block that stops all light and bounces its own colour (0xRRGGBB).
+fn blockSolidLight(colour : i32) : BlockLight {
+    return BlockLight::solid(materialRed(colour), materialGreen(colour), materialBlue(colour));
+}
+
+fn blockSetLight(mut t : Shared<BlockLightTable>, block : LumenBlock, l : BlockLight) : void {
+    t.define(block.id(), l);
+}
+
+// A clear block: how much of each channel it stops, what it reflects, and the class it belongs to.
+fn blockClearLight(stopR : i32, stopG : i32, stopB : i32, obstacle : LumenObstacle) : BlockLight {
+    return BlockLight {
+        opacityR: stopR,
+        opacityG: stopG,
+        opacityB: stopB,
+        albedoR: 255 - stopR,
+        albedoG: 255 - stopG,
+        albedoB: 255 - stopB,
+        classes: ClassSet::only(obstacle.bit()).mask(),
+    };
+}
+
+/**
+ * The boxes of every shaped block, in sixteenths of the cell, as block models give them. A new small object is its
+ * boxes here, its line in the palette and its line in the light table.
+ */
+pub fn lumenShapes() : ShapeBank {
+    let b : ShapeBank = new ShapeBank(BLOCK_COUNT);
+    // A torch: a stick, and the head that burns.
+    b.box(LumenBlock::Torch.id(), 7, 0, 7, 9, 10, 9);
+    b.box(LumenBlock::Torch.id(), 6, 10, 6, 10, 13, 10);
+    // A flower: a stem and a bloom.
+    b.box(LumenBlock::Flower.id(), 7, 0, 7, 9, 8, 9);
+    b.box(LumenBlock::Flower.id(), 5, 8, 5, 11, 12, 11);
+    // A button against the face to its west.
+    b.box(LumenBlock::Button.id(), 0, 6, 6, 2, 10, 10);
+    // A lever against the face to its west: a base, and a handle pointing east.
+    b.box(LumenBlock::Lever.id(), 0, 5, 5, 3, 11, 11);
+    b.box(LumenBlock::Lever.id(), 3, 7, 7, 9, 9, 9);
+    b.seal();
+    return b;
+}
+
+/**
+ * The flood's light through a shaped block: what its cell does not let through stops the light, in the share its boxes
+ * cover (`ShapeBank.openOf`), and it bounces with the block's colour; `obstacle` is its class for the lamps.
+ */
+fn blockShapeLight(
+    shapes : ShapeBank,
+    block : LumenBlock,
+    colour : i32,
+    obstacle : LumenObstacle
+) : BlockLight {
+    let stop : i32 = ((1.0 as f32 - shapes.openOf(block.id())) * (255.0 as f32)) as i32;
+    let r : i32 = (colour >> 16) & 255;
+    let g : i32 = (colour >> 8) & 255;
+    let bl : i32 = colour & 255;
+    return BlockLight {
+        opacityR: stop,
+        opacityG: stop,
+        opacityB: stop,
+        albedoR: r,
+        albedoG: g,
+        albedoB: bl,
+        classes: ClassSet::only(obstacle.bit()).mask(),
+    };
+}
+
+/**
+ * The flood's view of the same blocks: opacity, bounce albedo and obstacle class. No block emits here: every
+ * lamp of the world is an emitter override from its `LampSpec`, and the glowing lava, portal and crystals below are
+ * dim lamp blocks that fill the cave with colour.
+ */
+pub fn lumenLightTable() : Shared<BlockLightTable> {
+    // The table is the size of the block list: `define` aborts on an id outside it, so a block added to the
+    // enum without a line here fails loudly instead of lighting as air.
+    let t : Shared<BlockLightTable> = share new BlockLightTable(BLOCK_COUNT);
+    blockSetLight(mut t, LumenBlock::Stone, blockSolidLight(0x7D7E82));
+    blockSetLight(mut t, LumenBlock::Grass, blockSolidLight(0x468C28));
+    blockSetLight(mut t, LumenBlock::Dirt, blockSolidLight(0x6E4E34));
+    blockSetLight(mut t, LumenBlock::Sand, blockSolidLight(0xDCC896));
+    blockSetLight(mut t, LumenBlock::Water, blockClearLight(110, 50, 25, LumenObstacle::Water));
+    blockSetLight(mut t, LumenBlock::Log, blockSolidLight(0x644A2C));
+    blockSetLight(mut t, LumenBlock::Leaves, BlockLight {
+        opacityR: 150,
+        opacityG: 120,
+        opacityB: 150,
+        albedoR: 105,
+        albedoG: 135,
+        albedoB: 105,
+        classes: ClassSet::only(LumenObstacle::Foliage.bit()).mask(),
+    });
+    blockSetLight(mut t, LumenBlock::Planks, blockSolidLight(0xB08A56));
+    blockSetLight(mut t, LumenBlock::Glass, blockClearLight(14, 8, 6, LumenObstacle::Glass));
+    blockSetLight(mut t, LumenBlock::Lantern, blockSolidLight(0xFFBE6E));
+    blockSetLight(mut t, LumenBlock::Lava, BlockLight::lamp(110, 34, 6));
+    blockSetLight(mut t, LumenBlock::Obsidian, blockSolidLight(0x1B1028));
+    blockSetLight(mut t, LumenBlock::Portal, BlockLight::lamp(60, 18, 110));
+    // The small things stop the flood only in the share their boxes cover: most of it goes past a flower.
+    let shapes : ShapeBank = lumenShapes();
+    blockSetLight(mut t, LumenBlock::Torch, BlockLight::lamp(120, 70, 25));
+    blockSetLight(
+        mut t,
+        LumenBlock::Flower,
+        blockShapeLight(shapes, LumenBlock::Flower, 0x3C7C28, LumenObstacle::Foliage)
+    );
+    blockSetLight(
+        mut t,
+        LumenBlock::Button,
+        blockShapeLight(shapes, LumenBlock::Button, 0x7D7E82, LumenObstacle::Terrain)
+    );
+    blockSetLight(
+        mut t,
+        LumenBlock::Lever,
+        blockShapeLight(shapes, LumenBlock::Lever, 0x6E6E70, LumenObstacle::Terrain)
+    );
+    blockSetLight(mut t, LumenBlock::CrystalBlue, BlockLight::lamp(14, 34, 70));
+    blockSetLight(mut t, LumenBlock::CrystalPink, BlockLight::lamp(70, 14, 55));
+    blockSetLight(mut t, LumenBlock::Snow, blockSolidLight(0xF0F4FA));
+    blockSetLight(mut t, LumenBlock::Cobble, blockSolidLight(0x6E6E70));
+    blockSetLight(mut t, LumenBlock::Roof, blockSolidLight(0x8C342C));
+    blockSetLight(mut t, LumenBlock::Gold, blockSolidLight(0xFFCD50));
+    blockSetLight(mut t, LumenBlock::Ice, blockClearLight(60, 25, 10, LumenObstacle::Glass));
+    blockSetLight(mut t, LumenBlock::WoolWhite, blockSolidLight(0xE8E8E8));
+    blockSetLight(mut t, LumenBlock::WoolRed, blockSolidLight(0xB02424));
+    blockSetLight(mut t, LumenBlock::Mirror, blockSolidLight(0xEBEEF5));
+    blockSetLight(mut t, LumenBlock::Beacon, blockSolidLight(0xFFFAEB));
+    blockSetLight(mut t, LumenBlock::Birch, blockSolidLight(0xD8D2BE));
+    return t;
+}

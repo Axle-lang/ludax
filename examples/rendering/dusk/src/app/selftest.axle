@@ -1,0 +1,912 @@
+// selftest — checks of the renderer against things that must be true, run with `--selftest`.
+//
+// A picture cannot be asserted pixel by pixel, but its ingredients can: the flat world must agree with the
+// light engine's own ray walker, a lamp's colour must survive from its spec to the light volume, a pass mask
+// must let exactly its classes through, the sky lookup must agree with the integral it caches, and a frame must
+// be the same bit for bit whatever the number of threads. The exit status is the number of checks that failed.
+
+use calx::{Ray3d, Ray3f, Trig32, Vec3d, Vec3f};
+use ludax::{
+    ClassSet, SurfaceHit, FrameStats, BlockLightTable, Checks, Pcg32, LightSky, LightSource, VoxRayTracer,
+    LumenLightSample, LumenView, ShaftPlane, LumenShaft, LuxChange, luxMediumTransmit, vec3MaxComponent
+};
+
+use crate::app::session::{LumenSession, LumenShot};
+use crate::light::shade::lumenImmersedSurface;
+use crate::render::worker::{LumenWorker, WORKER_RAY_KINDS, WORKER_SKY};
+use crate::world::blocks::{lumenLightTable, LumenBlock, LumenObstacle, LumenLayer};
+use crate::world::layout::{CITY_SHORE_X, PIER_END_X, PIER_WIDTH, PIER_Z, PORTAL_X, WORLD_SEA};
+use crate::world::scene::{LumenScene, SCENE_DETAIL};
+
+/** The picture the light shafts are checked on: wide enough that the border strip is a small part of it. */
+const SHAFT_W : i32 = 256;
+const SHAFT_H : i32 = 144;
+
+// The picture every check renders: small enough to be quick, large enough to hold every kind of surface.
+const TEST_W : i32 = 96;
+const TEST_H : i32 = 54;
+
+// Pins: the exact bits of the picture, of the view from under the water and of the upscaled picture. A change that
+// must not alter the picture keeps them; one meant to alter it prints the new values here and records why in the handbook.
+const PIN_PICTURE : i64 = -3290441022513192103;
+const PIN_UPSCALED : i64 = 5107193774315173376;
+const PIN_UNDERWATER : i64 = 7481575718554281100;
+
+// Where the underwater pin looks from: three metres under the bay, up through the surface.
+const PIN_UNDER_X : f32 = 200.0;
+const PIN_UNDER_Y : f32 = 6.0;
+const PIN_UNDER_Z : f32 = 120.0;
+const PIN_UNDER_YAW : f32 = 4.2;
+const PIN_UNDER_PITCH : f32 = 0.6;
+const TEST_THREADS : i32 = 4;
+
+// How far the camera turns between the still passes and the moving one, radians.
+const TEST_TURN : f32 = 0.02;
+
+/** Rays the walker comparison fires, and the margin, floor and height of the box their origins fill, cells. */
+const WALKER_RAYS : i32 = 3000;
+const WALKER_MARGIN : f32 = 4.0;
+const WALKER_FLOOR : f32 = 20.0;
+const WALKER_HEIGHT : f32 = 30.0;
+
+/** How far the walker comparison looks along each ray, cells. */
+const WALKER_REACH : f64 = 60.0;
+
+/** The comparable rays must number at least this many, and at most one in `WALKER_GRAZE` may disagree. */
+const WALKER_MIN_TESTED : i32 = 500;
+const WALKER_GRAZE : i32 = 1000;
+
+/** The walker's ray is comparable when it ends within this of either end of its span: it hit or it missed. */
+const WALKER_NEAR_END : f64 = 0.0001;
+
+/** Rays the visibility comparison fires, and the margin, floor and height of the box their origins fill, cells. */
+const VISIBILITY_RAYS : i32 = 6000;
+const VISIBILITY_MARGIN : f32 = 2.0;
+const VISIBILITY_FLOOR : f32 = 1.0;
+const VISIBILITY_HEIGHT : f32 = 60.0;
+
+/** How far the visibility comparison looks, cells; at least this many rays must be tested and this many blocked. */
+const VISIBILITY_REACH : f32 = 400.0;
+const VISIBILITY_MIN_TESTED : i32 = 3000;
+const VISIBILITY_MIN_BLOCKED : i32 = 500;
+
+/** A random direction shorter than this is too close to the zero vector to normalise. */
+const RAY_MIN_LENGTH : f32 = 0.05;
+
+/** Where random test rays start: a margin from the world's sides, a floor, and a height of spread above it. */
+struct TestBox {
+    margin : f32 = 0.0;
+    floor  : f32 = 0.0;
+    height : f32 = 0.0;
+}
+
+// How many random rays look for leaves past the scene's texel detail distance.
+const FAR_LEAF_RAYS : i32 = 6000;
+
+/** A random ray, or none when the draw was unusable (a degenerate direction or an origin inside a block). */
+struct TestAim {
+    ok  : bool = false;
+    ray : Ray3f = Ray3f {
+        origin: Vec3f { x: 0.0, y: 0.0, z: 0.0 },
+        direction: Vec3f { x: 0.0, y: 0.0, z: -1.0 },
+    };
+}
+
+/** The checks. */
+pub class LumenSelfTest {
+    /** Runs every check and returns how many failed. */
+    pub static fn run() : i32 {
+        let c : Checks = new Checks();
+        let a : LumenSession = new LumenSession(TEST_THREADS, TEST_W, TEST_H, 1);
+        // The frame is rendered first: the random streams follow the frame number, so a comparison needs both
+        // sessions to have drawn the same frames.
+        let hdrA : f32[] = LumenSelfTest::render(mut a);
+        LumenSelfTest::walker(mut c, a);
+        LumenSelfTest::farLeaves(mut c, a);
+        LumenSelfTest::visibility(mut c, a);
+        LumenSelfTest::bakedSun(mut c, mut a);
+        LumenSelfTest::lamps(mut c, a);
+        LumenSelfTest::change(mut c, a);
+        LumenSelfTest::sunset(mut c, mut a);
+        LumenSelfTest::quayShade(mut c, mut a);
+        LumenSelfTest::farGlow(mut c, a);
+        LumenSelfTest::waterAir(mut c, a);
+        LumenSelfTest::buried(mut c, mut a);
+        LumenSelfTest::passes(mut c, a);
+        LumenSelfTest::sky(mut c, mut a);
+        LumenSelfTest::smallThings(mut c, a);
+        LumenSelfTest::resized(mut c, mut a);
+        a.close();
+        let b : LumenSession = new LumenSession(1, TEST_W, TEST_H, 1);
+        let hdrB : f32[] = LumenSelfTest::render(mut b);
+        let n : i64 = (TEST_W as i64) * (TEST_H as i64) * 3;
+        var differ : i32 = 0;
+        for (i of 0..n) {
+            if (hdrA[i] != hdrB[i]) {
+                differ = differ + 1;
+            }
+        }
+        c.sameInt("a frame is identical on 4 threads and on 1 (values that differ)", differ, 0);
+        c.that("the frame is not black", LumenSelfTest::brightest(hdrA, n) > 0.01);
+        c.sameInt("and no value of it is NaN", LumenSelfTest::nans(hdrA, n), 0);
+        LumenSelfTest::pinned(mut c, hdrA, n, mut b);
+        b.close();
+        println("dusk selftest: ${c.count()} checks, ${c.failures()} failed");
+        return c.failures();
+    }
+
+    // The anti-regression pins: the exact bits of the picture of `render` and of the same view upscaled. An
+    // optimisation that must not change the picture keeps both; a change meant to change it updates them, with the
+    // reason in the handbook's history. Printed so a deliberate change can read the new values.
+    static fn pinned(mut c : Checks, hdr : f32[], n : i64, mut s : LumenSession) : void {
+        let picture : i64 = FrameStats::hashFloats(hdr, n - (n % 8));
+        println("dusk selftest: pinned picture ${picture}");
+        c.that("the picture is bit for bit the pinned one", picture == PIN_PICTURE);
+        // The view from under the water (the owner froze it): looking up through Snell's window in the bay.
+        s.cam.x = PIN_UNDER_X;
+        s.cam.y = PIN_UNDER_Y;
+        s.cam.z = PIN_UNDER_Z;
+        s.cam.yaw = PIN_UNDER_YAW;
+        s.cam.pitch = PIN_UNDER_PITCH;
+        // From an empty history: what the previous picture left in it is not part of this view.
+        s.frame.fresh = true;
+        s.pass();
+        s.pass();
+        let under : i64 = FrameStats::hashFloats(s.frame.pics.hdr, n - (n % 8));
+        println("dusk selftest: pinned underwater ${under}");
+        c.that("the view from under the water is bit for bit the pinned one", under == PIN_UNDERWATER);
+        s.goTo(LumenSession::shot(1));
+        s.upscaled(true);
+        s.resize(TEST_W, TEST_H, TEST_W * 2, TEST_H * 2);
+        for (k of 0..4) {
+            s.pass();
+        }
+        let shown : f32[] = s.frame.shown();
+        let m : i64 = (TEST_W as i64) * 2 * (TEST_H as i64) * 2 * 3;
+        let upscaled : i64 = FrameStats::hashFloats(shown, m - (m % 8));
+        println("dusk selftest: pinned upscaled ${upscaled}");
+        c.that("the upscaled picture is bit for bit the pinned one", upscaled == PIN_UPSCALED);
+    }
+
+    // Four passes of the first viewpoint, as the radiance picture, and the same frame number for both sessions:
+    // two with the camera still (the history is the same pixel), one turned a little (the history is reprojected
+    // through the previous camera) and one still again. The spatial filter is switched on, which it is not by
+    // default, so every stage of the frame takes part in the comparison between thread counts.
+    static fn render(mut s : LumenSession) : f32[] {
+        s.goTo(LumenSession::shot(1));
+        s.env.settings.view = LumenView::Final;
+        s.env.settings.denoise = true;
+        s.pass();
+        s.pass();
+        s.cam.yaw = s.cam.yaw + TEST_TURN;
+        s.pass();
+        s.pass();
+        let n : i64 = (TEST_W as i64) * (TEST_H as i64) * 3;
+        var copy : f32[] = new f32[n];
+        for (i of 0..n) {
+            copy[i] = s.frame.pics.hdr[i];
+        }
+        return copy;
+    }
+
+    // The small things (`ShapeBank`): a ray meets a torch's head and passes beside its stick; the flood goes past a
+    // flower almost whole; a torch lights the deck beside it.
+    static fn smallThings(mut c : Checks, s : LumenSession) : void {
+        let deck : i32 = WORLD_SEA + 2;
+        let tz : i32 = PIER_Z + 1;
+        let tx : i32 = PORTAL_X + 2;
+        let east : Vec3f = Vec3f::make(1.0, 0.0, 0.0);
+        // At the head's height (y + 11.5/16) from the west: the head's west face, x + 6/16.
+        let atHead : SurfaceHit = s.env.scene.trace(
+            Ray3f::make(
+                Vec3f::make(
+                    (tx as f32) - (2.0 as f32),
+                    (deck as f32) + (0.72 as f32),
+                    (tz as f32) + (0.5 as f32)
+                ),
+                east
+            ),
+            4.0,
+            false,
+            0
+        );
+        c.that("a ray meets the torch's head", atHead.hit && atHead.block == LumenBlock::Torch.id());
+        c.near("... at its west face", atHead.t as f64, 2.375, 0.0001);
+        // At the stick's height but beside it (z + 0.2): the ray goes on past the torch.
+        let beside : SurfaceHit = s.env.scene.trace(
+            Ray3f::make(
+                Vec3f::make(
+                    (tx as f32) - (2.0 as f32),
+                    (deck as f32) + (0.3 as f32),
+                    (tz as f32) + (0.2 as f32)
+                ),
+                east
+            ),
+            3.0,
+            false,
+            0
+        );
+        c.that(
+            "a ray beside the torch's stick passes it",
+            !(beside.hit && beside.block == LumenBlock::Torch.id())
+        );
+        let open : f32 = s.env.scene.shapes.openOf(LumenBlock::Flower.id());
+        c.that(
+            "a flower lets most diffuse light through (${open})",
+            open > (0.8 as f32) && open < (1.0 as f32)
+        );
+        let lit : LumenLightSample = s.env.lightAt(Vec3f::make(
+            (tx as f32) + (0.5 as f32),
+            (deck as f32) + (0.5 as f32),
+            (tz as f32) + (1.5 as f32)
+        ));
+        c.that(
+            "a torch lights the deck beside it (${lit.block.x})",
+            lit.block.x > lit.block.z && lit.block.x > (0.02 as f32)
+        );
+    }
+
+    // The window's resize and the resolution governor change the frame's size: the new size draws, finite and not
+    // black, and the camera and exposure carry over while the buffers are reused. Run last, as it leaves the session
+    // at its resized frame.
+    static fn resized(mut c : Checks, mut s : LumenSession) : void {
+        let exposure : f32 = s.frame.post.exposure;
+        let capacity : i64 = s.frame.pics.hdr.length;
+        s.resize(TEST_W / 2, TEST_H / 2, TEST_W * 3, TEST_H * 3);
+        c.that("a resized frame has the new size", s.frame.w == TEST_W / 2 && s.frame.h == TEST_H / 2);
+        c.that("... and finishes it at any size", s.outW == TEST_W * 3 && s.outH == TEST_H * 3);
+        c.that("... and keeps the exposure", s.frame.post.exposure == exposure);
+        for (k of 0..50) {
+            s.resize(TEST_W / 2 + (k % 2) * 16, TEST_H / 2, TEST_W * 2 + k, TEST_H * 2 + k);
+        }
+        s.resize(TEST_W / 2, TEST_H / 2, TEST_W * 3, TEST_H * 3);
+        c.that("... and resizing in a loop reuses the frame's buffers", s.frame.pics.hdr.length == capacity);
+        s.pass();
+        let n : i64 = ((TEST_W / 2) as i64) * ((TEST_H / 2) as i64) * 3;
+        c.that(
+            "... and draws a picture that is not black",
+            LumenSelfTest::brightest(s.frame.pics.hdr, n) > 0.01
+        );
+        c.sameInt("... with no NaN", LumenSelfTest::nans(s.frame.pics.hdr, n), 0);
+    }
+
+    // How many of the first `n` values are not a number.
+    static fn nans(h : f32[], n : i64) : i32 {
+        var count : i32 = 0;
+        for (i of 0..n) {
+            if (h[i] != h[i]) {
+                count = count + 1;
+            }
+        }
+        return count;
+    }
+
+    static fn brightest(h : f32[], n : i64) : f32 {
+        var m : f32 = 0.0;
+        for (i of 0..n) {
+            if (h[i] > m) {
+                m = h[i];
+            }
+        }
+        return m;
+    }
+
+    // The next random ray of a test: an origin in `box` (the world is square, so one span serves x and z) and a
+    // direction from the cube's middle, unit length. The draws are always made in the same order, so a seed
+    // gives the same rays whatever the test does with them.
+    static fn aim(mut r : Pcg32, scene : LumenScene, box : TestBox) : TestAim {
+        let span : f32 = (scene.sx as f32) - (2.0 as f32) * box.margin;
+        let ox : f32 = box.margin + r.nextF32() * span;
+        let oz : f32 = box.margin + r.nextF32() * span;
+        let oy : f32 = box.floor + r.nextF32() * box.height;
+        let dx : f32 = r.nextF32() - (0.5 as f32);
+        let dy : f32 = r.nextF32() - (0.5 as f32);
+        let dz : f32 = r.nextF32() - (0.5 as f32);
+        let len : f32 = (dx * dx + dy * dy + dz * dz).sqrt();
+        if (len <= RAY_MIN_LENGTH || scene.isSolid(ox as i32, oy as i32, oz as i32)) {
+            return TestAim { ok: false };
+        }
+        let dir : Vec3f = Vec3f { x: dx / len, y: dy / len, z: dz / len };
+        return TestAim { ok: true, ray: Ray3f::make(Vec3f::make(ox, oy, oz), dir) };
+    }
+
+    // The flat walker and the engine's walker must agree on whether a ray reaches an opaque block.
+    static fn walker(mut c : Checks, s : LumenSession) : void {
+        let scene : LumenScene = s.env.scene;
+        let tracer : VoxRayTracer = new VoxRayTracer();
+        let table : Shared<BlockLightTable> = lumenLightTable();
+        let r : Pcg32 = new Pcg32(5, 9);
+        var tested : i32 = 0;
+        var wrong : i32 = 0;
+        let box : TestBox = TestBox { margin: WALKER_MARGIN, floor: WALKER_FLOOR, height: WALKER_HEIGHT };
+        for (k of 0..WALKER_RAYS) {
+            let aim : TestAim = LumenSelfTest::aim(mut r, scene, box);
+            if (!aim.ok) {
+                continue;
+            }
+
+            let sight : Ray3f = aim.ray;
+            let from : Vec3d = Vec3d::make(
+                sight.origin.x as f64,
+                sight.origin.y as f64,
+                sight.origin.z as f64
+            );
+            let toward : Vec3d = Vec3d::make(
+                sight.direction.x as f64,
+                sight.direction.y as f64,
+                sight.direction.z as f64
+            );
+            tracer.trace(s.engine().grid, table, Ray3d::make(from, toward), WALKER_REACH);
+            let hit : SurfaceHit = scene.trace(sight, WALKER_REACH as f32, true, 0);
+            let f : f64 = tracer.fraction();
+            if (f < WALKER_NEAR_END || f > 1.0 - WALKER_NEAR_END) {
+                tested = tested + 1;
+                if ((f < 0.5) != hit.hit) {
+                    wrong = wrong + 1;
+                }
+            }
+        }
+        c.that("enough rays were comparable (${tested})", tested > WALKER_MIN_TESTED);
+        // A ray grazing a block edge may fall either side in f32 and f64: one in a thousand is that, more is a bug.
+        c.that(
+            "the flat walker and the engine's walker agree on opaque hits (${wrong} disagreements of ${tested})",
+            wrong * WALKER_GRAZE <= tested
+        );
+    }
+
+    // A seen ray must strike a leaf at any distance: past the detail distance a leaf is no longer resolved into
+    // texels, but it is still there. A canopy that only shadow rays could feel vanished from the picture as soon as
+    // it was farther than that.
+    static fn farLeaves(mut c : Checks, s : LumenSession) : void {
+        let scene : LumenScene = s.env.scene;
+        let r : Pcg32 = new Pcg32(8, 3);
+        let box : TestBox = TestBox { margin: WALKER_MARGIN, floor: WALKER_FLOOR, height: WALKER_HEIGHT };
+        var far : i32 = 0;
+        for (k of 0..FAR_LEAF_RAYS) {
+            let aim : TestAim = LumenSelfTest::aim(mut r, scene, box);
+            if (!aim.ok) {
+                continue;
+            }
+            let hit : SurfaceHit = scene.trace(aim.ray, WALKER_REACH as f32, false, 0);
+            if (hit.hit && hit.block == LumenBlock::Leaves.id() && hit.t >= SCENE_DETAIL) {
+                far = far + 1;
+            }
+        }
+        c.that("seen rays strike leaves past the detail distance (${far} of ${FAR_LEAF_RAYS} rays)", far > 0);
+    }
+
+    // The lean occlusion walk and the full walk must agree on whether something opaque is in the way, for rays
+    // of every length and direction: a shadow ray that lets the sun through a mountain is the worst bug a
+    // renderer of light can have.
+    static fn visibility(mut c : Checks, s : LumenSession) : void {
+        let scene : LumenScene = s.env.scene;
+        let r : Pcg32 = new Pcg32(21, 4);
+        var tested : i32 = 0;
+        var wrong : i32 = 0;
+        var blocked : i32 = 0;
+        let box : TestBox = TestBox {
+            margin: VISIBILITY_MARGIN,
+            floor: VISIBILITY_FLOOR,
+            height: VISIBILITY_HEIGHT,
+        };
+        for (k of 0..VISIBILITY_RAYS) {
+            let aim : TestAim = LumenSelfTest::aim(mut r, scene, box);
+            if (!aim.ok) {
+                continue;
+            }
+
+            let hit : SurfaceHit = scene.trace(aim.ray, VISIBILITY_REACH, true, 0);
+            let seen : Vec3f = scene.visibility(aim.ray, VISIBILITY_REACH, 0);
+            let a : bool = hit.hit;
+            let b : bool = vec3MaxComponent(seen) <= 0.0;
+            tested = tested + 1;
+            if (a) {
+                blocked = blocked + 1;
+            }
+            if (a != b) {
+                wrong = wrong + 1;
+            }
+        }
+        c.that(
+            "enough rays were tested (${tested}, ${blocked} blocked)",
+            tested > VISIBILITY_MIN_TESTED && blocked > VISIBILITY_MIN_BLOCKED
+        );
+        c.sameInt(
+            "the lean walk and the full walk agree on whether a ray is blocked (disagreements)",
+            wrong,
+            0
+        );
+    }
+
+    // The sun's shadow baked by the light engine into the volume must agree with a ray cast from the same place:
+    // where the volume says the sun is hidden a ray finds something in the way, and where it says the sun is
+    // seen a ray finds the sky. The two measure the same thing (one with 40 rays over the disc, one with one), so
+    // they may differ in the penumbra, not elsewhere.
+    static fn bakedSun(mut c : Checks, mut s : LumenSession) : void {
+        s.goTo(LumenShot { x: 200.0, y: 30.0, z: 150.0, yaw: 4.47, pitch: 0.0, day: 0.5 });
+        LumenSelfTest::agree(mut c, s, "at noon");
+        // Moving the sun re-bakes a slice of the shell each frame; once the frames have run the volume must
+        // describe the new sun and not the old one.
+        s.setDay(0.33);
+        // A world this size has a shell of hundreds of thousands of cells, a slice a frame.
+        var frames : i32 = 0;
+        while (s.bakeStale && frames < 600) {
+            s.pass();
+            frames = frames + 1;
+        }
+        c.that("the re-bake toward the new sun has finished", !s.bakeStale);
+        LumenSelfTest::agree(mut c, s, "after the sun moved");
+        s.goTo(LumenShot { x: 53.0, y: 23.4, z: 56.0, yaw: 0.0, pitch: 0.0, day: 0.33 });
+        LumenSelfTest::agree(mut c, s, "after a full bake at the same sun");
+    }
+
+    static fn agree(mut c : Checks, s : LumenSession, when : string) : void {
+        let scene : LumenScene = s.env.scene;
+        let toward : Vec3f = s.env.sky.sunDir;
+        let r : Pcg32 = new Pcg32(33, 8);
+        var sunny : i32 = 0;
+        var shaded : i32 = 0;
+        var wrong : i32 = 0;
+        for (k of 0..30000) {
+            let x : i32 = 3 + (r.nextF32() * ((scene.sx - 6) as f32)) as i32;
+            let z : i32 = 3 + (r.nextF32() * ((scene.sx - 6) as f32)) as i32;
+            let top : i32 = scene.columnTop(x, z);
+            if (top > 12 && top < 55 && scene.at(x, top, z) != LumenBlock::Water.id()) {
+                let px : f32 = x as f32 + (0.5 as f32);
+                let pz : f32 = z as f32 + (0.5 as f32);
+                let at : Vec3f = Vec3f::make(px, top as f32 + (1.55 as f32), pz);
+                let probe : LumenLightSample = s.env.lightAt(at);
+                // The engine bakes from the middle of the cell, so the ray starts there too.
+                let probeRay : Ray3f = Ray3f::make(
+                    Vec3f::make(px, top as f32 + (1.5 as f32), pz),
+                    Vec3f::make(toward.x, toward.y, toward.z)
+                );
+                let seen : Vec3f = scene.visibility(probeRay, 400.0, 0);
+                let baked : bool = probe.sun > 0.5;
+                let ray : bool = vec3MaxComponent(seen) > 0.5;
+                if (probe.sun > 0.92 && ray) {
+                    sunny = sunny + 1;
+                } else if (probe.sun < 0.08 && !ray) {
+                    shaded = shaded + 1;
+                } else if ((probe.sun > 0.92 && !ray) || (probe.sun < 0.08 && ray)) {
+                    wrong = wrong + 1;
+                }
+            }
+        }
+        c.that(
+            "the baked sun has both lit and shaded ground in it, ${when} (${sunny} lit, ${shaded} shaded)",
+            sunny > 200 && shaded > 30
+        );
+        c.that(
+            "where the volume is sure (lit or shaded) a ray agrees, ${when}, to within 3 per cent (${wrong} of ${sunny + shaded + wrong} disagree)",
+            wrong * 33 < sunny + shaded + wrong
+        );
+    }
+
+    // The pier's warm lanterns reach the light volume with their colour, and the quay has its street lamps.
+    static fn lamps(mut c : Checks, s : LumenSession) : void {
+        let book = s.env.lamps;
+        var pier : i32 = -1;
+        var portal : i32 = -1;
+        var warm : i32 = 0;
+        for (i of 0..book.specs.len()) {
+            let spec : LampSpec = book.specs.get(i);
+            if (spec.x == PORTAL_X) {
+                portal = i;
+                continue;
+            }
+            if (spec.colour.x > spec.colour.z * (2.0 as f32)) {
+                warm = warm + 1;
+            }
+            let lantern : bool = s.env.scene.at(spec.x, spec.y, spec.z) == LumenBlock::Lantern.id();
+            if (lantern && spec.x >= PIER_END_X && spec.z >= PIER_Z && spec.z < PIER_Z + PIER_WIDTH) {
+                pier = i;
+            }
+        }
+        c.that("the pier has its lanterns", pier >= 0);
+        // Every worker's lamp scratch is sized by `nearMax`: it must hold the fullest block of buckets, measured here
+        // by walking the axes directly (the indexed walk once read y and z the wrong way round).
+        c.that(
+            "the lamp scratch holds the fullest block of buckets (${book.nearMax()} >= ${book.fullestBlockByAxes()})",
+            book.nearMax() >= book.fullestBlockByAxes()
+        );
+        c.that(
+            "every lamp of the bay but the portal's is warm (${warm} of ${book.specs.len() - 1})",
+            warm == book.specs.len() - 1 && warm > 10
+        );
+        c.that("the portal has its lamp", portal >= 0);
+        let p : LampSpec = book.specs.get(portal);
+        let glow : LumenLightSample = s.env.lightAt(Vec3f::make(
+            p.x as f32 + 1.5,
+            p.y as f32,
+            p.z as f32 + 0.5
+        ));
+        c.that("the portal's fill is violet: more blue than red", glow.block.z > glow.block.x);
+        let t : LampSpec = book.specs.get(pier);
+        let beside : Vec3f = Vec3f::make(t.x as f32 + 0.5, t.y as f32 + 1.5, t.z as f32 + 0.5);
+        let near : LumenLightSample = s.env.lightAt(beside);
+        c.that(
+            "a pier lantern's fill is warm: more red than blue",
+            near.block.x > near.block.z * (1.5 as f32)
+        );
+        c.that("and it is not dark", near.block.x > 0.05);
+    }
+
+    // How fast a pixel's light changes with the time (`gChange`), which the upscaler turns into a memory: the sea itself is
+    // restless, a street and the sky are steady, and the lamp query that finds a flickering lamp finds the portal's from
+    // the pier and none from the street.
+    static fn change(mut c : Checks, s : LumenSession) : void {
+        var worker : LumenWorker = new LumenWorker(s.env.lamps.nearMax());
+        worker.open = 1.0;
+        let down : Vec3f = Vec3f::make(0.0, -1.0, 0.0);
+        let up : Vec3f = Vec3f::make(0.0, 1.0, 0.0);
+        let sea : LumenShot = LumenSession::shot(2);
+        let street : LumenShot = LumenSession::shot(4);
+        let seaEye : Vec3f = Vec3f::make(sea.x, sea.y, sea.z);
+        let streetEye : Vec3f = Vec3f::make(street.x, street.y, street.z);
+        worker.radiance(s.env, seaEye, down, 0, true);
+        c.that("a ray down at the sea is restless", worker.gChange == LuxChange::Restless);
+        worker.radiance(s.env, streetEye, down, 0, true);
+        c.that("a ray down at the street is steady", worker.gChange == LuxChange::Steady);
+        worker.radiance(s.env, streetEye, up, 0, true);
+        c.that("a ray up at the sky is steady", worker.gChange == LuxChange::Steady);
+        worker.radiance(s.env, seaEye, down, 0, true);
+        c.that(
+            "... and the flag is reset by the next pixel, whatever the last one was",
+            worker.gChange == LuxChange::Restless
+        );
+
+        let book = s.env.lamps;
+        let scratch : LumenLampScratch = new LumenLampScratch(book.nearMax());
+        let beside : Vec3f = Vec3f::make(PORTAL_X as f32 + 1.5, (WORLD_SEA + 4) as f32, (PIER_Z + 2) as f32);
+        c.that(
+            "a flickering lamp (the portal's) is found beside the portal",
+            book.flickersAt(mut scratch, beside)
+        );
+        c.that(
+            "... and not in the street, far from every flickering lamp",
+            !book.flickersAt(mut scratch, streetEye)
+        );
+    }
+
+    // The hero viewpoint faces the low sun across the water, and the skyline stands between them.
+    // The bed of the bay against the quay wall is in the wall's shadow when the sun stands over the city: the sun's ray,
+    // bent into the water, would have to cross the wall to reach it. It must be darker than an open bed at the same
+    // depth, not lit by the sky above the quay that the ray ends under.
+    static fn quayShade(mut c : Checks, mut s : LumenSession) : void {
+        s.setDay(0.74);
+        let sun : Vec3f = s.env.sky.sunDir;
+        let y : f32 = s.env.seaTop - (1.5 as f32);
+        let up : Vec3f = Vec3f::make(0.0, 1.0, 0.0);
+        let white : Vec3f = Vec3f::splat(1.0);
+        let next : Vec3f = Vec3f { x: (CITY_SHORE_X as f32) + (0.4 as f32), y: y, z: 150.0 };
+        let open : Vec3f = Vec3f { x: (CITY_SHORE_X as f32) + (40.0 as f32), y: y, z: 150.0 };
+        let wall : f32 = vec3MaxComponent(lumenImmersedSurface(s.env, next, up, white, Vec3f::zero()));
+        let free : f32 = vec3MaxComponent(lumenImmersedSurface(s.env, open, up, white, Vec3f::zero()));
+        s.env.settings.sun = false;
+        let wallSky : f32 = vec3MaxComponent(lumenImmersedSurface(s.env, next, up, white, Vec3f::zero()));
+        s.env.settings.sun = true;
+        println("dusk selftest: quay shade: sun ${sun.x} ${sun.y} ${sun.z}, bed against the wall ${wall} (sky alone ${wallSky}), open bed ${free}");
+        c.that("the evening sun is over the city, west of the quay", sun.x < 0.0);
+        c.that(
+            "the sun adds nothing to the bed against the quay wall (${wall} with it, ${wallSky} without)",
+            wall <= wallSky * (1.02 as f32)
+        );
+        c.that(
+            "... and no more than it adds to an open bed (${wall} against ${free})",
+            wall <= free * (1.02 as f32)
+        );
+    }
+
+    // A window far across the bay shows in a reflection as the mean glow of the wall it is on, not as a point that a
+    // neighbouring ray misses: along a row of rays at the city the glow a far hit reads varies several times less than
+    // the exact glow of the blocks they strike, and has about the same mean over the row (so no light is lost).
+    static fn farGlow(mut c : Checks, s : LumenSession) : void {
+        let env = s.env;
+        var worker : LumenWorker = new LumenWorker(env.lamps.nearMax());
+        worker.pixel = 0.0;
+        var exactSum : f32 = 0.0;
+        var exactSq : f32 = 0.0;
+        var meanSum : f32 = 0.0;
+        var meanSq : f32 = 0.0;
+        var n : i32 = 0;
+        for (row of 0..12) {
+            for (col of 0..40) {
+                let from : Vec3f = Vec3f {
+                    x: (CITY_SHORE_X as f32) + (150.0 as f32),
+                    y: env.seaTop + (3.0 as f32) + (row as f32) * (2.0 as f32),
+                    z: (110.0 as f32) + (col as f32),
+                };
+                let hit : SurfaceHit = env.scene.trace(
+                    Ray3f::make(from, Vec3f::make(-1.0, 0.0, 0.0)),
+                    400.0,
+                    false,
+                    0
+                );
+                if (hit.hit && hit.t > 60.0) {
+                    let exact : Vec3f = env.scene.pal.emitOf(hit.block).scaled((0.6 as f32));
+                    let far : Vec3f = worker.farGlow(env, hit, exact, 1);
+                    let a : f32 = vec3MaxComponent(exact);
+                    let b : f32 = vec3MaxComponent(far);
+                    exactSum = exactSum + a;
+                    exactSq = exactSq + a * a;
+                    meanSum = meanSum + b;
+                    meanSq = meanSq + b * b;
+                    n = n + 1;
+                }
+            }
+        }
+        let count : f32 = n as f32;
+        let exactVar : f32 = exactSq / count - (exactSum / count) * (exactSum / count);
+        let meanVar : f32 = meanSq / count - (meanSum / count) * (meanSum / count);
+        println("dusk selftest: far glow: ${n} hits, mean ${exactSum / count} exact, ${meanSum / count} read, variance ${exactVar} against ${meanVar}");
+        c.that("the rays at the city strike a wall of blocks (${n} hits)", n > 100);
+        c.that(
+            "the glow read at a distance varies at most a third as much as the exact one (${meanVar} against ${exactVar})",
+            meanVar * (3.0 as f32) <= exactVar
+        );
+        c.that(
+            "... and keeps most of its light: between half and one and a half times its mean",
+            meanSum > exactSum * (0.5 as f32) && meanSum < exactSum * (1.5 as f32)
+        );
+    }
+
+    // The water seen from the air is clearer than the medium of the view from under it (which is approved as it is, and keeps
+    // its numbers), and bluer: after ten metres more blue than green is left, and more blue than the under-water medium keeps.
+    static fn waterAir(mut c : Checks, s : LumenSession) : void {
+        let air : Vec3f = luxMediumTransmit(s.env.clearer(), 10.0);
+        let under : Vec3f = luxMediumTransmit(s.env.water, 10.0);
+        println("dusk selftest: water: after 10 m the air view keeps ${air.x} ${air.y} ${air.z}, the under-water medium ${under.x} ${under.y} ${under.z}");
+        c.that(
+            "the water seen from the air keeps more blue after 10 m than the under-water medium",
+            air.z > under.z
+        );
+        c.that("... and more blue than green", air.z > air.y);
+        c.that("... and keeps more of every colour", air.x > under.x && air.y > under.y);
+        c.that(
+            "the under-water medium is the approved one",
+            ludax::abs(s.env.water.absorb.x - (0.4 as f32)) < (0.000001 as f32)
+                && ludax::abs(s.env.water.absorb.y - (0.07 as f32)) < (0.000001 as f32)
+                && ludax::abs(s.env.water.absorb.z - (0.05 as f32)) < (0.000001 as f32)
+        );
+    }
+
+    // An eye inside a solid block sees nothing, so no ray may be walked for it and the picture stays dark.
+    static fn buried(mut c : Checks, mut s : LumenSession) : void {
+        var found : bool = false;
+        var bx : i32 = 0;
+        var by : i32 = 0;
+        var bz : i32 = 0;
+        for (xi of 0..40) {
+            for (y of 1..12) {
+                let x : i32 = 100 + xi * 5;
+                if (!found && s.env.scene.isSolid(x, y, 120)) {
+                    found = true;
+                    bx = x;
+                    by = y;
+                    bz = 120;
+                }
+            }
+        }
+        c.that("the bay has a solid block to put the eye in", found);
+        if (!found) {
+            return;
+        }
+        let saved : Vec3f = Vec3f::make(s.cam.x, s.cam.y, s.cam.z);
+        s.cam.x = (bx as f32) + (0.5 as f32);
+        s.cam.y = (by as f32) + (0.5 as f32);
+        s.cam.z = (bz as f32) + (0.5 as f32);
+        c.that("the eye is inside a solid block", s.env.inSolid(Vec3f::make(s.cam.x, s.cam.y, s.cam.z)));
+        var before : i64 = 0;
+        for (k of 0..WORKER_RAY_KINDS) {
+            before = before + s.frame.rays[k];
+        }
+        s.frame.fresh = true;
+        s.pass();
+        var after : i64 = 0;
+        for (k of 0..WORKER_RAY_KINDS) {
+            after = after + s.frame.rays[k];
+        }
+        c.that("no ray is walked from an eye inside a solid block (${after - before} rays)", after == before);
+        let n : i64 = (TEST_W as i64) * (TEST_H as i64) * 3;
+        let top : f32 = LumenSelfTest::brightest(s.frame.pics.hdr, n);
+        println("dusk selftest: brightest value from inside a block ${top}");
+        c.that("the picture from inside a block is dark", top < (0.1 as f32));
+        s.cam.x = saved.x;
+        s.cam.y = saved.y;
+        s.cam.z = saved.z;
+        s.frame.fresh = true;
+    }
+
+    static fn sunset(mut c : Checks, mut s : LumenSession) : void {
+        s.goTo(LumenSession::shot(1));
+        let sun : Vec3f = s.env.sky.sunDir;
+        let fwd : Vec3f = s.cam.forward();
+        let flat : f32 = fwd.x * sun.x + fwd.z * sun.z;
+        c.that("the hero shot faces the sun (flat cosine ${flat})", flat > (0.9 as f32));
+        c.that(
+            "the sun is low: between 0 and 6 degrees up (${sun.y})",
+            sun.y > 0.0 && sun.y < (0.105 as f32)
+        );
+
+        let scene : LumenScene = s.env.scene;
+        var blocked : i32 = 0;
+        for (k of 0..21) {
+            let turn : f32 = ((k - 10) as f32) * (0.02 as f32);
+            let dir : Vec3f = Vec3f::make(sun.x - sun.z * turn, (0.02 as f32), sun.z + sun.x * turn);
+            let ray : Ray3f = Ray3f::make(Vec3f::make(s.cam.x, s.cam.y, s.cam.z), dir.normalizedOrZero());
+            let hit : SurfaceHit = scene.trace(ray, 300.0, true, 0);
+            if (hit.hit && hit.x < CITY_SHORE_X) {
+                blocked = blocked + 1;
+            }
+        }
+        c.that("the skyline stands between the pier and the sunset (${blocked} of 21 rays)", blocked > 10);
+    }
+
+    // A ray straight down onto a leaf stops there, unless it is told to ignore foliage.
+    static fn passes(mut c : Checks, s : LumenSession) : void {
+        let scene : LumenScene = s.env.scene;
+        var found : bool = false;
+        var lx : i32 = 0;
+        var ly : i32 = 0;
+        var lz : i32 = 0;
+        for (z of 0..scene.sz) {
+            for (x of 0..scene.sx) {
+                if (found) {
+                    continue;
+                }
+                let top : i32 = scene.columnTop(x, z);
+                if (top >= 0 && scene.at(x, top, z) == LumenBlock::Leaves.id() && top < 60) {
+                    found = true;
+                    lx = x;
+                    ly = top;
+                    lz = z;
+                }
+            }
+        }
+        c.that("the world has a palm", found);
+        let from : f32 = (ly + 3) as f32;
+        let down : Ray3f = Ray3f::make(
+            Vec3f::make(lx as f32 + 0.5, from, lz as f32 + 0.5),
+            Vec3f::make(0.0, -1.0, 0.0)
+        );
+        let stopped : SurfaceHit = scene.trace(down, 80.0, true, 0);
+        c.that("a ray down onto a treetop stops in the foliage or a leaf hole", stopped.hit);
+        let through : SurfaceHit = scene.trace(
+            down,
+            80.0,
+            true,
+            ClassSet::only(LumenObstacle::Foliage.bit()).mask()
+        );
+        c.that(
+            "the same ray ignoring foliage never stops at a leaf",
+            through.hit && through.block != LumenBlock::Leaves.id()
+        );
+    }
+
+    // The cached sky agrees with the integral it caches, away from the sun's glow.
+    static fn sky(mut c : Checks, mut s : LumenSession) : void {
+        s.setDay(0.5);
+        let real : LightSky = LightSky::atDayTime(0.5, 0.25);
+        let r : Pcg32 = new Pcg32(11, 2);
+        var worst : f32 = 0.0;
+        for (k of 0..200) {
+            let a : f32 = r.nextF32() * (6.2831 as f32);
+            let e : f32 = (0.1 as f32) + r.nextF32() * (1.2 as f32);
+            let dir : Vec3f = Vec3f {
+                x: Trig32::sin(a) * Trig32::cos(e),
+                y: Trig32::sin(e),
+                z: Trig32::cos(a) * Trig32::cos(e),
+            };
+            if (dir.dot(real.sunDirection()) < (0.9 as f32)) {
+                let want : Vec3f = real.skyRadiance(dir);
+                let got : Vec3f = s.env.sky.base(dir);
+                let err : f32 = ludax::abs(got.y - want.y) / (want.y + (0.01 as f32));
+                if (err > worst) {
+                    worst = err;
+                }
+            }
+        }
+        c.that("the sky map is within 6 per cent of the integral (worst ${worst})", worst < (0.06 as f32));
+        LumenSelfTest::shafts(mut c);
+    }
+
+    // The light shafts are smooth and bounded. They used to add a step each time the march toward the sun left the
+    // picture, a band across the sky every few degrees, and a fixed step pattern drew columns over the leaves. The
+    // shaft of a pixel is averaged over 24 frames of jitter, as the frame does, and checked on an open sky and on
+    // a sky seen through gaps: no pixel differs from its neighbour by more than a few per cent, and every one lies
+    // in 0..1. The sun is in the picture, beside it and far above it.
+    static fn shafts(mut c : Checks) : void {
+        let n : i64 = (SHAFT_W as i64) * (SHAFT_H as i64);
+        var open : i32[] = new i32[n];
+        var gaps : i32[] = new i32[n];
+        for (y of 0..SHAFT_H) {
+            for (x of 0..SHAFT_W) {
+                let i : i64 = (y as i64) * (SHAFT_W as i64) + (x as i64);
+                open[i] = WORKER_SKY;
+                gaps[i] = 1;
+                if (ludax::lnHash(x / 10, y / 10, 0, 9) % 3 == 0) {
+                    gaps[i] = WORKER_SKY;
+                }
+            }
+        }
+        var worstOpen : f32 = 0.0;
+        var worstGaps : f32 = 0.0;
+        for (k of 0..6) {
+            let sun : Vec3f = Vec3f {
+                x: (SHAFT_W as f32) * ((0.5 as f32) + ((k % 3) as f32) * (0.9 as f32)),
+                y: ((k / 3) as f32) * (SHAFT_H as f32) * (-3.0 as f32) + (SHAFT_H as f32) * (0.4 as f32),
+                z: 1.0,
+            };
+            worstOpen = ludax::max(worstOpen, LumenSelfTest::roughness(open, sun));
+            worstGaps = ludax::max(worstGaps, LumenSelfTest::roughness(gaps, sun));
+        }
+        c.that(
+            "light shafts over an open sky have no band (steepest step ${worstOpen})",
+            worstOpen < (0.06 as f32)
+        );
+        c.that(
+            "light shafts over leaf gaps are smooth (steepest step ${worstGaps})",
+            worstGaps < (0.2 as f32)
+        );
+    }
+
+    // The steepest step between neighbouring pixels of the 24-frame mean shaft over the sky mask `mask`, away from
+    // the border strip; a value outside 0..1 counts as a step of its own size, so a bound that fails fails the
+    // check that calls this.
+    static fn roughness(mask : i32[], sun : Vec3f) : f32 {
+        let n : i64 = (SHAFT_W as i64) * (SHAFT_H as i64);
+        var mean : f32[] = new f32[n];
+        var pos : f32[] = new f32[n * 3];
+        for (i of 0..(n * 3)) {
+            pos[i] = 0.0;
+        }
+        for (frame of 0..24) {
+            let plane : ShaftPlane = ShaftPlane {
+                w: SHAFT_W,
+                h: SHAFT_H,
+                sids: mask,
+                sky: WORKER_SKY,
+                pos: pos,
+                eye: Vec3f::zero(),
+                sun: sun,
+                frame: frame,
+            };
+            for (y of 0..SHAFT_H) {
+                for (x of 0..SHAFT_W) {
+                    let i : i64 = (y as i64) * (SHAFT_W as i64) + (x as i64);
+                    let v : f32 = LumenShaft::march(plane, x, y);
+                    mean[i] = mean[i] + v / (24.0 as f32);
+                    if (v < 0.0 || v > 1.0) {
+                        mean[i] = mean[i] + (100.0 as f32);
+                    }
+                }
+            }
+        }
+        // The mean of 24 frames still carries the jitter's residue, about 0.03 a pixel, which a step between two
+        // neighbours would count twice; a 5 x 5 box mean of it leaves what is coherent, the way a band is. The
+        // window ramps the shaft down over the picture's border strip, as steeply as the strip is narrow in this
+        // small picture, so the steps are measured inside it.
+        let strip : i32 = SHAFT_H / 6;
+        var worst : f32 = 0.0;
+        for (y of strip..(SHAFT_H - strip)) {
+            for (x of strip..(SHAFT_W - strip)) {
+                let here : f32 = LumenSelfTest::box(mean, x, y);
+                worst = ludax::max(worst, ludax::abs(here - LumenSelfTest::box(mean, x - 1, y)));
+                worst = ludax::max(worst, ludax::abs(here - LumenSelfTest::box(mean, x, y - 1)));
+            }
+        }
+        return worst;
+    }
+
+    // The mean of the 5 x 5 pixels around (x, y) of `v`, a picture SHAFT_W wide.
+    static fn box(v : f32[], x : i32, y : i32) : f32 {
+        var sum : f32 = 0.0;
+        for (dy of -2..3) {
+            for (dx of -2..3) {
+                sum = sum + v[((y + dy) as i64) * (SHAFT_W as i64) + ((x + dx) as i64)];
+            }
+        }
+        return sum / (25.0 as f32);
+    }
+}

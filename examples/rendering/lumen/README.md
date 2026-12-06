@@ -22,7 +22,7 @@ axle build -O 3
 | Physical sky, sun and moon, day cycle | `LightSky` (single scattering), radiance map in `light/sky.axle` |
 | Soft sun shadows, cloud shadows | shadow rays over the sun's disc, `light/shade.axle` |
 | Coloured block light flooded through voxels | `VoxLightWorld` flood and sky-access bake, copied to `light/lightvol.axle` |
-| Every lamp is its own: colour, strength, reach, flicker, layers lit, obstacles passed, shadow mode | `world/lampspec.axle`; the flood's per-cell emitters and pass masks (`VoxLightFlood::setEmitter`), `light/lamps.axle` |
+| Every lamp is its own: colour, strength, reach, flicker, layers lit, obstacles passed, shadow mode | ludax `render/material/lamp_spec.axle`; the flood's per-cell emitters and pass masks (`VoxLightFlood::setEmitter`), `light/lamps.axle` |
 | Real point lights with shadows and GGX highlights | `lightIncidence` and `lightBrdf`, `light/shade.axle` |
 | One traced diffuse bounce (colour bleeding) | `light/shade.axle` |
 | Lake: waves, Fresnel, reflection, refraction, absorption, caustics | `render/worker.axle` |

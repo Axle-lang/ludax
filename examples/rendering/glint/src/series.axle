@@ -1,0 +1,315 @@
+// series — the same camera path run under two temporal policies, and what the pictures say about it.
+//
+// The path is: still frames, so the memory fills; a straight move of `--move-frames` frames; still frames again, so the
+// picture settles. Three numbers are read off the water (the rows below the middle of the picture):
+//   edge     the mean horizontal and vertical step between pixels two apart: the waves' detail, less when blurred;
+//   grain    the mean distance of a pixel from the mean of its 3 x 3 neighbours: speckle, more when noisy;
+//   flicker  the mean change of a pixel from one still frame to the next: shimmer of a view that should hold still.
+// The settled picture is the truth the moving ones are held to: a moving picture with the settled one's edge energy is
+// sharp, with less it is blurred, with more it is noisier than a settled one would be.
+
+use calx::{Vec3f};
+use ludax::{LuxUpscalePolicy};
+use smalt::{Bmp, Surface};
+
+use crate::knobs::Knobs;
+use crate::view::GlintView;
+
+// How many of the last frames of the move are measured, and from which share of the picture's height the water is read.
+const SERIES_MEASURED : i32 = 10;
+const SERIES_WATER_FROM : f32 = 0.55;
+
+// The far band is read from the horizon down this share of the picture's height.
+const SERIES_BAND : f32 = 0.12;
+
+// The bands of water `dynamics` reads and how many still frames it compares.
+const DYNAMICS_BANDS : i32 = 6;
+const DYNAMICS_FRAMES : i32 = 24;
+
+// The bands, from the horizon, that count as the far water.
+const DYNAMICS_FAR : i32 = 3;
+
+// The mean of the three channels of a packed pixel: a luminance close enough for a step between neighbours.
+fn seriesLuma(p : i32) : f32 {
+    return ((((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255)) as f32) / (3.0 as f32);
+}
+
+/** What a run of the path measured. */
+pub struct GlintRun {
+    /** The three numbers of the moving frames (averaged), of the settled frame, and the flicker of the still end. */
+    pub edgeMoving   : f32 = 0.0;
+    pub grainMoving  : f32 = 0.0;
+    pub edgeSettled  : f32 = 0.0;
+    pub grainSettled : f32 = 0.0;
+    pub flicker      : f32 = 0.0;
+
+    /** The streak index of the moving frames (averaged) and of the settled one: see `GlintSeries.streak`. */
+    pub streakMoving  : f32 = 0.0;
+    pub streakSettled : f32 = 0.0;
+
+    /** The smear index of the far band (the water just under the horizon) of the moving frames and of the settled one. */
+    pub smearMoving  : f32 = 0.0;
+    pub smearSettled : f32 = 0.0;
+
+    /** How far the far band's picture is from the truth drawn at the shown size (mean over 255), moving and settled. */
+    pub divergeMoving  : f32 = 0.0;
+    pub divergeSettled : f32 = 0.0;
+}
+
+/** The runs of the series. */
+pub class GlintSeries {
+    // Edge energy of the water rows of `px`, an `ow` by `oh` picture.
+    static fn edge(px : i32[], ow : i32, oh : i32) : f32 {
+        let from : i32 = ((oh as f32) * SERIES_WATER_FROM) as i32;
+        var sum : f32 = 0.0;
+        var n : i32 = 0;
+        for (y of (from + 1)..(oh - 1)) {
+            for (x of 1..(ow - 1)) {
+                let at : i32 = y * ow + x;
+                sum = sum + ludax::abs(seriesLuma(px[(at + 1) as i64]) - seriesLuma(px[(at - 1) as i64]))
+                    + ludax::abs(seriesLuma(px[(at + ow) as i64]) - seriesLuma(px[(at - ow) as i64]));
+                n = n + 1;
+            }
+        }
+        return sum / (n as f32);
+    }
+
+    // Grain of the water rows: the distance from the 3 x 3 mean.
+    static fn grain(px : i32[], ow : i32, oh : i32) : f32 {
+        let from : i32 = ((oh as f32) * SERIES_WATER_FROM) as i32;
+        var sum : f32 = 0.0;
+        var n : i32 = 0;
+        for (y of (from + 1)..(oh - 1)) {
+            for (x of 1..(ow - 1)) {
+                var mean : f32 = 0.0;
+                for (dy of 0..3) {
+                    for (dx of 0..3) {
+                        mean = mean + seriesLuma(px[((y + dy - 1) * ow + x + dx - 1) as i64]);
+                    }
+                }
+                sum = sum + ludax::abs(seriesLuma(px[(y * ow + x) as i64]) - mean / (9.0 as f32));
+                n = n + 1;
+            }
+        }
+        return sum / (n as f32);
+    }
+
+    // The streak index of the water rows: how much stronger the picture changes across the lines that run out of the point
+    // (`cx`, `cy`) the eye is heading for than along them. A move straight ahead smears the waves along those lines
+    // when the history is read badly; a picture without streaks has about the index of the settled one.
+    static fn streak(px : i32[], ow : i32, oh : i32, cx : f32, cy : f32) : f32 {
+        let from : i32 = ((oh as f32) * SERIES_WATER_FROM) as i32;
+        var across : f32 = 0.0;
+        var along : f32 = 0.0;
+        for (y of (from + 1)..(oh - 1)) {
+            for (x of 1..(ow - 1)) {
+                let at : i32 = y * ow + x;
+                let gx : f32 = seriesLuma(px[(at + 1) as i64]) - seriesLuma(px[(at - 1) as i64]);
+                let gy : f32 = seriesLuma(px[(at + ow) as i64]) - seriesLuma(px[(at - ow) as i64]);
+                let rx : f32 = (x as f32) - cx;
+                let ry : f32 = (y as f32) - cy;
+                let len : f32 = ludax::max(ludax::sqrt(rx * rx + ry * ry), 1.0 as f32);
+                along = along + ludax::abs((gx * rx + gy * ry) / len);
+                across = across + ludax::abs(((0.0 as f32) - gx * ry + gy * rx) / len);
+            }
+        }
+        return across / ludax::max(along, 0.000001 as f32);
+    }
+
+    // The smear index of the band of water between the row `top` and `bottom`: the horizontal step between pixels two apart
+    // over the vertical one. A sideways move that blurs the far water (the history read at the wrong place) lowers the
+    // horizontal steps and leaves the vertical ones, so a smeared band has a lower index than the settled one.
+    static fn smear(px : i32[], ow : i32, top : i32, bottom : i32) : f32 {
+        var across : f32 = 0.0;
+        var down : f32 = 0.0;
+        for (y of (top + 1)..(bottom - 1)) {
+            for (x of 1..(ow - 1)) {
+                let at : i32 = y * ow + x;
+                across = across
+                    + ludax::abs(seriesLuma(px[(at + 1) as i64]) - seriesLuma(px[(at - 1) as i64]));
+                down = down + ludax::abs(seriesLuma(px[(at + ow) as i64]) - seriesLuma(px[(at - ow) as i64]));
+            }
+        }
+        return across / ludax::max(down, 0.000001 as f32);
+    }
+
+    // The mean distance, over 255, of the rows `top` up to `bottom` of two pictures.
+    static fn distance(a : i32[], b : i32[], ow : i32, top : i32, bottom : i32) : f32 {
+        var sum : f32 = 0.0;
+        for (i of (top * ow)..(bottom * ow)) {
+            let pa : i32 = a[i as i64];
+            let pb : i32 = b[i as i64];
+            sum = sum + ludax::abs((((pa >> 16) & 255) - ((pb >> 16) & 255)) as f32)
+                + ludax::abs((((pa >> 8) & 255) - ((pb >> 8) & 255)) as f32)
+                + ludax::abs(((pa & 255) - (pb & 255)) as f32);
+        }
+        return sum / ((3 * ow * (bottom - top)) as f32);
+    }
+
+    // The mean step between pixels two apart of rows `top` up to `bottom`.
+    static fn stepBetween(px : i32[], ow : i32, top : i32, bottom : i32) : f32 {
+        var sum : f32 = 0.0;
+        for (y of top..bottom) {
+            for (x of 1..(ow - 1)) {
+                sum = sum
+                    + ludax::abs(seriesLuma(px[(y * ow + x + 1) as i64])
+                        - seriesLuma(px[(y * ow + x - 1) as i64]));
+            }
+        }
+        return sum / (((bottom - top) * (ow - 2)) as f32);
+    }
+
+    // The mean change of rows `top` up to `bottom` between two pictures.
+    static fn changeRows(a : i32[], b : i32[], ow : i32, top : i32, bottom : i32) : f32 {
+        var sum : f32 = 0.0;
+        for (i of (top * ow)..(bottom * ow)) {
+            sum = sum + ludax::abs(seriesLuma(a[i as i64]) - seriesLuma(b[i as i64]));
+        }
+        return sum / ((ow * (bottom - top)) as f32);
+    }
+
+    // The mean change of the water rows between two pictures.
+    static fn change(a : i32[], b : i32[], ow : i32, oh : i32) : f32 {
+        let from : i32 = ((oh as f32) * SERIES_WATER_FROM) as i32;
+        var sum : f32 = 0.0;
+        for (i of (from * ow)..(ow * oh)) {
+            sum = sum + ludax::abs(seriesLuma(a[i as i64]) - seriesLuma(b[i as i64]));
+        }
+        return sum / ((ow * (oh - from)) as f32);
+    }
+
+    // Writes `px` as the picture `path`.
+    static fn write(path : string, px : i32[], ow : i32, oh : i32) : void {
+        let surface = new Surface(ow, oh);
+        var out : i32[] = surface.pixels();
+        for (i of 0..(ow * oh)) {
+            out[i as i64] = px[i as i64];
+        }
+        if (Bmp::write(path, surface.frame())) {
+            println("glint: wrote ${path}");
+        }
+        surface.close();
+    }
+
+    /**
+     * Runs the path under `policy`. With `prefix` not empty, the last frame of the move and the settled one are written
+     * as `prefix_move.bmp` and `prefix_settled.bmp`.
+     */
+    pub static fn run(knobs : Shared<Knobs>, policy : LuxUpscalePolicy, prefix : string) : GlintRun {
+        let view : GlintView = new GlintView(knobs, policy);
+        let ow : i32 = knobs.ow;
+        let oh : i32 = knobs.oh;
+        var px : i32[] = new i32[(ow * oh) as i64];
+        var last : i32[] = new i32[(ow * oh) as i64];
+        var exact : i32[] = new i32[(ow * oh) as i64];
+        var r : GlintRun = GlintRun {};
+        let head : Vec3f = view.cam.project(Vec3f { x: 0.0, y: knobs.eyeHeight, z: -100000.0 });
+        let band : Vec3f = Vec3f {
+            x: head.y * (oh as f32) + (3.0 as f32),
+            y: head.y * (oh as f32) + (oh as f32) * SERIES_BAND,
+            z: 0.0,
+        };
+        let centre : Vec3f = Vec3f { x: head.x * (ow as f32), y: head.y * (oh as f32), z: 0.0 };
+        for (k of 0..knobs.stillFrames) {
+            view.frame(false);
+        }
+        for (k of 0..knobs.moveFrames) {
+            view.move(knobs.strafe, knobs.forward);
+            view.frame(true);
+            view.paint(mut px);
+            if (k >= knobs.moveFrames - SERIES_MEASURED) {
+                view.truth(mut exact);
+                r.divergeMoving = r.divergeMoving
+                    + GlintSeries::distance(px, exact, ow, band.x as i32, band.y as i32)
+                        / (SERIES_MEASURED as f32);
+                r.smearMoving = r.smearMoving
+                    + GlintSeries::smear(px, ow, band.x as i32, band.y as i32) / (SERIES_MEASURED as f32);
+                r.streakMoving = r.streakMoving
+                    + GlintSeries::streak(px, ow, oh, centre.x, centre.y) / (SERIES_MEASURED as f32);
+                r.edgeMoving = r.edgeMoving + GlintSeries::edge(px, ow, oh) / (SERIES_MEASURED as f32);
+                r.grainMoving = r.grainMoving + GlintSeries::grain(px, ow, oh) / (SERIES_MEASURED as f32);
+            }
+            if (k == knobs.moveFrames - 1 && prefix.length > 0) {
+                GlintSeries::write("${prefix}_move.bmp", px, ow, oh);
+            }
+        }
+        for (k of 0..knobs.stillFrames) {
+            view.frame(false);
+            if (k == knobs.stillFrames - 2) {
+                view.paint(mut last);
+            }
+        }
+        view.paint(mut px);
+        view.truth(mut exact);
+        r.divergeSettled = GlintSeries::distance(px, exact, ow, band.x as i32, band.y as i32);
+        r.edgeSettled = GlintSeries::edge(px, ow, oh);
+        r.grainSettled = GlintSeries::grain(px, ow, oh);
+        r.streakSettled = GlintSeries::streak(px, ow, oh, centre.x, centre.y);
+        r.smearSettled = GlintSeries::smear(px, ow, band.x as i32, band.y as i32);
+        r.flicker = GlintSeries::change(px, last, ow, oh);
+        if (prefix.length > 0) {
+            GlintSeries::write("${prefix}_settled.bmp", px, ow, oh);
+        }
+        return r;
+    }
+
+    /**
+     * How alive the water of a still view looks, band by band: after `knobs.stillFrames` still frames, `DYNAMICS_FRAMES`
+     * more are drawn and, for each band of rows under the horizon, the mean change of a pixel from one frame to the next is
+     * printed over the band's detail (the mean step between pixels two apart). A band that changes much less than the
+     * foreground, for the detail it has, looks frozen.
+     */
+    pub static fn dynamics(knobs : Shared<Knobs>, policy : LuxUpscalePolicy, quiet : bool) : f32 {
+        let view : GlintView = new GlintView(knobs, policy);
+        let ow : i32 = knobs.ow;
+        let oh : i32 = knobs.oh;
+        var a : i32[] = new i32[(ow * oh) as i64];
+        var b : i32[] = new i32[(ow * oh) as i64];
+        let head : Vec3f = view.cam.project(Vec3f { x: 0.0, y: knobs.eyeHeight, z: -100000.0 });
+        let horizon : i32 = (head.y * (oh as f32)) as i32;
+        for (k of 0..knobs.stillFrames) {
+            view.frame(false);
+        }
+        var change : f32[] = new f32[DYNAMICS_BANDS as i64];
+        var detail : f32[] = new f32[DYNAMICS_BANDS as i64];
+        view.paint(mut a);
+        for (k of 0..DYNAMICS_FRAMES) {
+            view.frame(false);
+            view.paint(mut b);
+            for (band of 0..DYNAMICS_BANDS) {
+                let top : i32 = horizon + 4 + band * ((oh - horizon - 8) / DYNAMICS_BANDS);
+                let bottom : i32 = top + (oh - horizon - 8) / DYNAMICS_BANDS;
+                change[band as i64] = change[band as i64] + GlintSeries::changeRows(b, a, ow, top, bottom);
+                detail[band as i64] = detail[band as i64] + GlintSeries::stepBetween(b, ow, top, bottom);
+            }
+            for (i of 0..(ow * oh)) {
+                a[i as i64] = b[i as i64];
+            }
+        }
+        let first : f32 = change[(DYNAMICS_BANDS - 1) as i64]
+            / ludax::max(detail[(DYNAMICS_BANDS - 1) as i64], 0.000001 as f32);
+        var slowest : f32 = 1.0e30;
+        for (band of 0..DYNAMICS_BANDS) {
+            let rate : f32 = change[band as i64] / ludax::max(detail[band as i64], 0.000001 as f32);
+            if (band < DYNAMICS_FAR) {
+                slowest = ludax::min(slowest, rate / first);
+            }
+            if (quiet) {
+                continue;
+            }
+            println("  band ${band} (0 is the horizon): change ${change[band as i64] / (DYNAMICS_FRAMES as f32)} detail ${detail[band as i64] / (DYNAMICS_FRAMES as f32)} change over detail ${rate} (${rate / first} of the foreground's)");
+        }
+        return slowest;
+    }
+
+    /** Draws one picture after `knobs.stillFrames` still frames and writes it to `path`. */
+    pub static fn still(knobs : Shared<Knobs>, policy : LuxUpscalePolicy, path : string) : void {
+        let view : GlintView = new GlintView(knobs, policy);
+        var px : i32[] = new i32[(knobs.ow * knobs.oh) as i64];
+        for (k of 0..knobs.stillFrames) {
+            view.frame(false);
+        }
+        view.paint(mut px);
+        GlintSeries::write(path, px, knobs.ow, knobs.oh);
+    }
+}
