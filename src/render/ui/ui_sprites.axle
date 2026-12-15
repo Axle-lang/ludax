@@ -1,0 +1,439 @@
+// ui_sprites — the pictures of an interface, read by name from a pack, each with the way it grows.
+//
+// A button, a panel or a slot frame is one small picture that has to cover rectangles of many sizes. How it grows is
+// data that travels with the picture, in the `<name>.png.mcmeta` next to it (the layout of Minecraft's resource packs):
+//   {"gui":{"scaling":{"type":"stretch"}}}                                the whole picture over the rectangle (default)
+//   {"gui":{"scaling":{"type":"tile","width":16,"height":16}}}            copies of it, `width` x `height` units each
+//   {"gui":{"scaling":{"type":"nine_slice","width":200,"height":20,"border":4}}}
+//        corners kept, edges and middle repeated; `border` is one number or {"left","top","right","bottom"}, and
+//        `stretch_inner` squeezes the middle instead of repeating it.
+// `width` and `height` are the picture's size in layout units: a pack drawn at twice the resolution is 400 x 40 pixels
+// under the same 200 x 20 layout, and the borders scale with it. So a pack replaces a sprite, or only its `.mcmeta`, and
+// the layout does not change.
+//
+// A name that is not in the pack is the "missing" sprite (a magenta and black check, id 0) and is counted in `missing`,
+// so a screen with a typo shows it instead of nothing and a test can ask. A `.mcmeta` that is not valid JSON is a
+// problem named in `problem`, and the sprite stretches.
+
+use crate::core::collections::vec::Vec;
+use crate::data::assets::image_assets::ImageAssets;
+use crate::data::bytes::ByteBuf;
+use crate::data::image::image::Image;
+use crate::data::image::png::PngCodec;
+use crate::data::json::json_doc::{JsonDoc, JsonValue};
+use crate::data::json::json_parse::JsonParser;
+use crate::data::pack::pack_source::PackSource;
+use crate::render::ui::ui_paint::UiPaint;
+
+/** The id of the sprite shown for a name the pack lacks. */
+pub const UI_MISSING : i32 = 0;
+
+/** A sprite that stretches over its rectangle. */
+pub const UI_STRETCH : i32 = 0;
+
+/** A sprite repeated over its rectangle. */
+pub const UI_TILE : i32 = 1;
+
+/** A sprite with fixed corners and repeated edges and middle. */
+pub const UI_NINE_SLICE : i32 = 2;
+
+// Layout of one sprite in `meta`: kind, reference width and height, four borders, stretch-inner flag.
+const UIS_STRIDE : i32 = 8;
+const UIS_KIND : i32 = 0;
+const UIS_REF_W : i32 = 1;
+const UIS_REF_H : i32 = 2;
+const UIS_LEFT : i32 = 3;
+const UIS_TOP : i32 = 4;
+const UIS_RIGHT : i32 = 5;
+const UIS_BOTTOM : i32 = 6;
+const UIS_INNER : i32 = 7;
+
+const UIS_MISSING_SIDE : i32 = 2;
+
+/** The sprites of an interface. */
+pub class UiSprites {
+    pack    : PackSource;
+    root    : string;
+    images  : ImageAssets;
+    meta    : Vec<i32>;
+    codec   : PngCodec;
+    errors  : string;
+    lacking : i32 = 0;
+
+    /** Sprites read from `pack` under `root` (for example `assets/minecraft/textures/gui/sprites/`). */
+    constructor(own pack : PackSource, root : string) {
+        self.pack = pack;
+        self.root = root;
+        self.images = new ImageAssets();
+        self.meta = new Vec<i32>();
+        self.codec = new PngCodec();
+        self.errors = "";
+        let check : Image = new Image(UIS_MISSING_SIDE, UIS_MISSING_SIDE);
+        let magenta : i32 = Image::pack(255, 0, 255, 255);
+        let black : i32 = Image::pack(0, 0, 0, 255);
+        check.set(0, 0, magenta);
+        check.set(1, 1, magenta);
+        check.set(1, 0, black);
+        check.set(0, 1, black);
+        self.images.put("", own check);
+        self.pushMeta(UI_STRETCH, UIS_MISSING_SIDE, UIS_MISSING_SIDE, 0, 0, 0, 0, 0);
+    }
+
+    /** True when the pack holds a sprite called `name`; asks nothing of it and counts nothing as missing. */
+    pub fn has(self, name : string) : bool {
+        return self.pack.has("${self.root}${name}.png");
+    }
+
+    /** How many names were asked for and not found. */
+    pub fn missing(self) : i32 {
+        return self.lacking;
+    }
+
+    /** What was wrong with the `.mcmeta` files read so far, one line each, or an empty string. */
+    pub fn problem(self) : string {
+        return self.errors;
+    }
+
+    /** The sprite called `name` (for example `widget/button`): its id, loaded on first ask; `UI_MISSING` if absent. */
+    pub fn find(mut self, name : string) : i32 {
+        let known : i32 = self.images.find(name);
+        if (known >= 0) {
+            return known;
+        }
+        var raw : ByteBuf = new ByteBuf(1024);
+        if (!self.pack.readNamed("${self.root}${name}.png", mut raw)) {
+            self.lacking = self.lacking + 1;
+            return UI_MISSING;
+        }
+        let img : Image = self.codec.decode(raw);
+        if (img.isEmpty()) {
+            self.errors = "${self.errors}${name}.png: not a picture\n";
+            self.lacking = self.lacking + 1;
+            return UI_MISSING;
+        }
+        let iw : i32 = img.width();
+        let ih : i32 = img.height();
+        let id : i32 = self.images.put(name, own img);
+        var info : ByteBuf = new ByteBuf(256);
+        let hasMeta : bool = self.pack.readNamed("${self.root}${name}.png.mcmeta", mut info);
+        self.pushMeta(UI_STRETCH, iw, ih, 0, 0, 0, 0, 0);
+        if (hasMeta) {
+            self.readMeta(name, id, info);
+        }
+        return id;
+    }
+
+    /** The picture of sprite `id` (for a font sheet or an icon drawn by hand). */
+    pub fn image(self, id : i32) : Image {
+        return self.images.get(id);
+    }
+
+    /** The width of sprite `id` in layout units. */
+    pub fn width(self, id : i32) : i32 {
+        return self.meta.get(id * UIS_STRIDE + UIS_REF_W);
+    }
+
+    /** The height of sprite `id` in layout units. */
+    pub fn height(self, id : i32) : i32 {
+        return self.meta.get(id * UIS_STRIDE + UIS_REF_H);
+    }
+
+    /** How sprite `id` grows: `UI_STRETCH`, `UI_TILE` or `UI_NINE_SLICE`. */
+    pub fn kind(self, id : i32) : i32 {
+        return self.meta.get(id * UIS_STRIDE + UIS_KIND);
+    }
+
+    /** The picture of sprite `id`. */
+    pub fn image(self, id : i32) : Image {
+        return self.images.get(id);
+    }
+
+    /**
+     * Draws the first frame of sprite `id` over (x, y, w, h): the whole picture, or its top square when it is a strip of
+     * square frames (an animated texture stacks its frames downward). Never tiled or nine-sliced; `tint` and `alpha` as `draw`.
+     */
+    pub fn drawFirstFrame(
+        self,
+        mut px : i32[],
+        pw : i32,
+        ph : i32,
+        id : i32,
+        x : i32,
+        y : i32,
+        w : i32,
+        h : i32,
+        tint : i32,
+        alpha : i32
+    ) : void {
+        let img : Image = self.images.get(id);
+        var sh : i32 = img.height();
+        if (img.width() > 0 && sh > img.width() && sh % img.width() == 0) {
+            sh = img.width();
+        }
+        UiPaint::stretch(mut px, pw, ph, img, 0, 0, img.width(), sh, x, y, w, h, tint, alpha);
+    }
+
+    /**
+     * Draws sprite `id` over the rectangle (x, y, w, h) of an output of `pw` x `ph` pixels, `scale` output pixels per
+     * layout unit, multiplied by the colour `tint` (0xRRGGBB) and the opacity `alpha` (0..255).
+     */
+    pub fn draw(
+        self,
+        mut px : i32[],
+        pw : i32,
+        ph : i32,
+        id : i32,
+        x : i32,
+        y : i32,
+        w : i32,
+        h : i32,
+        scale : i32,
+        tint : i32,
+        alpha : i32
+    ) : void {
+        let img : Image = self.images.get(id);
+        let iw : i32 = img.width();
+        let ih : i32 = img.height();
+        let at : i32 = id * UIS_STRIDE;
+        let kind : i32 = self.meta.get(at + UIS_KIND);
+        let rw : i32 = self.meta.get(at + UIS_REF_W).max(1);
+        let rh : i32 = self.meta.get(at + UIS_REF_H).max(1);
+        if (kind == UI_TILE) {
+            UiPaint::tile(mut px, pw, ph, img, 0, 0, iw, ih, x, y, w, h, rw * scale, rh * scale, tint, alpha);
+            return;
+        }
+        if (kind == UI_STRETCH) {
+            UiPaint::stretch(mut px, pw, ph, img, 0, 0, iw, ih, x, y, w, h, tint, alpha);
+            return;
+        }
+        self.nineSlice(mut px, pw, ph, img, at, x, y, w, h, scale, tint, alpha);
+    }
+
+    // The nine parts: corners stretched to the border's size, edges and middle repeated (or squeezed).
+    fn nineSlice(
+        self,
+        mut px : i32[],
+        pw : i32,
+        ph : i32,
+        img : Image,
+        at : i32,
+        x : i32,
+        y : i32,
+        w : i32,
+        h : i32,
+        scale : i32,
+        tint : i32,
+        alpha : i32
+    ) : void {
+        let iw : i32 = img.width();
+        let ih : i32 = img.height();
+        let rw : i32 = self.meta.get(at + UIS_REF_W).max(1);
+        let rh : i32 = self.meta.get(at + UIS_REF_H).max(1);
+        let bl : i32 = self.meta.get(at + UIS_LEFT);
+        let bt : i32 = self.meta.get(at + UIS_TOP);
+        let br : i32 = self.meta.get(at + UIS_RIGHT);
+        let bb : i32 = self.meta.get(at + UIS_BOTTOM);
+        let squeeze : bool = self.meta.get(at + UIS_INNER) != 0;
+
+        // Source borders in picture pixels, destination borders in output pixels; a rectangle smaller than its
+        // borders keeps them in proportion.
+        let sl : i32 = bl * iw / rw;
+        let sr : i32 = br * iw / rw;
+        let st : i32 = bt * ih / rh;
+        let sb : i32 = bb * ih / rh;
+        var dl : i32 = bl * scale;
+        var dr : i32 = br * scale;
+        var dt : i32 = bt * scale;
+        var db : i32 = bb * scale;
+        if (dl + dr > w && dl + dr > 0) {
+            let keep : i32 = w;
+            dl = dl * keep / (dl + dr);
+            dr = keep - dl;
+        }
+        if (dt + db > h && dt + db > 0) {
+            let keep : i32 = h;
+            dt = dt * keep / (dt + db);
+            db = keep - dt;
+        }
+        let smw : i32 = iw - sl - sr;
+        let smh : i32 = ih - st - sb;
+        let dmw : i32 = w - dl - dr;
+        let dmh : i32 = h - dt - db;
+        let tw : i32 = (rw - bl - br) * scale;
+        let th : i32 = (rh - bt - bb) * scale;
+
+        // Corners.
+        UiPaint::stretch(mut px, pw, ph, img, 0, 0, sl, st, x, y, dl, dt, tint, alpha);
+        UiPaint::stretch(mut px, pw, ph, img, iw - sr, 0, sr, st, x + w - dr, y, dr, dt, tint, alpha);
+        UiPaint::stretch(mut px, pw, ph, img, 0, ih - sb, sl, sb, x, y + h - db, dl, db, tint, alpha);
+        UiPaint::stretch(
+            mut px,
+            pw,
+            ph,
+            img,
+            iw - sr,
+            ih - sb,
+            sr,
+            sb,
+            x + w - dr,
+            y + h - db,
+            dr,
+            db,
+            tint,
+            alpha
+        );
+
+        // Edges: repeated along their length.
+        self.span(mut px, pw, ph, img, sl, 0, smw, st, x + dl, y, dmw, dt, tw, dt, squeeze, tint, alpha);
+        self.span(
+            mut px,
+            pw,
+            ph,
+            img,
+            sl,
+            ih - sb,
+            smw,
+            sb,
+            x + dl,
+            y + h - db,
+            dmw,
+            db,
+            tw,
+            db,
+            squeeze,
+            tint,
+            alpha
+        );
+        self.span(mut px, pw, ph, img, 0, st, sl, smh, x, y + dt, dl, dmh, dl, th, squeeze, tint, alpha);
+        self.span(
+            mut px,
+            pw,
+            ph,
+            img,
+            iw - sr,
+            st,
+            sr,
+            smh,
+            x + w - dr,
+            y + dt,
+            dr,
+            dmh,
+            dr,
+            th,
+            squeeze,
+            tint,
+            alpha
+        );
+
+        // The middle.
+        self.span(
+            mut px,
+            pw,
+            ph,
+            img,
+            sl,
+            st,
+            smw,
+            smh,
+            x + dl,
+            y + dt,
+            dmw,
+            dmh,
+            tw,
+            th,
+            squeeze,
+            tint,
+            alpha
+        );
+    }
+
+    // One part of the nine: stretched when asked or when its tile has no size, repeated otherwise.
+    fn span(
+        self,
+        mut px : i32[],
+        pw : i32,
+        ph : i32,
+        img : Image,
+        sx : i32,
+        sy : i32,
+        sw : i32,
+        sh : i32,
+        dx : i32,
+        dy : i32,
+        dw : i32,
+        dh : i32,
+        tw : i32,
+        th : i32,
+        squeeze : bool,
+        tint : i32,
+        alpha : i32
+    ) : void {
+        if (squeeze || tw <= 0 || th <= 0) {
+            UiPaint::stretch(mut px, pw, ph, img, sx, sy, sw, sh, dx, dy, dw, dh, tint, alpha);
+            return;
+        }
+        UiPaint::tile(mut px, pw, ph, img, sx, sy, sw, sh, dx, dy, dw, dh, tw, th, tint, alpha);
+    }
+
+    fn pushMeta(
+        mut self,
+        kind : i32,
+        rw : i32,
+        rh : i32,
+        l : i32,
+        t : i32,
+        r : i32,
+        b : i32,
+        inner : i32
+    ) : void {
+        self.meta.push(kind);
+        self.meta.push(rw);
+        self.meta.push(rh);
+        self.meta.push(l);
+        self.meta.push(t);
+        self.meta.push(r);
+        self.meta.push(b);
+        self.meta.push(inner);
+    }
+
+    // Applies the `gui.scaling` of a `.mcmeta` to sprite `id`; a file that is not JSON is recorded and ignored.
+    fn readMeta(mut self, name : string, id : i32, info : ByteBuf) : void {
+        let doc : JsonDoc = JsonParser::parseBytes(info);
+        if (!doc.ok()) {
+            self.errors = "${self.errors}${name}.png.mcmeta: ${doc.error()}\n";
+            return;
+        }
+        let scaling : JsonValue = doc.field(doc.field(doc.root(), "gui"), "scaling");
+        if (!doc.isObject(scaling)) {
+            return;
+        }
+        let scaleType : string = doc.stringOr(doc.field(scaling, "type"), "stretch");
+        let at : i32 = id * UIS_STRIDE;
+        if (scaleType == "tile") {
+            self.meta.set(at + UIS_KIND, UI_TILE);
+        } else if (scaleType == "nine_slice") {
+            self.meta.set(at + UIS_KIND, UI_NINE_SLICE);
+        } else if (scaleType != "stretch") {
+            self.errors = "${self.errors}${name}.png.mcmeta: unknown scaling type ${scaleType}\n";
+            return;
+        }
+        self.meta.set(at + UIS_REF_W, doc.intOr(doc.field(scaling, "width"), self.meta.get(at + UIS_REF_W)));
+        self.meta.set(at + UIS_REF_H, doc.intOr(doc.field(scaling, "height"), self.meta.get(at + UIS_REF_H)));
+        let border : JsonValue = doc.field(scaling, "border");
+        if (doc.isNumber(border)) {
+            let n : i32 = doc.intOr(border, 0);
+            self.meta.set(at + UIS_LEFT, n);
+            self.meta.set(at + UIS_TOP, n);
+            self.meta.set(at + UIS_RIGHT, n);
+            self.meta.set(at + UIS_BOTTOM, n);
+        } else if (doc.isObject(border)) {
+            self.meta.set(at + UIS_LEFT, doc.intOr(doc.field(border, "left"), 0));
+            self.meta.set(at + UIS_TOP, doc.intOr(doc.field(border, "top"), 0));
+            self.meta.set(at + UIS_RIGHT, doc.intOr(doc.field(border, "right"), 0));
+            self.meta.set(at + UIS_BOTTOM, doc.intOr(doc.field(border, "bottom"), 0));
+        }
+        if (doc.boolOr(doc.field(scaling, "stretch_inner"), false)) {
+            self.meta.set(at + UIS_INNER, 1);
+        }
+    }
+}
