@@ -1,0 +1,362 @@
+// pack_source — a pack of files read by name: a zip archive, or a directory with an index.
+//
+// An asset importer wants three things of the place its files come from: the list of names (to find every texture
+// whether a model names it or not), the bytes of one name, and a number that changes when the pack does (to know a
+// cache made from it is stale). A resource pack, a game's jar and a directory a tool wrote all answer the same way, so
+// the importer does not know which it holds.
+//
+// Four kinds, a closed set, so one class that branches on the kind (a class cannot be stored in a trait-typed field):
+//   Zip     an archive read through `ZipReader`; its directory is the list of names.
+//   Memory  files added by `add`, kept in one buffer; for a pack a program makes itself (a default, a test).
+//   Stack   two packs, the first over the second: a name is the first's when it has it, else the second's; the list of
+//           names is both lists, each name once. Stacks nest, so any number of packs make one pack and the importer still
+//           sees a single place its files come from.
+//   Folder  a real directory. The standard library cannot list a directory, so the list is the file `pack_index.txt`
+//           at its root, one relative path per line (`PackSource::INDEX`); a file the index does not name is not in
+//           the pack, and a name that climbs out of the directory (`..`, a drive, a leading slash) is never read.
+//
+// A damaged or missing pack is a pack that is not `ok`, and every read of it answers false: it never aborts.
+
+use std::io::path::Path;
+use std::lang::IOException;
+
+use crate::core::collections::vec::Vec;
+use crate::core::id::string_id::{StringId, StringInterner};
+use crate::data::archive::zip_reader::ZipReader;
+use crate::data::bytes::ByteBuf;
+use crate::data::files::DataFiles;
+use crate::data::text::DataText;
+
+// The seed and prime of 64-bit FNV-1a, the stamp's mixing.
+const PACK_FNV_BASIS : i64 = -3750763034362895579;
+const PACK_FNV_PRIME : i64 = 1099511628211;
+
+// The most names an index may list; a longer one is taken for damaged.
+const PACK_MAX_NAMES : i32 = 1000000;
+
+/** What backs a pack. */
+pub enum PackKind as i8 {
+    Zip = 0,
+    Folder = 1,
+    Memory = 2,
+    Stack = 3,
+
+    /** The kind's name, for messages. */
+    pub fn label(self) : string {
+        return match self {
+            PackKind::Zip => "zip",
+            PackKind::Folder => "folder",
+            PackKind::Memory => "memory",
+            PackKind::Stack => "stack",
+        };
+    }
+}
+
+/** A pack of files: names, bytes by name, and a stamp. */
+pub class PackSource {
+    kind  : PackKind;
+    root  : string;
+    zip   : ZipReader;
+    names : StringInterner;
+    good  : bool = false;
+    why   : string;
+    data  : ByteBuf;
+    start : Vec<i32>;
+    top   : PackSource | null;
+    below : PackSource | null;
+
+    /** The index file at the root of a folder pack. */
+    pub static fn indexName() : string {
+        return "pack_index.txt";
+    }
+
+    /** The path that makes an empty pack in memory (see `memory`). */
+    pub static fn memoryPath() : string {
+        return ":memory:";
+    }
+
+    /** An empty pack in memory, `ok` from the start; fill it with `add`. */
+    pub static fn memory() : PackSource {
+        return new PackSource(PackSource::memoryPath());
+    }
+
+    /** Opens the pack at `path`: a directory is a folder pack, anything else is read as a zip archive. Check `ok`. */
+    constructor(path : string) {
+        self.root = path;
+        self.names = new StringInterner();
+        self.why = "";
+        self.data = new ByteBuf(16);
+        self.start = new Vec<i32>();
+        self.start.push(0);
+        self.top = null;
+        self.below = null;
+        if (path == PackSource::memoryPath()) {
+            self.kind = PackKind::Memory;
+            self.zip = new ZipReader("");
+            self.good = true;
+        } else if (Path::from(path).isDirectory()) {
+            self.kind = PackKind::Folder;
+            self.zip = new ZipReader("");
+            self.good = self.readIndex();
+        } else {
+            self.kind = PackKind::Zip;
+            self.zip = new ZipReader(path);
+            self.good = self.zip.isOpen();
+            if (!self.good) {
+                self.why = "not a readable zip archive: ${path}";
+            }
+        }
+    }
+
+    /**
+     * The pack that is `top` over `below`: it is `ok` when both are. Each name is listed once, `top`'s first.
+     * (A stack of three is `new PackSource(own a, own new PackSource(own b, own c))`, written with a name for the inner one.)
+     */
+    constructor(own top : PackSource, own below : PackSource) {
+        self.root = "stack";
+        self.names = new StringInterner();
+        self.why = "";
+        self.data = new ByteBuf(16);
+        self.start = new Vec<i32>();
+        self.start.push(0);
+        self.kind = PackKind::Stack;
+        self.zip = new ZipReader("");
+        self.good = top.ok() && below.ok();
+        if (!top.ok()) {
+            self.why = top.problem();
+        } else if (!below.ok()) {
+            self.why = below.problem();
+        }
+        if (self.good) {
+            for (i of 0..top.count()) {
+                self.names.intern(DataText::copy(top.name(i)));
+            }
+            for (i of 0..below.count()) {
+                if (self.names.find(below.name(i)).isNone()) {
+                    self.names.intern(DataText::copy(below.name(i)));
+                }
+            }
+        }
+        self.top = top;
+        self.below = below;
+    }
+
+    /** True when the pack opened and its list of names is usable. */
+    pub fn ok(self) : bool {
+        return self.good;
+    }
+
+    /** Why the pack did not open, or an empty string. */
+    pub fn problem(self) : string {
+        return self.why;
+    }
+
+    /** What backs the pack. */
+    pub fn backing(self) : PackKind {
+        return self.kind;
+    }
+
+    /** The path the pack was opened from. */
+    pub fn path(self) : string {
+        return self.root;
+    }
+
+    /** How many names the pack lists. */
+    pub fn count(self) : i32 {
+        if (!self.good) {
+            return 0;
+        }
+        return match self.kind {
+            PackKind::Zip => self.zip.count(),
+            PackKind::Folder => self.names.len(),
+            PackKind::Memory => self.names.len(),
+            PackKind::Stack => self.names.len(),
+        };
+    }
+
+    /** The name of entry `i` (borrowed; copy it to keep it). */
+    pub fn name(self, i : i32) : string {
+        return match self.kind {
+            PackKind::Zip => self.zip.name(i),
+            PackKind::Folder => self.names.name(StringId { raw: i }),
+            PackKind::Memory => self.names.name(StringId { raw: i }),
+            PackKind::Stack => self.names.name(StringId { raw: i }),
+        };
+    }
+
+    /** True when the pack lists `name`. */
+    pub fn has(self, name : string) : bool {
+        if (!self.good) {
+            return false;
+        }
+        return match self.kind {
+            PackKind::Zip => self.zip.has(name),
+            PackKind::Folder => !self.names.find(name).isNone(),
+            PackKind::Memory => !self.names.find(name).isNone(),
+            PackKind::Stack => !self.names.find(name).isNone(),
+        };
+    }
+
+    /** Reads the file called `name` into `out` (replacing its contents); false when the pack lacks it or it cannot be read. */
+    pub fn readNamed(mut self, name : string, mut out : ByteBuf) : bool {
+        if (!self.good) {
+            return false;
+        }
+        if (self.kind == PackKind::Zip) {
+            return self.zip.readNamed(name, mut out);
+        }
+        if (self.kind == PackKind::Stack) {
+            let first : PackSource | null = self.top;
+            if (first != null && first.has(name)) {
+                return first.readNamed(name, mut out);
+            }
+            let second : PackSource | null = self.below;
+            if (second != null) {
+                return second.readNamed(name, mut out);
+            }
+            return false;
+        }
+        if (self.kind == PackKind::Memory) {
+            let id : StringId = self.names.find(name);
+            if (id.isNone()) {
+                return false;
+            }
+            out.clear();
+            out.pushRange(self.data, self.start.get(id.raw), self.start.get(id.raw + 1));
+            return true;
+        }
+        if (self.names.find(name).isNone() || PackSource::climbs(name)) {
+            return false;
+        }
+        try {
+            let bytes : ByteBuf = DataFiles::read("${self.root}/${name}");
+            out.clear();
+            out.pushRange(bytes, 0, bytes.len());
+            return true;
+        } catch e : IOException {
+            return false;
+        }
+    }
+
+    /** Adds the file `name` with `bytes` to a pack in memory; false for a pack of another kind or a name already there. */
+    pub fn add(mut self, name : string, bytes : ByteBuf) : bool {
+        if (self.kind != PackKind::Memory || !self.names.find(name).isNone()) {
+            return false;
+        }
+        self.names.intern(DataText::copy(name));
+        self.data.pushRange(bytes, 0, bytes.len());
+        self.start.push(self.data.len());
+        return true;
+    }
+
+    /**
+     * A number that changes when the pack's list of names or the size of one of its files does (and, for a folder, when
+     * a file was written again). A cache made from the pack is kept with it; 0 for a pack that is not `ok`.
+     */
+    pub fn stamp(self) : i32 {
+        if (!self.good) {
+            return 0;
+        }
+        if (self.kind == PackKind::Stack) {
+            let first : PackSource | null = self.top;
+            let second : PackSource | null = self.below;
+            if (first == null || second == null) {
+                return 0;
+            }
+            return first.stamp() * 31 + second.stamp() * 7 + 1;
+        }
+        var h : i64 = PACK_FNV_BASIS;
+        for (i of 0..self.count()) {
+            let n : string = self.name(i);
+            for (k of 0..(n.byteLength as i32)) {
+                h = (h ^ (n.byteAt(k) as i64)) * PACK_FNV_PRIME;
+            }
+            h = (h ^ self.sizeOf(i)) * PACK_FNV_PRIME;
+        }
+        return ((h >> 32) ^ h) as i32;
+    }
+
+    // The size of entry `i`, mixed with the time it was written for a folder (a zip's directory has no reliable time).
+    fn sizeOf(self, i : i32) : i64 {
+        if (self.kind == PackKind::Zip) {
+            return self.zip.sizeOf(i) as i64;
+        }
+        if (self.kind == PackKind::Memory) {
+            return (self.start.get(i + 1) - self.start.get(i)) as i64;
+        }
+        let file : Path = Path::from("${self.root}/${self.name(i)}");
+        try {
+            return file.size() * 31 + file.lastModified();
+        } catch e : IOException {
+            return 0;
+        }
+    }
+
+    /** Closes the pack. */
+    pub fn close(mut self) : void {
+        let first : PackSource | null = self.top;
+        if (first != null) {
+            first.close();
+        }
+        let second : PackSource | null = self.below;
+        if (second != null) {
+            second.close();
+        }
+        self.zip.close();
+        self.good = false;
+    }
+
+    // True for a name that would leave the pack's directory: a `..` part, a leading slash or a drive.
+    static fn climbs(name : string) : bool {
+        let n : i32 = name.byteLength as i32;
+        if (n == 0 || name.byteAt(0) == 47 || name.byteAt(0) == 92) {
+            return true;
+        }
+        for (i of 0..n) {
+            let b : i32 = name.byteAt(i) as i32;
+            if (b == 58) {
+                return true;
+            }
+            let atStart : bool = i == 0 || name.byteAt(i - 1) == 47 || name.byteAt(i - 1) == 92;
+            if (atStart && b == 46 && i + 1 < n && name.byteAt(i + 1) == 46) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Reads `pack_index.txt`: one name a line, blank lines skipped; false (with a reason) when absent or empty.
+    fn readIndex(mut self) : bool {
+        var raw : ByteBuf = new ByteBuf(16);
+        try {
+            raw = DataFiles::read("${self.root}/${PackSource::indexName()}");
+        } catch e : IOException {
+            self.why = "the folder has no ${PackSource::indexName()}: ${self.root}";
+            return false;
+        }
+        var start : i32 = 0;
+        for (i of 0..(raw.len() + 1)) {
+            let end : bool = i == raw.len();
+            if (!end && raw.get(i) != 10) {
+                continue;
+            }
+            var to : i32 = i;
+            if (to > start && raw.get(to - 1) == 13) {
+                to = to - 1;
+            }
+            if (to > start) {
+                if (self.names.len() >= PACK_MAX_NAMES) {
+                    self.why = "the index lists too many files: ${self.root}";
+                    return false;
+                }
+                self.names.intern(DataText::fromBytes(raw, start, to));
+            }
+            start = i + 1;
+        }
+        if (self.names.len() == 0) {
+            self.why = "the index lists no file: ${self.root}";
+            return false;
+        }
+        return true;
+    }
+}

@@ -1,0 +1,279 @@
+// data_pack — checks for PackSource: a zip archive and a folder with an index answer the same questions.
+//
+// The zip is built with `ZipMaker` of the zip suite, the folder is written here. What is checked is what an importer
+// relies on: the list of names, the bytes of one name, the stamp changing with the pack, and every refusal (no index,
+// an empty index, a name that climbs out of the folder, a file the index does not name, a file the index names but the
+// disk lacks) answering false instead of aborting.
+
+use std::io::Path;
+use std::lang::IOException;
+
+use ludax::{ByteBuf, Checks, DataFiles, DataText, PackKind, PackSource};
+
+use crate::data_zip::ZipMaker;
+use crate::generic_support::{gsNoise, gsSame, gsText};
+
+/** The PackSource checks. */
+pub class PackSuite {
+    /** Runs every check of the suite. */
+    pub static fn run(mut c : Checks) : void {
+        packZipChecks(mut c);
+        packFolderChecks(mut c);
+        packRefusalChecks(mut c);
+        packMemoryChecks(mut c);
+        packStackChecks(mut c);
+    }
+}
+
+// Writes `bytes` to `path`; false when it cannot be written.
+fn packPut(path : string, bytes : ByteBuf) : bool {
+    try {
+        DataFiles::write(path, bytes);
+        return true;
+    } catch e : IOException {
+        return false;
+    }
+}
+
+// Removes a file or an empty folder, ignoring failure: a leftover only shows in the next run's names.
+fn packRemove(path : string) : void {
+    try {
+        Path::from(path).delete();
+    } catch e : IOException {
+        // Nothing to clean.
+    }
+}
+
+// A folder pack at `dir` holding `a/one.txt` and `b.bin`, the index naming `index` as well.
+fn packMakeFolder(dir : string, text : ByteBuf, noise : ByteBuf, extraIndexLine : string) : bool {
+    try {
+        Path::from("${dir}/a").mkdirs();
+    } catch e : IOException {
+        return false;
+    }
+    var index : string = "a/one.txt\r\n\r\nb.bin\n";
+    if (extraIndexLine.byteLength > 0) {
+        index = "${index}${extraIndexLine}\n";
+    }
+    return packPut("${dir}/a/one.txt", text) && packPut("${dir}/b.bin", noise)
+        && packPut("${dir}/${PackSource::indexName()}", DataText::toBytes(index));
+}
+
+fn packCleanFolder(dir : string) : void {
+    packRemove("${dir}/a/one.txt");
+    packRemove("${dir}/b.bin");
+    packRemove("${dir}/${PackSource::indexName()}");
+    packRemove("${dir}/a");
+    packRemove(dir);
+}
+
+fn packZipChecks(mut c : Checks) : void {
+    let path : string = "ludax_test_pack.zip";
+    let text : ByteBuf = gsText(3000, 7);
+    let noise : ByteBuf = gsNoise(900, 8);
+    let zip : ZipMaker = new ZipMaker();
+    zip.addDeflated("a/one.txt", text);
+    zip.addStored("b.bin", noise);
+    c.that("pack: the test zip is written", packPut(path, zip.bytes("")));
+
+    let pack : PackSource = new PackSource(path);
+    c.that("pack zip: opens", pack.ok());
+    c.that("pack zip: is a zip", pack.backing() == PackKind::Zip);
+    c.that("pack zip: lists both names", pack.count() == 2);
+    c.that("pack zip: has a name", pack.has("a/one.txt") && !pack.has("a/two.txt"));
+    let out : ByteBuf = new ByteBuf(16);
+    c.that(
+        "pack zip: reads a deflated entry",
+        pack.readNamed("a/one.txt", mut out) && gsSame(out, text)
+    );
+    c.that(
+        "pack zip: reads a stored entry",
+        pack.readNamed("b.bin", mut out) && gsSame(out, noise)
+    );
+    c.that("pack zip: an absent name is false", !pack.readNamed("nothing", mut out));
+    let stamp : i32 = pack.stamp();
+    c.that("pack zip: the stamp is stable", stamp == pack.stamp() && stamp != 0);
+    pack.close();
+    c.that(
+        "pack zip: a closed pack reads nothing",
+        !pack.readNamed("b.bin", mut out) && pack.count() == 0
+    );
+
+    let longer : ZipMaker = new ZipMaker();
+    longer.addDeflated("a/one.txt", text);
+    longer.addStored("b.bin", noise);
+    longer.addStored("c.bin", noise);
+    c.that("pack: the longer zip is written", packPut(path, longer.bytes("")));
+    let other : PackSource = new PackSource(path);
+    c.that("pack zip: the stamp changes with the names", other.ok() && other.stamp() != stamp);
+    other.close();
+    packRemove(path);
+
+    let missing : PackSource = new PackSource("ludax_test_pack_missing.zip");
+    c.that(
+        "pack zip: a missing file is not ok and says why",
+        !missing.ok() && missing.problem().byteLength > 0
+    );
+    c.that("pack zip: a missing file lists nothing", missing.count() == 0 && !missing.has("b.bin"));
+}
+
+fn packFolderChecks(mut c : Checks) : void {
+    let dir : string = "ludax_test_pack_dir";
+    let text : ByteBuf = gsText(2000, 5);
+    let noise : ByteBuf = gsNoise(700, 6);
+    c.that("pack: the test folder is written", packMakeFolder(dir, text, noise, ""));
+
+    let pack : PackSource = new PackSource(dir);
+    c.that("pack folder: opens", pack.ok());
+    c.that("pack folder: is a folder", pack.backing() == PackKind::Folder);
+    c.that(
+        "pack folder: lists the index, blank lines skipped, CRLF trimmed",
+        pack.count() == 2 && pack.name(0) == "a/one.txt" && pack.name(1) == "b.bin"
+    );
+    c.that("pack folder: has a name", pack.has("b.bin") && !pack.has("c.bin"));
+    let out : ByteBuf = new ByteBuf(16);
+    c.that(
+        "pack folder: reads a file in a subfolder",
+        pack.readNamed("a/one.txt", mut out) && gsSame(out, text)
+    );
+    c.that(
+        "pack folder: reads a file at the root",
+        pack.readNamed("b.bin", mut out) && gsSame(out, noise)
+    );
+    let stamp : i32 = pack.stamp();
+    c.that("pack folder: the stamp is stable", stamp == pack.stamp() && stamp != 0);
+    pack.close();
+
+    c.that(
+        "pack: the folder is rewritten with a file more",
+        packMakeFolder(dir, text, noise, "c.bin")
+    );
+    let more : PackSource = new PackSource(dir);
+    c.that(
+        "pack folder: the stamp changes with the index",
+        more.ok() && more.count() == 3 && more.stamp() != stamp
+    );
+    c.that(
+        "pack folder: a file the index names but the disk lacks is false",
+        !more.readNamed("c.bin", mut out)
+    );
+    more.close();
+    packCleanFolder(dir);
+}
+
+fn packRefusalChecks(mut c : Checks) : void {
+    let dir : string = "ludax_test_pack_refuse";
+    let text : ByteBuf = gsText(300, 1);
+    let noise : ByteBuf = gsNoise(300, 2);
+    c.that(
+        "pack: the refusal folder is written",
+        packMakeFolder(dir, text, noise, "../escape.txt")
+    );
+    c.that(
+        "pack: a file outside the folder exists to be refused",
+        packPut("ludax_test_pack_escape.txt", text)
+    );
+    let pack : PackSource = new PackSource(dir);
+    let out : ByteBuf = new ByteBuf(16);
+    c.that(
+        "pack folder: a name that climbs out is never read",
+        pack.ok() && !pack.readNamed("../escape.txt", mut out)
+    );
+    c.that(
+        "pack folder: a file the index does not name is never read",
+        !pack.readNamed("a", mut out)
+    );
+    pack.close();
+    packRemove("ludax_test_pack_escape.txt");
+    packCleanFolder(dir);
+
+    let emptyDir : string = "ludax_test_pack_empty";
+    try {
+        Path::from(emptyDir).mkdirs();
+    } catch e : IOException {
+        // The checks below report the folder as missing.
+    }
+    let noIndex : PackSource = new PackSource(emptyDir);
+    c.that(
+        "pack folder: no index is not ok and says why",
+        !noIndex.ok() && noIndex.problem().byteLength > 0
+    );
+    c.that("pack folder: no index lists nothing", noIndex.count() == 0 && !noIndex.has("a"));
+    c.that(
+        "pack: the empty index is written",
+        packPut("${emptyDir}/${PackSource::indexName()}", DataText::toBytes("\n\n"))
+    );
+    let blank : PackSource = new PackSource(emptyDir);
+    c.that("pack folder: an index naming nothing is not ok", !blank.ok());
+    packRemove("${emptyDir}/${PackSource::indexName()}");
+    packRemove(emptyDir);
+}
+
+fn packMemoryChecks(mut c : Checks) : void {
+    let pack : PackSource = PackSource::memory();
+    let text : ByteBuf = gsText(500, 9);
+    let noise : ByteBuf = gsNoise(64, 10);
+    c.that(
+        "pack memory: starts ok and empty",
+        pack.ok() && pack.count() == 0 && pack.backing() == PackKind::Memory
+    );
+    c.that("pack memory: adds files", pack.add("x/a.txt", text) && pack.add("b.bin", noise));
+    c.that("pack memory: a name twice is refused", !pack.add("b.bin", text));
+    c.that(
+        "pack memory: lists them in order",
+        pack.count() == 2 && pack.name(0) == "x/a.txt" && pack.name(1) == "b.bin"
+    );
+    let out : ByteBuf = new ByteBuf(16);
+    c.that(
+        "pack memory: reads each back",
+        pack.readNamed("x/a.txt", mut out) && gsSame(out, text) && pack.readNamed("b.bin", mut out)
+            && gsSame(out, noise)
+    );
+    c.that("pack memory: an absent name is false", !pack.readNamed("c", mut out) && !pack.has("c"));
+    let stamp : i32 = pack.stamp();
+    c.that(
+        "pack memory: the stamp changes with a file added",
+        pack.add("c", text) && pack.stamp() != stamp
+    );
+    let zipped : PackSource = new PackSource("ludax_test_pack_never_there.zip");
+    c.that("pack: only a memory pack takes files", !zipped.add("a", text));
+}
+
+// Two packs in memory, one over the other.
+fn packStackChecks(mut c : Checks) : void {
+    let upper : PackSource = PackSource::memory();
+    let lower : PackSource = PackSource::memory();
+    let a : ByteBuf = gsText(100, 21);
+    let b : ByteBuf = gsText(120, 22);
+    let only : ByteBuf = gsNoise(32, 23);
+    upper.add("shared.txt", a);
+    upper.add("top.bin", only);
+    lower.add("shared.txt", b);
+    lower.add("bottom.txt", b);
+    let both : PackSource = new PackSource(own upper, own lower);
+    c.that(
+        "pack stack: is ok when both are, and says what it is",
+        both.ok() && both.backing() == PackKind::Stack
+    );
+    c.that("pack stack: lists each name once", both.count() == 3);
+    let out : ByteBuf = new ByteBuf(16);
+    c.that(
+        "pack stack: a name in both is the upper pack's",
+        both.readNamed("shared.txt", mut out) && gsSame(out, a)
+    );
+    c.that(
+        "pack stack: a name only below is read from below",
+        both.readNamed("bottom.txt", mut out) && gsSame(out, b)
+    );
+    c.that(
+        "pack stack: a name in neither is absent",
+        !both.has("none") && !both.readNamed("none", mut out)
+    );
+    let broken : PackSource = new PackSource("no/such/pack.zip");
+    let ok : PackSource = PackSource::memory();
+    let failed : PackSource = new PackSource(own broken, own ok);
+    c.that(
+        "pack stack: a layer that did not open spoils it, with its reason",
+        !failed.ok() && failed.problem().byteLength > 0
+    );
+}
