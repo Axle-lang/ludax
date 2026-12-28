@@ -32,7 +32,7 @@ axle build -O 3
   cannot list a directory because the standard library has no call for that).
 - It shows no picture. Meshes, textures and animations are only counted and compared; drawing them is the render
   layer's job.
-- Only the importers' supported parts are used: see the header of `src/data/model/gltf_import.axle` for what glTF
+- Only the importers' supported parts are used: see the header of `src/data/model/importers/gltf_import.axle` for what glTF
   features are and are not read (no sparse accessors, morph targets or JPEG pictures).
 
 ## Files

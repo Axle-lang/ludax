@@ -2,7 +2,7 @@
 
 ## 1. Contract
 
-`LuxUpscale` (`src/render/lux/temporal/lux_upscale.axle`) rebuilds a picture at the output's size from a smaller
+`LuxUpscale` (`src/render/image/reuse/lux_upscale.axle`) rebuilds a picture at the output's size from a smaller
 picture computed each frame with every sample shifted by the same sub-pixel offset. It knows nothing of cameras: the
 program gives, per computed pixel, its previous screen position, its distance to the previous and present eye, and the
 most samples its output pixels may keep (`LUX_MOTION_STRIDE` floats, written by `luxMotionWrite`). How it is fed is a
@@ -52,7 +52,7 @@ its output rows read, then rebuilds its rows); `finish` makes the output the his
 the finished picture (`splat`, `luxDrawSprites`), and the display composes it, its bloom taken from the computed picture
 (`LumenPost.fitUpscaled`), straight into the window's pixels. The particles are written down (`LuxSpriteUndo`) and given
 back by `unsplat` at the top of the next frame, before the picture is read as the history: they **never** reach the
-upscaler's history, so a moving sprite leaves no trail (`src/render/lux/sprite/lux_sprites.axle`, dusk's `session.axle`).
+upscaler's history, so a moving sprite leaves no trail (`src/render/image/post/lux_sprites.axle`, dusk's `session.axle`).
 A change of the computed size keeps the
 output history (the view keeps converging); a change of the output size starts it again.
 

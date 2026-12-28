@@ -57,7 +57,7 @@ and since both are increasing functions of the elevation, `slope(d) > horizon[b]
 clear(d):
     if d_y <= low:  return false          low = min_b sine[b]: under every horizon
     if d_y >  top:  return true           top = max_b sine[b]: over every horizon
-    b = floor(atan2Quick(d_x, d_z) / 2 pi * 720)
+    b = floor(FastMath32::atan2Coarse(d_x, d_z) / 2 pi * 720)
     return d_y > sine[b]
 ```
 
@@ -68,7 +68,7 @@ clear(d):
 | Rebuild | `O(C (S + 4 + w))`: `C` chunks (625), `S` sections scanned from the top, `w` bins covered | 720 floats |
 | | about 0.1 ms a frame | |
 | `clear`, ray below `low` or above `top` | two comparisons | — |
-| `clear`, ray in the horizon band | one `atan2Quick` (a division and a five-term polynomial), one load | — |
+| `clear`, ray in the horizon band | one `FastMath32::atan2Coarse` (a division and a five-term polynomial), one load | — |
 
 ## 4. Observations
 
@@ -91,7 +91,7 @@ the column's top.
 | Date | Change | Cost a ray |
 |---|---|---|
 | 2026-11-10 | first version: slopes, exact `atan2` | 18 ns |
-| 2026-11-10 | `atan2Quick` for the bearing | about 14 ns |
+| 2026-11-10 | `FastMath32::atan2Coarse` for the bearing | about 14 ns |
 | 2026-11-10 | sines, `low` and `top` | under 1 ns outside the horizon band |
 
 ## 7. Source

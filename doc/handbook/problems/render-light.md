@@ -1,13 +1,13 @@
-# Problems of light and display (`src/render/pathlight`, `src/render/lux`)
+# Problems of light and display (`src/render/{environment,surface,image}`, `src/render/{layers,environment,surface,image}`)
 
 A glossary of needs: "I want X" -> the mathematical or algorithmic means the code uses, and what it costs in CPU and RAM. Every
 formula, constant and complexity below was read in the file named in **Where**; a claim that could not be checked is marked
 `UNVERIFIED`. Line numbers are those of the working tree when this file was written (`path:line` or `path:first-last`).
 
-Zone: `src/render/pathlight/*.axle` (bloom, a-trous filter, sky grid, sky, clouds, celestial bodies, face cache, sparse light,
-shading, shafts, post, noise, camera), `src/render/lux/**` (graph, cache, key, scheduler, budget, tiles, view, simd, ocean, fft,
+Zone: `src/render/{environment,surface,image}/*.axle` (bloom, a-trous filter, sky grid, sky, clouds, celestial bodies, face cache, sparse light,
+shading, shafts, post, noise, camera), `src/render/{layers,environment,surface,image}/**` (graph, cache, key, scheduler, budget, tiles, view, simd, ocean, fft,
 look, thin, medium, interface, immersion, sprites, clip, upscale) and the two files of `src/core/field` that the lux looks read
-(`lux_field.axle`, `lux_noise.axle`), plus `atan2Quick`/`asinQuick` of `src/core/math/trig.axle` which the sky uses.
+(`field.axle`, calx's `LatticeNoise32`), plus calx's `FastMath32::atan2Coarse`, which the sky uses.
 
 Symbols used throughout: `P` pixels of the picture (921 600 at 1280 x 720), `W x H` its sides, `s` stride between samples, `L` layers
 of a lux graph, `E` edges (reads and writes) of that graph, `N` the side of an FFT grid, `n` samples. Costs marked "measured" are
@@ -36,7 +36,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Why this and not another:** handbook 08 §3.1: the arithmetic mean would let a small bright sun darken the whole landscape. Reading
   one pixel in 16 gives the mean of all "to the third digit" (`pathlight_post.axle:253-255`). Ledger §5 row 2 records "meter on 1
   pixel in 16" inside the 67 -> 53 ms step. No rejected alternative to the geometric mean is measured.
-- **Where:** `src/render/pathlight/pathlight_post.axle:44-49,57-69,247-285`.
+- **Where:** `src/render/image/post/pathlight_post.axle:44-49,57-69,247-285`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.1.
 
 ### L-02. I want brightness to settle in about a tenth of a second, so turning toward the sun does not drift but a lantern flash does not pump
@@ -48,7 +48,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Why this and not another:** the file explains the two bounds (fast enough not to follow a turn toward the sun, slow enough not to pump
   on a lantern flash, `pathlight_post.axle:3-7`); the choice of a linear share over an exponential is stated, not compared:
   `not documented`.
-- **Where:** `src/render/pathlight/pathlight_post.axle:27-32,285-291`.
+- **Where:** `src/render/image/post/pathlight_post.axle:27-32,285-291`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.1 (the doc says the game caps exposure at 4; that cap is not in this file, see Doubts).
 
 ### L-03. I want light above display white to spill round its source like a lens glow
@@ -64,7 +64,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   about `7 P` bytes (6.4 MB at 1280 x 720, `doc/handbook/render/08-display.md` §5; derived from `PostPlanes`, `pathlight_post.axle:112-127`).
   Measured: bright + two blurs + coarse levels + fold 4.2 ms one thread (handbook 08 §5).
 - **Why this and not another:** the source comment gives only the physics (`pathlight_post.axle:7-9`); the cost alternatives are in L-04.
-- **Where:** `src/render/pathlight/pathlight_post.axle:41-42,90-97,457-486`, `src/render/pathlight/pathlight_bloom.axle:12-15,111-167`.
+- **Where:** `src/render/image/post/pathlight_post.axle:41-42,90-97,457-486`, `src/render/image/post/pathlight_bloom.axle:12-15,111-167`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.2.
 
 ### L-04. I want the bloom to cost one texture read per pixel, not four
@@ -80,7 +80,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   display, of which this is one step (the ledger does not split the step).
 - **Why this and not another:** ledger §5 row 1 "4 bloom levels read bilinearly: 16 + 16 loads, 3 pow, 67 to 70 ms: no", row 4 "one bloom
   level ... 15 + 3 loads ... 21 ms: yes".
-- **Where:** `src/render/pathlight/pathlight_bloom.axle:34-94`, `src/render/pathlight/pathlight_post.axle:429-455,409-419`.
+- **Where:** `src/render/image/post/pathlight_bloom.axle:34-94`, `src/render/image/post/pathlight_post.axle:429-455,409-419`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.2; `standards/01-hot-loop-rules.md` R5.
 
 ### L-05. I want to read a bloom level at exactly twice its size without a floor, a clamp or four loads a pixel
@@ -95,7 +95,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   read per pixel (`pathlight_post.axle:582-597`).
 - **Why this and not another:** hot-loop rules R4/R6 (bind fields, hoist what is constant along a row) in handbook 08 §4; no measured
   comparison of this step alone.
-- **Where:** `src/render/pathlight/pathlight_bloom.axle:34-94`, `src/render/pathlight/pathlight_post.axle:511-567,598-619`.
+- **Where:** `src/render/image/post/pathlight_bloom.axle:34-94`, `src/render/image/post/pathlight_post.axle:511-567,598-619`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.6.
 
 ### L-06. I want a lamp to glow without flooding the picture
@@ -105,7 +105,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(P)` loads (12 floats per level-1 pixel, 3 for each of the 4 source pixels) a frame; no extra memory.
 - **Why this and not another:** `not documented` beyond the constant's comment, "a lamp glows, it does not flood the picture"
   (`pathlight_post.axle:41-42`).
-- **Where:** `src/render/pathlight/pathlight_post.axle:41-42,458-486`.
+- **Where:** `src/render/image/post/pathlight_post.axle:41-42,458-486`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.2 (the cap 6 is shown in the formula).
 
 ### L-07. I want a tone curve that keeps hue and rolls highlights off smoothly, without an `exp` per pixel
@@ -119,7 +119,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   for the table alone.
 - **Why this and not another:** comment `pathlight_post.axle:9-11`: "the curve and the encode are smooth, so interpolating a table of them is
   exact to well under one 8-bit code, and a table lookup is much cheaper than a power function a million times a frame". Ledger §5.
-- **Where:** `src/render/pathlight/pathlight_post.axle:51-55,105-106,229-243,640-649,737-746`; `src/render/light/light_color.axle:24-53`.
+- **Where:** `src/render/image/post/pathlight_post.axle:51-55,105-106,229-243,640-649,737-746`; `src/render/light/light_color.axle:24-53`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.3.
 
 ### L-08. I want the sRGB transfer function for a million pixels a frame without `pow`
@@ -137,7 +137,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   (display total, with other changes in the same row).
 - **Why this and not another:** ledger §5: compose-then-pack with 3 `pow` 67-70 ms (no); sqrt-indexed table 44 ms (superseded by the integer
   table). The handbook gives the reasoning for the split at 1/16 (steepest near black, `doc/handbook/render/08-display.md` §3.7).
-- **Where:** `src/render/pathlight/pathlight_post.axle:99-103,224-228,748-757,798-814`.
+- **Where:** `src/render/image/post/pathlight_post.axle:99-103,224-228,748-757,798-814`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.4, §3.7.
 
 ### L-09. I want to compose, tone, encode, dither and pack a pixel in one pass with no float-to-int for the code
@@ -153,18 +153,18 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   no intermediate display buffer.
 - **Why this and not another:** the general path (`compose` + `pack`, 3 `sqrt` a pixel, a display buffer of `3P` floats, 11 MB at 720p) is kept
   for any other scale and for the raw view: handbook 08 §4-5.
-- **Where:** `src/render/pathlight/pathlight_post.axle:497-658` (fused), `661-693,760-786` (general).
+- **Where:** `src/render/image/post/pathlight_post.axle:497-658` (fused), `661-693,760-786` (general).
 - **Docs:** `doc/handbook/render/08-display.md` §4; `standards/01-hot-loop-rules.md` R4, R6.
 
 ### L-10. I want 8-bit gradients without banding and without shimmer on a still picture
 - **Means:** a fixed 64 x 64 tile of hashed noise added before rounding, the same on every frame, read with two masks.
-- **Mathematics:** `dither(tx, ty) = lnUnit(tx, ty, 0, 977) - 0.5` in `[-0.5, 0.5)`; index `((y & 63) * 64) + (x & 63)`; the amplitude is one display
+- **Mathematics:** `dither(tx, ty) = LatticeNoise32::corner(tx, ty, 0, 977) - 0.5` in `[-0.5, 0.5)`; index `((y & 63) * 64) + (x & 63)`; the amplitude is one display
   code (`pkCode`: `v*255 + n + 0.5`).
 - **Instructions:** two bit masks instead of a hash per output pixel; the integer twin `grain = floor(256 dither)` is built once from the tile.
 - **Cost:** 4096 `f32` + 4096 `i32` = 32 768 bytes; `O(1)` a pixel. 
 - **Why this and not another:** comment `pathlight_post.axle:189-190`: "the same noise for every frame, so a still picture does not shimmer, read
   with two masks instead of hashed for every output pixel". A random dither per frame is the implied alternative; no measurement.
-- **Where:** `src/render/pathlight/pathlight_post.axle:71-75,189-195,213-223,821-830`.
+- **Where:** `src/render/image/post/pathlight_post.axle:71-75,189-195,213-223,821-830`.
 - **Docs:** `doc/handbook/render/08-display.md` §3.5.
 
 ### L-11. I want a dark vignette, highlights that desaturate as they clip, and a touch of contrast
@@ -176,7 +176,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Why this and not another:** `not documented` beyond "like film: a lantern on grass goes yellow-white, not neon" (`pathlight_post.axle:701-702`).
   Note `compose` uses `saturate((peak - knee)/(peak + range))` through `lerp` while `composeWords` uses `min(..., 1)` inside the `peak > knee` branch;
   the same result for `peak > knee` (the ratio is positive there).
-- **Where:** `src/render/pathlight/pathlight_post.axle:77-88,621-639,697-713`.
+- **Where:** `src/render/image/post/pathlight_post.axle:77-88,621-639,697-713`.
 - **Docs:** `doc/handbook/render/08-display.md` (chain, §2; the constants themselves are not derived there: `MISSING` for the highlight law).
 
 ### L-12. I want back the detail an upscaled picture loses, without halos on edges
@@ -188,7 +188,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** 4 neighbour loads per channel, `O(P)`; no memory. Measured: not given.
 - **Why this and not another:** comment `pathlight_post.axle:715-718`: a picture drawn at half size and scaled up with a resampled history is
   softer; this "takes back about what that cost". No alternative documented.
-- **Where:** `src/render/pathlight/pathlight_post.axle:34-35,574-578,715-735,789-796`.
+- **Where:** `src/render/image/post/pathlight_post.axle:34-35,574-578,715-735,789-796`.
 - **Docs:** `doc/handbook/render/08-display.md` §4-5 mention the sharpen's neighbour loads only; the formula, the share 0.6 and the clamp are `MISSING`.
 
 ### L-13. I want a picture shown at any window size, with the same sample positions however it is cut into jobs
@@ -203,7 +203,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   1920 x 1056, 23 threads).
 - **Why this and not another:** buffers grow and are reused "changing size in a loop allocates nothing after the first time"
   (`pathlight_post.axle:296-298`); the first version rebuilt the frame per resize and leaked (`doc/handbook/render/13-dusk.md` §3.9).
-- **Where:** `src/render/pathlight/pathlight_post.axle:299-374,759-786`; `src/render/pathlight/pathlight_bloom.axle:17-32`.
+- **Where:** `src/render/image/post/pathlight_post.axle:299-374,759-786`; `src/render/image/post/pathlight_bloom.axle:17-32`.
 - **Docs:** `doc/handbook/render/13-dusk.md` §3.9; `doc/handbook/render/16-upscale.md` §5.
 
 ### L-14. I want a buffer that grows without leaking in this compiler
@@ -215,7 +215,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Why this and not another:** comment `pathlight_post.axle:108-111`: Axle frees the array a field store displaces only when its value never leaves
   the object (ledger section 862 in the Axle repository). Memory note `axle-field-leak-862`. The Axle repository's ledger text itself was
   not read: `UNVERIFIED` beyond the comment.
-- **Where:** `src/render/pathlight/pathlight_post.axle:108-139,352-364`; `src/render/lux/temporal/lux_upscale.axle:62-78`.
+- **Where:** `src/render/image/post/pathlight_post.axle:108-139,352-364`; `src/render/image/reuse/lux_upscale.axle:62-78`.
 - **Docs:** `doc/handbook/standards/03-types-and-memory.md` (not verified to cover it): `MISSING` as a named rule.
 
 ---
@@ -227,14 +227,14 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   grid.
 - **Mathematics:** grid of `128 x 64` cells, azimuth around (wraps) and elevation from nadir to zenith (clamped); cell centres at
   `elev = ((row + 1/2)/64 - 1/2) pi`, `az = ((col + 1/2)/128) 2 pi`; each cell is the single-scattering integral of `LightSky` plus the moon's lifted
-  share (`moonShare = 2.5e-6 * (26000 - 1)`). Direction -> cell: `u = atan2Quick(x, z)/2 pi` (wrapped), `v = asinQuick(y)/pi + 1/2`.
+  share (`moonShare = 2.5e-6 * (26000 - 1)`). Direction -> cell: `u = FastMath32::atan2Coarse(x, z)/2 pi` (wrapped), `v = asinCoarse(y)/pi + 1/2`.
 - **Instructions:** the bake is 2 rows a job on the pool (`SKY_ROWS_PER_JOB = 2`, 32 jobs); each row is written by one job only.
 - **Cost:** bake `128 * 64 = 8192` integrals; memory 98 304 B + 6 144 B (32 x 16) + 384 B (8 x 4), all `f32` x 3. Measured: 0.16 ms an integral, 1.3 s
   one thread (`doc/handbook/render/06-sky.md` §2.1, §7); the source comment says "some two and a half seconds of work" for the baker
   (`pathlight_sky.axle:228-229`): the two numbers differ (Doubts). Lookup `O(1)`: 24 loads (L-16).
 - **Why this and not another:** ledger §3 row 1 "physical sky evaluated a pixel: far too slow: no", row 2 "radiance grid over direction, baked when the
   sun moves: yes, O(1), 55 ns".
-- **Where:** `src/render/pathlight/pathlight_sky.axle:35-40,43,125-170,484-491,531-543`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:35-40,43,125-170,484-491,531-543`.
 - **Docs:** `doc/handbook/render/06-sky.md` §2.
 
 ### L-16. I want a sky with no visible bands between grid rows
@@ -249,20 +249,20 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(1)`, 24 loads, 8 multiplies a channel plus the weight setup. Measured: ledger §3 row 2 "55 ns" for the lookup; rows 5-6 give 68 ns with
   exact angles and 58 ns with the quick ones (the three numbers are not on one common base: the ledger does not say what each includes).
 - **Why this and not another:** doc 06 §2.3: linear shows kinks as bands; cubic is smooth through every row. No measured alternative.
-- **Where:** `src/render/pathlight/pathlight_skygrid.axle:48-123`.
+- **Where:** `src/render/light/sky/pathlight_skygrid.axle:48-123`.
 - **Docs:** `doc/handbook/render/06-sky.md` §2.3.
 
 ### L-17. I want the angle of a direction for a table lookup at a fraction of the price of `atan2`
-- **Means:** `atan2Quick` and `asinQuick`, a degree-9 odd polynomial with argument folding.
+- **Means:** `FastMath32::atan2Coarse` and `asinCoarse`, a degree-9 odd polynomial with argument folding.
 - **Mathematics:** Abramowitz and Stegun 4.4.47: `atan(q) = q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)` on `[0, 1]` with `a1 = 0.9998660, a3 = -0.3302995,
   a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351`; `q = min(|x|,|y|)/max(|x|,|y|)`; fold: `a = pi/2 - a` if `|y| > |x|`, `a = pi - a` if `x < 0`, sign of `y`.
-  `asinQuick(s) = atan2Quick(s, sqrt(1 - s^2))`, input clamped to `[-1, 1]`. Error below `1.2e-5` rad (trig.axle:298; the sky's comment says `1e-5`, handbook 06 says
+  `asinCoarse(s) = FastMath32::atan2Coarse(s, sqrt(1 - s^2))`, input clamped to `[-1, 1]`. Error below `1.2e-5` rad (the sky's comment says `1e-5`, handbook 06 says
   `2e-5`: Doubts).
 - **Instructions:** one division, four multiply-adds in Horner form on `q^2`, a few compares and a sqrt for asin; purely IEEE `+ - * /` so deterministic.
-- **Cost:** `O(1)`; "about fifteen times cheaper than the exact one" (`trig.axle:309-311`). Measured: 68 ns -> 58 ns a lookup (ledger §3 rows 5-6).
+- **Cost:** `O(1)`; "about fifteen times cheaper than the exact one". Measured: 68 ns -> 58 ns a lookup (ledger §3 rows 5-6).
 - **Why this and not another:** the exact `atan2` (f64 minimax, 1.3e-7) rejected for a lookup that "needs an angle good to a small fraction of a table
   cell": 1e-5 rad is 1/5000 of a cell of 0.05 rad (`pathlight_sky.axle:529-531`). Hot-loop rule R2.
-- **Where:** `src/core/math/trig.axle:294-361`; used at `src/render/pathlight/pathlight_sky.axle:531-538`.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`; used at `src/render/light/sky/pathlight_sky.axle:531-538`.
 - **Docs:** `doc/handbook/render/06-sky.md` §4; `standards/01-hot-loop-rules.md` R2, R8.
 
 ### L-18. I want a rough surface to reflect a blurred sky and a mirror a sharp one, reading only the levels the answer needs
@@ -272,7 +272,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** only the levels in the blend are read (a rough surface never reads the sharp grid); one `gridPlace` for all.
 - **Cost:** a lookup is `O(1)`, 24 loads a level read, at most 2 levels; blur levels cost `O(grid)` once a bake: 8192 + 512 adds.
 - **Why this and not another:** comment `pathlight_sky.axle:3-6` "blurred copies stand in for a prefiltered environment"; no alternative measured.
-- **Where:** `src/render/pathlight/pathlight_sky.axle:45-47,550-563`, `src/render/pathlight/pathlight_skygrid.axle:133-154`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:45-47,550-563`, `src/render/light/sky/pathlight_skygrid.axle:133-154`.
 - **Docs:** `doc/handbook/render/05-shading.md` §3.4 (not verified in detail); `doc/handbook/render/06-sky.md` §2.1 mentions the two copies.
 
 ### L-19. I want the sky to follow a moving clock with no freeze
@@ -284,7 +284,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** per call `O(1)` plus, when a bake lands, a copy of 98 304 B and two down-samples. Measured: p99 392 -> 35 ms (ledger §3 rows 3-4); the old way
   was "365 ms every 0.85 s" (handbook 06 §6).
 - **Why this and not another:** ledger §3 row 3 "bake on the frame's thread: 365 ms every 0.85 s: a freeze a second: no", row 4 "bake on a background thread, swapped in: yes".
-- **Where:** `src/render/pathlight/pathlight_sky.axle:464-481`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:464-481`.
 - **Docs:** `doc/handbook/render/06-sky.md` §6.
 
 ### L-20. I want a background bake never seen half written, and a program that can exit while one runs
@@ -295,7 +295,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** one thread, one `AtomicI32`, two bounded channels; one grid is shared (the baker's kernel), so no extra grid copy beyond `lut.copyFrom` at the swap.
 - **Why this and not another:** comment `pathlight_sky.axle:286-288`: "a program that ended in the middle of one crashed on its way out" (the reason for `stop` waiting).
   Axle's atomic and reference-count behaviour in this pattern is in the memory note `axle-shared-trait-race`; the Axle-side record was not read: `UNVERIFIED`.
-- **Where:** `src/render/pathlight/pathlight_sky.axle:172-301`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:172-301`.
 - **Docs:** `doc/handbook/render/06-sky.md` §6 (mentions "a thread, a gate, two channels"); the memory ordering argument is `MISSING`.
 
 ### L-21. I want clouds that do not sizzle at the horizon when the camera moves
@@ -309,7 +309,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(octaves kept)` (at most 5 lookups of value noise), fewer far away: overhead all five; 17 degrees two; 11.5 degrees one; under 7.9 degrees none (doc 06 §3.1). Measured: two
   consecutive frames of a slow turn, mean difference 0.65 -> 0.19 levels (doc 06 §3.1; ledger §3 row 8).
 - **Why this and not another:** ledger §3 row 7: "5 octaves of noise a lookup: aliasing at the horizon: replaced by 8".
-- **Where:** `src/render/pathlight/pathlight_noise.axle:60-84` (`lnFbm2Soft`), `src/render/pathlight/pathlight_cloud.axle:108-117,150-184`.
+- **Where:** calx's `LatticeNoise32` (`LatticeNoise32::fbm2XzFiltered`), `src/render/light/sky/pathlight_cloud.axle:108-117,150-184`.
 - **Docs:** `doc/handbook/render/06-sky.md` §3.1.
 
 ### L-22. I want a cloud deck that does not come closer when I fly up, lit from the sun's side with a silver lining
@@ -321,7 +321,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** a `veil` lookup is one grid look + up to 2 cloud-cover evaluations of 5 octaves; no memory.
 - **Why this and not another:** the comment `pathlight_cloud.axle:184-185` "flying up must not bring the clouds closer". The 30-times-too-fast drift is a recorded bug
   (`pathlight_cloud.axle:5-8`). No alternative cloud model is compared.
-- **Where:** `src/render/pathlight/pathlight_cloud.axle:16-40,89-95,119-125,150-184`.
+- **Where:** `src/render/light/sky/pathlight_cloud.axle:16-40,89-95,119-125,150-184`.
 - **Docs:** `doc/handbook/render/06-sky.md` §3.
 
 ### L-23. I want the ground shaded by clouds drifting over it, consistent with the sky I see
@@ -330,7 +330,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `lumenCloudDistance` first (no cloud when the ray does not rise 0.02 or the point is above the deck); the moon is only shaded when `night > 0.05`.
 - **Cost:** one 5-octave noise evaluation a shaded point and body, no memory (the sun-lit pixels pay it once; see L-33 for what is cached).
 - **Why this and not another:** `not documented` (the file says only "the clouds shade the ground by moving over it", `pathlight_shade.axle:99-102`).
-- **Where:** `src/render/pathlight/pathlight_shade.axle:40-41,99-110,134`.
+- **Where:** `src/render/light/shading/pathlight_shade.axle:40-41,99-110,134`.
 - **Docs:** `doc/handbook/render/05-shading.md` §3.2 (not read in detail).
 
 ### L-24. I want a moon bright enough to see by without changing the physics of the night
@@ -341,17 +341,17 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** a second `LightSky` evaluation a grid cell (the night sky) inside the same bake: `runRange` computes both for every cell (`pathlight_sky.axle:164-165`), so the
   bake work is about double (derived from the loop; no timing of the split is given: UNVERIFIED).
 - **Why this and not another:** comment `pathlight_sky.axle:8-10`: "the night keeps its physics and only its scale is chosen".
-- **Where:** `src/render/pathlight/pathlight_sky.axle:58-70,157-169,201-208,498-501`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:58-70,157-169,201-208,498-501`.
 - **Docs:** `MISSING` (handbook 06 §5 describes the bodies, not the lift).
 
 ### L-25. I want fixed stars that twinkle, and a moon with seas and craters, with no texture
 - **Means:** a star is one cell of a direction grid selected by a hash; the moon's face is two octaves of value noise on the disc.
-- **Mathematics:** cell `floor(260 d)` (componentwise), `h = lnUnit(cell, 331)`; a star where `h >= 0.9975` (a quarter of a percent of cells); brightness `k^2 * (0.9 + 0.1 sin(3 t + 40 warm))`,
+- **Mathematics:** cell `floor(260 d)` (componentwise), `h = LatticeNoise32::corner(cell, 331)`; a star where `h >= 0.9975` (a quarter of a percent of cells); brightness `k^2 * (0.9 + 0.1 sin(3 t + 40 warm))`,
   `k = (h - 0.9975)/0.0025`; colour `lerp(cold, warm, warm)`. Moon: `dim = 1 - 0.55 smoothstep(0.45, 0.7, sea) - 0.18 crater`; radiance `moonIrr dim / (pi sin^2 r)`, `r = 0.017`.
-- **Instructions:** pure hash, no table; the moon uses `anyPerpendicular` and `cross` to make the disc's frame, two `lnValue2` lookups.
+- **Instructions:** pure hash, no table; the moon uses `anyPerpendicular` and `cross` to make the disc's frame, two `LatticeNoise32::value2Xz` lookups.
 - **Cost:** a star test is three floors, one hash, one compare a pixel (cheaper still when `night = 0`: the test is skipped); the moon disc only inside `cos(r)`. No memory.
 - **Why this and not another:** doc 06 §5: "A star is one direction cell, so it is one or two pixels: it must be evaluated per pixel and must not be averaged with a reprojected history".
-- **Where:** `src/render/pathlight/pathlight_celestial.axle:15-19,40-57,73-107`; `src/render/pathlight/pathlight_sky.axle:639-657`.
+- **Where:** `src/render/light/sky/pathlight_celestial.axle:15-19,40-57,73-107`; `src/render/light/sky/pathlight_sky.axle:639-657`.
 - **Docs:** `doc/handbook/render/06-sky.md` §5 (it says brightness `0.75 + 0.25 sin`, the code has `0.9 + 0.1 sin`: Doubts).
 
 ### L-26. I want distant surfaces to dissolve into the colour of the air, and a mountain in front of the sun hazed rather than lit by it
@@ -360,7 +360,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one normalisation, one grid look, one SH9 evaluation only when `near > 0`.
 - **Cost:** `O(1)`; the SH9 term costs 9 coefficients' evaluation only in the glare cone.
 - **Why this and not another:** comment `pathlight_sky.axle:659-662`: "so a mountain between you and the sun is hazed, not lit up by a sun it hides". No alternative compared.
-- **Where:** `src/render/pathlight/pathlight_sky.axle:85-94,664-673`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:85-94,664-673`.
 - **Docs:** `doc/handbook/render/05-shading.md` §4.1 (lines 105-109: the flattening `0.25 y + 0.05` and the dome's colour round the sun); the glare constants (0.55, 0.4, 0.9) are `MISSING`.
 
 ### L-27. I want ground beyond the loaded world to blend into the horizon, with no second horizon
@@ -370,7 +370,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** only one of `ground`/`base` is evaluated (`backdrop` branches on `dir.y < 0`).
 - **Cost:** `O(1)`, one grid look.
 - **Why this and not another:** comments `pathlight_sky.axle:99-104,106-108,677-678`: reading the map below the horizon drew a halo (the map holds the sky mirrored); a faster blend drew a second, olive horizon.
-- **Where:** `src/render/pathlight/pathlight_sky.axle:96-108,629-636,675-688`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:96-108,629-636,675-688`.
 - **Docs:** `MISSING`.
 
 ### L-28. I want the sun reflected in rippled water to be a stable glow, not dots that jump every frame
@@ -381,7 +381,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** four multiplies by repeated squaring (`a^2, a^4, a^8, a^16`) and one compare to cut; no libm `exp`.
 - **Cost:** `O(1)`, 2 body tests a reflection lookup; clouds fade into the mirror between sines 0.08 and 0.3 (`SKY_MIRROR_LOW/CLOUDS`).
 - **Why this and not another:** comment `pathlight_sky.axle:595-599`: "under one pixel of water the ripples tilt the mirror by more than a disc is wide, so the disc itself would be met by one pixel in two: a dotted line that jumps with every move". Handbook 10 §2.3: the polynomial cut at 7 integrates to 0.9411 where the exponential gives 0.9991, hence the factor 17/16, "found in review: the reflected sun was 6 % dim". The lobe's width is floored at 0.005 rad.
-- **Where:** `src/render/pathlight/pathlight_sky.axle:303-326,600-627`.
+- **Where:** `src/render/light/sky/pathlight_sky.axle:303-326,600-627`.
 - **Docs:** `doc/handbook/render/10-water.md` §2.3 (the sky in a rippled mirror).
 
 ### L-29. I want caustic lines on a lake bed without simulating a surface
@@ -390,7 +390,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** four `sin` calls (the deterministic `core::math::trig::sin`), two squarings; no table.
 - **Cost:** `O(1)`, 4 sines a lit lake-bed point; no memory.
 - **Why this and not another:** `not documented` (the function is "a repeating, moving pattern of bright lines", `pathlight_shade.axle:88`); the light under water of the newer path is in L-80.
-- **Where:** `src/render/pathlight/pathlight_shade.axle:71-97,138-140`.
+- **Where:** `src/render/light/shading/pathlight_shade.axle:71-97,138-140`.
 - **Docs:** `doc/handbook/render/10-water.md` (not verified for this function): `MISSING` as a derivation.
 
 ---
@@ -408,7 +408,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   Measured: ledger §1 rows 1-3: shading every pixel 350 ns a pixel; blending on its plane "fill 134 ms a frame, one thread".
 - **Why this and not another:** ledger §1 rows 1-5 give each rejected form: one random sample per pixel (grain, ghosts); copy to the block (block-sized texture and edges); the plane only (leaves of one height flip light);
   the face only (held at block borders); all superseded by the face cache (L-33).
-- **Where:** `src/render/pathlight/pathlight_sparse.axle:1-26,96-172,185-203,278-343`.
+- **Where:** `src/render/light/reuse/pathlight_sparse.axle:1-26,96-172,185-203,278-343`.
 - **Docs:** `doc/handbook/render/04-sparse-light.md` §1.1, §2; `doc/handbook/concepts/01-smooth-and-sharp.md`.
 
 ### L-31. I want a leaf not to take the light of a leaf three trees away that lies in the same plane
@@ -417,7 +417,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one extra `Vec3` read a sample; the same blend as L-30 with the extra test; `putAt` stores the place.
 - **Cost:** `O(S + P)` as L-30 with 6 compares a sample tested; the place array is 12 B a sample (included above).
 - **Why this and not another:** the header explains it: near the eye all four samples are a hand's breadth apart and count, far away none does and "the caller lights the pixel itself" (`pathlight_sparse.axle:12-17`). Alternative (key by plane) is the failure.
-- **Where:** `src/render/pathlight/pathlight_sparse.axle:205-257`.
+- **Where:** `src/render/light/reuse/pathlight_sparse.axle:205-257`.
 - **Docs:** `doc/handbook/render/04-sparse-light.md` §1.1.
 
 ### L-32. I want a face too small for any sample to land on to be lit once and read by every pixel of it
@@ -426,7 +426,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** nothing is cleared between frames (the stamp does the invalidation); a collision overwrites, which "costs a recomputation and never a wrong light".
 - **Cost:** `O(1)` a lookup; 36 bytes a slot (key 8 + stamp 4 + 6 floats 24); one memo per chunk.
 - **Why this and not another:** `not documented` beyond the comment (`pathlight_sparse.axle:356-362`).
-- **Where:** `src/render/pathlight/pathlight_sparse.axle:356-411`.
+- **Where:** `src/render/light/reuse/pathlight_sparse.axle:356-411`.
 - **Docs:** `doc/handbook/render/04-sparse-light.md` §1.0 (not verified in detail).
 
 ### L-33. I want the light of a surface kept where the surface is, so shadow edges do not crawl when the camera turns
@@ -439,7 +439,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   360 chunk batches of 256 faces = 11.4 MB (doc 11 §6). Measured (12 workers, 1280 x 720, head turning): ground, clock stopped 32 -> 24 ms; trees at 16:00 38 -> 24 ms; walking under a running clock median 31-58 -> 25-29 ms (doc 11 §6;
   ledger §1 row 6).
 - **Why this and not another:** ledger §1 rows 3-5: three ways with samples on a plane or face "equal to 3, no" (light flipped between leaves, stairs in shadows, hidden centres lit); row 6 kept.
-- **Where:** `src/render/pathlight/pathlight_facecache.axle:1-67,69-126,212-268`.
+- **Where:** `src/render/light/reuse/pathlight_facecache.axle:1-67,69-126,212-268`.
 - **Docs:** `doc/handbook/render/11-face-cache.md` §3; `doc/handbook/concepts/04-complexity-ledger.md` §1.
 
 ### L-34. I want a cache that is never seen half written, however many threads draw
@@ -449,7 +449,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   (`self.stamps[to] == stamp + 1 && (stamp & 1) == 0`).
 - **Cost:** publish `O(new faces)` serial per stage (ledger §7 row 4: "deterministic; `O(new faces)` serial a stage"); a batch slot costs 124 B + 4 B pending + 1 B queued.
 - **Why this and not another:** ledger §7 row 3 "a cache written by every thread as it goes: data race: no".
-- **Where:** `src/render/pathlight/pathlight_facecache.axle:19-24,129-209,244-267`.
+- **Where:** `src/render/light/reuse/pathlight_facecache.axle:19-24,129-209,244-267`.
 - **Docs:** `doc/handbook/render/11-face-cache.md` §4; `doc/handbook/concepts/02-determinism.md` §2.3.
 
 ### L-35. I want a light that drifts all the time to be followed a few faces a frame, not all at once
@@ -460,7 +460,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(1)` per face request; the amortised relighting is `1/spread` of the visible faces a step. Measured (doc 11 §3.3): 4000 keys: between 125 and 500 faces a step, 250 expected for `spread = 16`;
   p99 of a walk under a running clock 55-83 ms against 35-46 ms staggered.
 - **Why this and not another:** doc 11 §3.3: lighting all of them in one frame "was a slow frame every time it happened".
-- **Where:** `src/render/pathlight/pathlight_facecache.axle:47-61,114-126`.
+- **Where:** `src/render/light/reuse/pathlight_facecache.axle:47-61,114-126`.
 - **Docs:** `doc/handbook/render/11-face-cache.md` §3.3.
 
 ### L-36. I want the noisy light of a pixel with few samples cleaned without blurring across edges
@@ -472,7 +472,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `invSigma` computed once per pixel (`1/tolerance`) and multiplied; the falloff `1/(1 + 2 x^2)` replaces an exponential ("no exponential needed"); the surface-id test is an integer compare first, then the position test.
 - **Cost:** per pixel at most `3 rounds x 8 neighbours` weighted reads; `O(P)`; no memory beyond the `mom` and `cnt` history planes (2 + 1 floats a pixel). Measured: not given for the filter.
 - **Why this and not another:** `not documented` here; the ledger has no row for the filter. (The settings default `denoise = false`, `pathlight_settings.axle:104`.)
-- **Where:** `src/render/pathlight/pathlight_filter.axle:12-46,107-178`.
+- **Where:** `src/render/image/reuse/pathlight_filter.axle:12-46,107-178`.
 - **Docs:** `doc/handbook/render/07-accumulation.md` mentions the temporal history; the a-trous filter itself is `MISSING` as a chapter.
 
 ### L-37. I want light shafts that follow the sky's silhouette through gaps in leaves, with no random pattern in the picture
@@ -485,18 +485,18 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** per block `O(24)` steps, `P/64` blocks at `S = 8` (one march for 64 pixels) read back bilinearly: handbook 01 §5.3. `skyShare` is `O(P)` reads of the sid plane (one compare each). Memory `P/64` floats for the share plane plus `P/64` for the marches.
   Measured: shafts + resolve 27.3 -> 21.9 ms a frame with the two exact shortcuts (ledger §4 row "dusk/lumen per-pixel march", 640 x 360, one thread, bit-identical); 27 -> 5 ms for the block march against the jittered per-pixel march (ledger §4 rows 1-3).
 - **Why this and not another:** ledger §4: a march a pixel `24 P`, no; a 2 x 2 jittered march + history 9.3 -> 2.5 ms "not deterministic, no"; the 8 x 8 block march over the averaged sky "no random number, no history": yes.
-- **Where:** `src/render/pathlight/pathlight_shaft.axle:19-57,138-215,221-261`.
+- **Where:** `src/render/image/post/pathlight_shaft.axle:19-57,138-215,221-261`.
 - **Docs:** `doc/handbook/render/01-frame.md` §5; `doc/handbook/render/13-dusk.md` §3.4.
 
 ### L-38. I want a per-pixel jittered shaft march whose pattern does not alias into columns
 - **Means:** each frame jitters the start of the march and the offset of its steps from a hash of the pixel and the frame; the frame averages frames.
-- **Mathematics:** `(jx, jy, offset) = lnUnit(x, y, frame, 1..3)`, start `p = pixel + 1/2 + (j - 1/2) 2 * 3` pixels, step fraction `(k + offset)/24`; the same weights as L-37; frames are blended with `keep(fresh, sameCam)`: 0 on a fresh frame,
+- **Mathematics:** `(jx, jy, offset) = LatticeNoise32::corner(x, y, frame, 1..3)`, start `p = pixel + 1/2 + (j - 1/2) 2 * 3` pixels, step fraction `(k + offset)/24`; the same weights as L-37; frames are blended with `keep(fresh, sameCam)`: 0 on a fresh frame,
   0.88 with a still camera, 0.65 otherwise.
 - **Instructions:** three hashes a pixel; the window/air shortcuts of L-37.
 - **Cost:** `O(24)` a marched pixel; the history keeps an extra plane (not in this file).
 - **Why this and not another:** the block march of L-37 replaced it in the dusk/lumen picture where the averaged sky needs no jitter (handbook 01 §5.1: "over the averaged sky they do not [alias], so the march draws no random number").
   The header of `pathlight_shaft.axle` still describes only the jittered design (Doubts).
-- **Where:** `src/render/pathlight/pathlight_shaft.axle:92-131,264-272`.
+- **Where:** `src/render/image/post/pathlight_shaft.axle:92-131,264-272`.
 - **Docs:** `doc/handbook/render/01-frame.md` §5.1.
 
 ### L-39. I want the direct and ambient light of a point as separate terms I can show and sum
@@ -506,25 +506,25 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `lumenPrepare` (split-sum terms at `N.V`) is computed once and can be passed again for a caller's lamps; the moon is only shaded when `night > 0.05`.
 - **Cost:** `O(1)` a shaded point: two body evaluations (BRDF + cloud cover noise each), one SH9 evaluation, one sky lookup; no memory.
 - **Why this and not another:** `not documented` beyond "nothing here is left to chance, which is what keeps a picture of a still world still" (`pathlight_shade.axle:3`); deterministic baked shadows instead of per-frame shadow rays.
-- **Where:** `src/render/pathlight/pathlight_shade.axle:31-47,66-69,112-257`.
+- **Where:** `src/render/light/shading/pathlight_shade.axle:31-47,66-69,112-257`.
 - **Docs:** `doc/handbook/render/05-shading.md` §3.
 
 ### L-40. I want integer noise that is the same on every run and every thread
 - **Means:** a SplitMix64-finalised hash of integer lattice coordinates; no libm, no wall clock, no iteration order.
-- **Mathematics:** `h = x*73856093 xor y*19349663 xor z*83492791 xor seed*2654435761` (as `i64`), `lnHash = hashMix(h) >>> 40` (24 bits), `lnUnit = lnHash * 2^-24` in `[0, 1)`. The constants are the classic spatial-hash primes; the quality of the mix is the finaliser's.
+- **Mathematics:** `h = x*73856093 xor y*19349663 xor z*83492791 xor seed*2654435761` (as `i64`), `HashX4::lattice24Gamma = hashMix(h) >>> 40` (24 bits), `LatticeNoise32::corner = HashX4::lattice24Gamma * 2^-24` in `[0, 1)`. The constants are the classic spatial-hash primes; the quality of the mix is the finaliser's.
 - **Instructions:** three multiplies, three xors, the finaliser, a shift and a convert; no table; `lnFloor` is a convert and a compare.
 - **Cost:** `O(1)`, a few ns a hash (UNVERIFIED: no number in the files); no memory.
 - **Why this and not another:** `doc/handbook/concepts/02-determinism.md` §2.1 describes the policy (hash not generator state); the comparison of hashes is `not documented`.
-- **Where:** `src/render/pathlight/pathlight_noise.axle:10-33`, `src/core/field/lux_noise.axle:20-29`.
+- **Where:** calx's `LatticeNoise32`, calx's `LatticeNoise32`.
 - **Docs:** `doc/handbook/concepts/02-determinism.md` §2.1.
 
 ### L-41. I want smooth noise on the ground plane, and an `fbm` with its octaves cut off beyond what a reader can see
 - **Means:** value noise with a cubic fade, summed over octaves; the soft variant replaces octaves finer than the reader's footprint by their mean.
-- **Mathematics:** `lnFade(t) = t^2 (3 - 2t)`; value `lerp(lerp(a, b, fx), lerp(c, d, fx), fz)`; fbm `sum 0.5^o v(x 2.03^o)/sum 0.5^o` (lacunarity `2.03`, not 2, so lattices never line up); `lnFbm2Soft` keep weight `saturate(wave/finest - 1)`.
+- **Mathematics:** `lnFade(t) = t^2 (3 - 2t)`; value `lerp(lerp(a, b, fx), lerp(c, d, fx), fz)`; fbm `sum 0.5^o v(x 2.03^o)/sum 0.5^o` (lacunarity `2.03`, not 2, so lattices never line up); `LatticeNoise32::fbm2XzFiltered` keep weight `saturate(wave/finest - 1)`.
 - **Instructions:** one hash per corner (4 a lookup per octave); the soft variant skips the lookup when `keep <= 0`.
 - **Cost:** `O(octaves)` lookups of 4 hashes each; no memory.
 - **Why this and not another:** `not documented` for value noise over Perlin/simplex; the 2.03 lacunarity is explained in `lux_field.axle:38`.
-- **Where:** `src/render/pathlight/pathlight_noise.axle:35-101`.
+- **Where:** calx's `LatticeNoise32`.
 - **Docs:** `doc/handbook/render/06-sky.md` §3.1 (the soft variant).
 
 ### L-42. I want a camera ray per pixel with no trigonometry in the loop
@@ -533,12 +533,12 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** pitch is clamped `0.01` rad short of the poles so the basis never degenerates; `project` returns `z = -1` for a point behind `0.01` along the axis.
 - **Cost:** `aim` `O(1)` a frame; `ray` 9 multiplies, a sqrt and a division; no memory.
 - **Why this and not another:** hot-loop rule R2; `not documented` otherwise.
-- **Where:** `src/render/pathlight/pathlight_camera.axle:58-72,98-117`.
+- **Where:** `src/render/scene/pathlight_camera.axle:58-72,98-117`.
 - **Docs:** `doc/handbook/standards/01-hot-loop-rules.md` R2.
 
 ---
 
-## Lux: keys, caches, layers, scheduler, governor (`src/render/lux/graph`, `lux/simd`)
+## Lux: keys, caches, layers, scheduler, governor (`src/render/light/layers`, `lux/simd`)
 
 ### L-43. I want to know whether a cached light computation is stale without comparing floats or hashing
 - **Means:** a cache is keyed on six integers (`LuxKey`: world epoch, sun step, camera cell, timecycle epoch, settings epoch, frame); a layer names the parts it depends on with a bit mask.
@@ -547,7 +547,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** at most six `i64` compares guarded by mask tests; no float, no hash, so "two keys are equal exactly when their inputs are, the comparison costs six loads" (`lux_key.axle:8-10`).
 - **Cost:** `O(1)`, 48 bytes a key (six `i64`); one key stored per layer and per cache generation.
 - **Why this and not another:** `lux_key.axle:8-11`: integers only, because they compare the same on every machine and thread count; continuous inputs enter through steps and cells (L-44). Handbook 12 §2 explains the hand-written rules this replaces.
-- **Where:** `src/render/lux/graph/lux_key.axle:13-97`.
+- **Where:** `src/render/light/layers/lux_key.axle:13-97`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §2, §3.1.
 
 ### L-44. I want a cache made at one sun position to stay valid until the next, and the camera to re-centre a cache only when it crosses a cell
@@ -557,16 +557,16 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one f64 multiply and floor a sun step; three f64 divisions by the constant 16 (a power of two: exact) a camera cell.
 - **Cost:** `O(1)` a frame; `LuxView` is a copied struct of about 124 bytes (derived from its fields).
 - **Why this and not another:** comment `lux_view.axle:4-11`: a continuous float would force a refresh every frame, and the step lets a reader blend two generations instead of popping. The view is a struct copied whole "so nothing can change it behind a worker's back".
-- **Where:** `src/render/lux/graph/lux_view.axle:23-30,74-113`.
+- **Where:** `src/render/light/layers/lux_view.axle:23-30,74-113`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §3.2-3.3.
 
 ### L-45. I want a cache that is never seen half written while a heavy refresh takes several frames
 - **Means:** two copies of the data; readers see the front one, the refresh writes the back one, `publish` swaps them on the main thread between two frames.
 - **Mathematics:** none: plain arithmetic. A version counter rises by one per publication; each generation remembers the key it was made from.
-- **Instructions:** `read()` and `write()` return one of two arrays by the `front` flag; `carry()` copies front to back before a partial refresh; the data is planar (a plane a channel, see `lux_simd`).
+- **Instructions:** `read()` and `write()` return one of two arrays by the `front` flag; `carry()` copies front to back before a partial refresh; the data is planar (a plane a channel, see `lanes`).
 - **Cost:** memory `2 (planes * size + 1)` floats; `publish` is `O(1)` (one integer flip); `carry` `O(planes * size)` only for a refresh that rewrites part of the cache.
 - **Why this and not another:** `lux_cache.axle:1-9`: otherwise "a pixel would mix two suns, or two worlds, and the picture would tear for a frame". The alternative of locking is not considered in the files: `not documented`.
-- **Where:** `src/render/lux/graph/lux_cache.axle:19-102` (`read` 43-48, `write` 51-56, `carry` 74-81, `publish` 87-91).
+- **Where:** `src/render/light/layers/lux_cache.axle:19-102` (`read` 43-48, `write` 51-56, `carry` 74-81, `publish` 87-91).
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §4, §5.
 
 ### L-46. I want a heavy cache to cost a fixed share of each frame instead of a hitch
@@ -575,7 +575,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** a layer in the middle of a refresh does its next slice whatever else changed ("a refresh always finishes, so a cache keyed on something that changes every frame still gets published").
 - **Cost:** per frame `O(runs)` integer work; a sliced refresh of total cost `C` costs `C/slices` a frame; the front copy keeps the old generation (L-45).
 - **Why this and not another:** handbook 12 §2 names a budgeted surface cache as the model; the complexity ledger has no row for it. No measurement: `UNVERIFIED`.
-- **Where:** `src/render/lux/graph/lux_scheduler.axle:111-125,163-189`; `src/render/lux/graph/lux_layer.axle:1-17,34-52`.
+- **Where:** `src/render/light/layers/lux_scheduler.axle:111-125,163-189`; `src/render/light/layers/lux_layer.axle:1-17,34-52`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §3.1.
 
 ### L-47. I want a layer to run only when something it reads has changed
@@ -584,7 +584,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one loop over the layer's feeds (a flat `Vec<i32>` range), integer additions; a layer done in one slice raises its version when scheduled so later layers of the same frame see it as new.
 - **Cost:** `plan` is `O(L + sum of feeds)` integer operations a frame (handbook 12 §5; the code is at `lux_scheduler.axle:94-105,163-211`); the scheduler keeps about a dozen parallel vectors of `L` words.
 - **Why this and not another:** handbook 12 §2: each hand-written invalidation rule of the earlier pictures led to faults that "were two of those rules disagreeing"; the key approach states them once.
-- **Where:** `src/render/lux/graph/lux_scheduler.axle:94-105,163-211`.
+- **Where:** `src/render/light/layers/lux_scheduler.axle:94-105,163-211`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §3.1.
 
 ### L-48. I want a layer that reads last frame's result (a history) without forcing an order
@@ -593,7 +593,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `readsPrevious` appends to two parallel vectors; `layerReads` and `feedsLiveLayer` consult both the render graph's edges and these lists.
 - **Cost:** `O(1)` per declaration; compile cost in L-49.
 - **Why this and not another:** `lux_graph.axle:9-13`: "so the shading can read last frame's history at the start of the frame while the temporal layer rewrites it at the end".
-- **Where:** `src/render/lux/graph/lux_graph.axle:9-13,96-131,299-313`.
+- **Where:** `src/render/light/layers/lux_graph.axle:9-13,96-131,299-313`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §2, §4.
 
 ### L-49. I want layers nobody needs not to run, and to know which layers feed which
@@ -604,7 +604,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** the file says "quadratic in the edges" (`lux_graph.axle:28-29`); handbook 12 §5 says `O(L^2 E)`. Counting the loops of `findLive` -> `feedsLiveLayer` -> `layerReads` (edges x layers x edges per pass, up to `L` passes), the bound is higher than either text:
   about `O(L^3 E^2)` in the worst case (derived from the loop nest, not measured: UNVERIFIED; irrelevant for tens of layers, see Doubts). Memory `O(L + feeds)`.
 - **Why this and not another:** `not documented`; the file justifies the simple scans by size: "a frame has tens of layers and is compiled once, not every frame".
-- **Where:** `src/render/lux/graph/lux_graph.axle:15-29,137-168,225-313`.
+- **Where:** `src/render/light/layers/lux_graph.axle:15-29,137-168,225-313`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §4-5.
 
 ### L-50. I want consecutive screen layers to run in one walk over tiles so the pixels stay in the processor's cache
@@ -614,7 +614,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `findGroups` walks the ordered live layers once; `readsGroupAround` checks edges whose reach is not 0 against the group's writers; `LuxTiles.tile(i)` clips the last tile row and column to the picture.
 - **Cost:** `O(L)` groups a frame; memory 0 beyond the buffers. Measured: not given (the 48 KB claim is the file's reasoning about the cache, not a measurement: UNVERIFIED).
 - **Why this and not another:** the file's reason is cache locality (tiles wide and short because rows are contiguous). The alternative of one pass per layer is implied, `not documented`.
-- **Where:** `src/render/lux/graph/lux_graph.axle:325-364`, `src/render/lux/graph/lux_tiles.axle:14-17,49-77`.
+- **Where:** `src/render/light/layers/lux_graph.axle:325-364`, `src/render/light/layers/lux_tiles.axle:14-17,49-77`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §4.
 
 ### L-51. I want the frame to stay inside its time by choosing the resolution the picture is computed at, without hunting
@@ -626,7 +626,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(1)` a frame; the scale is the lever on `O(P)`: a step of 1/16 changes the pixel count by about 12 % near scale 1 (`1 - (15/16)^2`, derived).
 - **Why this and not another:** `lux_budget.axle:8-12` records the rejected rule: "rising on 'under 75 %' alone hunted on the first try: 560 x 320 cost 72 %, 640 x 368 cost 97 %, and the picture restarted every second". Taking all of the frame as growing "kept an upscaled
   1080p picture at its floor of 384 x 208, where 9 of its 13 ms were the output's own" (`lux_budget.axle:83-86`). The governor reads wall-clock time, so a reproducible run holds the scale (determinism cost, `lux_budget.axle:14-16`).
-- **Where:** `src/render/lux/graph/lux_budget.axle:20-33,81-124`.
+- **Where:** `src/render/light/layers/lux_budget.axle:20-33,81-124`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §3.4; `doc/handbook/render/13-dusk.md` §3.9 (which still says "up after 30 frames below 75 %": Doubts).
 
 ### L-52. I want each layer's measured cost beside the cost it declared
@@ -635,7 +635,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one `f64` multiply-add per recorded layer per frame.
 - **Cost:** `O(1)` a record; `L` doubles of state.
 - **Why this and not another:** `not documented`.
-- **Where:** `src/render/lux/graph/lux_budget.axle:33,61-69`.
+- **Where:** `src/render/light/layers/lux_budget.axle:33,61-69`.
 - **Docs:** `MISSING` for the meter (handbook 12 §3.4 describes the governor and `endFrameSplit`, not the running mean).
 
 ### L-53. I want the computed picture's sides to be multiples of 16, and a start size that holds the frame rate
@@ -644,17 +644,17 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** integer division by the constant 16, a square root once.
 - **Cost:** `O(1)`.
 - **Why this and not another:** the stages want multiples of 16 (`pathlight_post.axle:201`); alternative sizes not documented.
-- **Where:** `src/render/lux/graph/lux_budget.axle:172-197`.
+- **Where:** `src/render/light/layers/lux_budget.axle:172-197`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §3.4; `doc/handbook/render/13-dusk.md` §3.9.
 
 ### L-54. I want eight pixels at a time, with the compiler doing the easy parts and my lanes doing the rest
 - **Means:** planar (one plane per channel) `f32[]` buffers, so a plain loop is vectorised by the compiler; hand-written `f32x8` lanes only where it will not: a call (`exp`), a branch-free select, a long body.
-- **Mathematics:** none: plain arithmetic. `luxMin8/Max8` are `select(a < b, a, b)`; `luxClamp8` clamps with two selects, and a NaN lane comes out as `hi`, never NaN.
+- **Mathematics:** none: plain arithmetic. `LaneMath32::minFast/Max8` are `select(a < b, a, b)`; `LaneMath32::clampNanHigh` clamps with two selects, and a NaN lane comes out as `hi`, never NaN.
 - **Instructions:** never `.fma()` on a dispatched shape (a call through a start-up trampoline; 9 times slower: F11); write `a * b + c`, which LLVM contracts to `vfmadd`. A literal splat needs an `f32` binding first (`luxSplat`).
 - **Cost:** measured on 2026-11-23 (Ryzen 9 9900X, one thread, 921 600 pixels): exposure + 3 x 3 matrix + `x/(1+x)` over planar buffers 0.32 ns/px, scalar-and-vectorised equal to the lane code; interleaved RGB stays scalar at 1.31 ns/px
   (`lux_simd.axle:1-9`; handbook 12 §5 says 0.29: Doubts).
 - **Why this and not another:** `lux_simd.axle:3-9`: the layout is most of the gain; lanes by hand pay where the vectoriser stops.
-- **Where:** `src/render/lux/simd/lux_simd.axle:1-19,44-67`.
+- **Where:** `src/core/simd/lanes.axle:1-19,44-67`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §5-6.
 
 ### L-55. I want `e^-x` for eight lanes of attenuation at once, fast and exact enough for fog and Beer-Lambert
@@ -665,12 +665,12 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(1)` a lane; relative error under `2e-7` for `2^y`; for `e^x` the product `x/ln 2` rounded to `f32` adds `|x| 6e-8`: under `2e-6` down to `x = -20`, under `1e-5` down to -80 (`lux_simd.axle:91-98`).
   Measured: Beer-Lambert fog 14.0 ns/px with `lightExp` against 0.53 ns/px with `luxExpNeg8`, 26 times less (`lux_simd.axle:5-9`; handbook 12 §5 says 13.2 to 14.0).
 - **Why this and not another:** the scalar `exp` call stops the vectoriser (`lux_simd.axle:5-9`); rejected: `.fma()` (3.77 ns/px, F11).
-- **Where:** `src/render/lux/simd/lux_simd.axle:25-41,69-110`.
+- **Where:** `src/core/simd/lanes.axle:25-41,69-110`.
 - **Docs:** `doc/handbook/render/12-lux-layers.md` §5-6.
 
 ---
 
-## Water surface: spectrum, FFT, cascades, footprint (`src/render/lux/fluid`)
+## Water surface: spectrum, FFT, cascades, footprint (`src/render/environment/water`)
 
 ### L-56. I want waves of the whole sea, in every position at any time, with a transform instead of a sum over waves
 - **Means:** build the surface in the frequency domain: one complex amplitude per wave vector; move each by the speed deep water gives it; bring it to the surface by an inverse FFT (Tessendorf, SIGGRAPH course 2001, as cited in `lux_ocean.axle:3`).
@@ -679,7 +679,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `cos(omega t)` and `sin(omega t)` once per cell per update; the slope field is written straight into the two arrays the FFT transforms (L-57, L-58).
 - **Cost:** update `O(N^2)` trig + `O(N^2 log N)` butterflies a cascade: 3 cascades of `64 x 64`. Measured: 0.26 ms a frame, one thread (`lux_ocean.axle:48`; handbook 14 §5: 0.25 ms). Memory 7 arrays of `64^2` floats a cascade (344 064 B for three) + the gust table (65 536 B) = 0.4 MB (`lux_ocean.axle:48-49`).
 - **Why this and not another:** the earlier water was "three fixed cosine swells plus one octave of value noise: visible stripes, the same on every patch" (handbook 14 §2). Direct summation of `N^2` waves at `N^2` points is `O(N^4)` against `O(N^2 log N)` (plain arithmetic).
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:1-49,161-262`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:1-49,161-262`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.1, §5.
 
 ### L-57. I want both slopes of the surface from a single inverse transform
@@ -688,7 +688,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** the two arrays `slopeX`/`slopeZ` are the real and imaginary parts handed to `LuxFft.grid(re, im, inverse)` in place.
 - **Cost:** one `N x N` transform instead of two: half the butterflies (24 576 for `N = 64`: `2 N lines x log2 N passes x N/2 butterflies`).
 - **Why this and not another:** `lux_ocean.axle:19`: "Only the slopes are computed: they are what tilts the normal"; the height itself is never needed.
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:238-262`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:238-262`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.1, §3.7.
 
 ### L-58. I want a fast transform that gives the same bits on every machine
@@ -698,7 +698,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** twiddle tables of `n/2 + 1` entries indexed `m * stride` with `stride = n/span`; structure-of-arrays so a pass reads contiguous floats; each line is copied to a scratch row (`rowR/rowI`) and back (a column would otherwise stride by `n`); the inverse flips the sign of the sine.
 - **Cost:** `N = 64`: `2 * 64 lines * 6 passes * 32 butterflies = 24 576` butterflies a grid (handbook 14 §3.7), 4 multiplies and 6 additions each; memory `2 (n/2 + 1)` floats of twiddles, `n` ints of bit reversal, `2 n` floats of scratch.
 - **Why this and not another:** the plain sum is `O(n^3)`; the file gives no timing of the transform alone: `not documented`.
-- **Where:** `src/render/lux/fluid/lux_fft.axle:1-138`.
+- **Where:** `src/render/environment/water/lux_fft.axle:1-138`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.7.
 
 ### L-59. I want a sea that matches a wind's strength and the short fetch of a bay, not a swell of an open ocean
@@ -709,7 +709,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `exp` and `pow` through `lightExp2/lightLog2` (`luxoExp`, `luxoPow`), deterministic and libm-free; the constant in front of `S` is irrelevant because the amplitude is rescaled (L-60).
 - **Cost:** `O(N^2)` per cascade at construction, once. Memory in L-56.
 - **Why this and not another:** `lux_ocean.axle:21-26`: Phillips's spectrum describes a fully developed sea, where "a strong wind piles its energy into long swells; over a bay that turned a gale into a slow, smooth heave". Handbook 14 §6: "Phillips's spectrum with Cox-Munk scaling made a 12 m/s wind look calmer than 2 m/s over the bay".
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:71-75,103-122,448-477`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:71-75,103-122,448-477`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.2.
 
 ### L-60. I want the water's roughness to be physical, not a free knob
@@ -719,7 +719,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** variance accumulated while the cascade is built (`raw += k^2 p`); one division, three `scale` calls; `meanSquareSlope()` reports the result.
 - **Cost:** `O(N^2)` once; 8 bytes of variance a cascade.
 - **Why this and not another:** `lux_ocean.axle:35-37`; the shelter is the bay's shorter fetch (handbook 14 §3.3). The value 0.6 is a tuning choice, `not documented`.
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:83-85,215-219,222-230,347-357`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:83-85,215-219,222-230,347-357`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.3.
 
 ### L-61. I want water waves with no visible repeat
@@ -729,7 +729,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one bilinear read per cascade (`sample`), the wrap is a mask; turn constants `0.5410521`, `1.1693706` rad.
 - **Cost:** a sample is three turned bilinear reads + one gust read: 46 ns measured (handbook 14 §5); `O(1)` memory beyond L-56.
 - **Why this and not another:** a single `L`-periodic grid "which the eye catches at once on open water" (`lux_ocean.axle:27-29`); one-octave fades between cascades left three visible bands (L-64).
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:27-33,64-70,88-92,161-208,264-294,321-345`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:27-33,64-70,88-92,161-208,264-294,321-345`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.4.
 
 ### L-62. I want standard Gaussian numbers for the amplitudes that are the same on every run
@@ -738,7 +738,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `lightLog2`, deterministic `cos/sin`; no libm.
 - **Cost:** `O(N^2)` draws a cascade once.
 - **Why this and not another:** determinism rule of `CLAUDE.md` ("random numbers from an explicit `Pcg32`"); the choice of Box-Muller over other normal generators is `not documented`.
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:192-216,479-494`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:192-216,479-494`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.1.
 
 ### L-63. I want a patchy, drifting rougher/calmer water (cat's-paws) without a noise evaluation a sample
@@ -746,9 +746,9 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Mathematics:** `g(x, z, t) = 1 + 1.1 (fbm(x', z') - 0.5)`, 3 octaves at 0.018 cycles a metre, `(x', z') = (x, z) - w_hat 0.35 U t`; range about `0.45..1.55`. Seamless by the classic blend `T(x, z) = f(x, z)(1-a)(1-b) + f(x-P, z) a (1-b) + f(x, z-P)(1-a) b + f(x-P, z-P) a b`,
   `a = x/P`, `b = z/P`, `P = 1024 m`; the values on opposite edges agree.
 - **Instructions:** the table is read with an `& (n-1)` wrap; the bilinear is a `lerp` of a `lerp`.
-- **Cost:** one bilinear read replaces a 3-octave noise evaluation (59 -> 46 ns a sample, handbook 14 §3.5, §6); table `128 x 128 x 4 B = 65 536 B`; the bake is 65 536 `lnFbm2` evaluations of 3 octaves (4 a cell, `lux_ocean.axle:529-532`; handbook 14 §5 says 16 384: Doubts).
+- **Cost:** one bilinear read replaces a 3-octave noise evaluation (59 -> 46 ns a sample, handbook 14 §3.5, §6); table `128 x 128 x 4 B = 65 536 B`; the bake is 65 536 `LatticeNoise32::fbm2Xz` evaluations of 3 octaves (4 a cell, `lux_ocean.axle:529-532`; handbook 14 §5 says 16 384: Doubts).
 - **Why this and not another:** the measured saving above; period 1 024 m is "three times the world" (`lux_ocean.axle:33`; the world's size is not in the file: UNVERIFIED).
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:94-101,433-440,515-558`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:94-101,433-440,515-558`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.5.
 
 ### L-64. I want distant water to stop sparkling without turning into a flat mirror
@@ -758,7 +758,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** a cascade with `keep <= 0` is not read at all, "so far water costs less" (`luxoAdd`); `smoothstep` of a ratio.
 - **Cost:** `O(1)` a sample, at most 3 bilinear reads + 1 gust read; fewer when faded.
 - **Why this and not another:** handbook 14 §3.6.1: a one-octave fade left "three distinguishable bands of water with the distance", fixed by the two-octave fade; drawing the unresolved slopes at random per pixel and frame "left visible grain over all distant water" (withdrawn).
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:39-46,87-88,420-431,496-513,560-568`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:39-46,87-88,420-431,496-513,560-568`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.6, §3.6.1.
 
 ### L-65. I want a grazing view of water to filter the way a texture seen edge-on is filtered
@@ -769,12 +769,12 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** up to 4 samples (about 47 ns each) for grazing water, 1 from above (handbook 14 §3.6.2).
 - **Why this and not another:** `lux_ocean.axle:380-386`: "a single sample of an ellipse 20 times longer than wide aliased the long waves along the view into a moire that slid across the water as the camera turned; one fade by the long axis flattened distant water into a mirror". The axis depends on the
   eye's position, not its orientation, so turning the camera does not move the filter (handbook 14 §3.6.2).
-- **Where:** `src/render/lux/fluid/lux_ocean.axle:124-140,380-414`.
+- **Where:** `src/render/environment/water/lux_ocean.axle:124-140,380-414`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.6.2 (§3.6 still describes the geometric-mean fade that this replaced: Doubts).
 
 ---
 
-## Looks, fields and thin surfaces (`src/render/lux/look`, `src/core/field`)
+## Looks, fields and thin surfaces (`src/render/surface/look`, `src/core/field`)
 
 ### L-66. I want a surface to respond to fields of the world (colour, glow, tilt, roughness, bend) in a predictable order whatever order I declared them in
 - **Means:** a look is a short stack of ops, each driven by a field of the world's tape; ops run in the order of their stage, and within a stage in the order added.
@@ -783,7 +783,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `compile` flattens ops into integer/float arrays per look (`order`, `fKind`, `fField`, `fRamp`, `fStrength`, `fRamps`); `shade` walks a range and a `match` on the op code; a look never traces a ray (the program reads the surface, traces what it asks, combines), which "makes looks nest safely".
 - **Cost:** `O(nodes + ops)` a hit; the portal (3 scrolls, 2 noises of 2 octaves warping a 3-octave noise, pixelated; emit and bend) 112 ns a hit, one thread (handbook 15 §5). Memory: 13 floats a ramp (`LUXL_RAMP`), 8 floats a node a worker.
 - **Why this and not another:** `lux_look.axle:16-19` (no allocation, one `LuxSurface` per hit; no trait dispatch); handbook 15 §2.
-- **Where:** `src/render/lux/look/lux_look.axle:1-22,125-173,326-350,489-519`.
+- **Where:** `src/render/surface/look/lux_look.axle:1-22,125-173,326-350,489-519`.
 - **Docs:** `doc/handbook/render/15-view-layers.md` §3.5.
 
 ### L-67. I want, with a value noise, its exact slope at the price of a few multiplies, so a normal or a bend follows any composition of fields
@@ -794,7 +794,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   is computed once per node at `pack`, not per point.
 - **Cost:** "the value plus a few multiplies"; a noise octave 4 hashes (handbook 15 §5); memory `LUX_FIELD_SLOT` floats a node a worker (a tape of 30 nodes is 960 bytes).
 - **Why this and not another:** `lux_noise.axle:11`: "a gradient costs a few multiplies more than the value, not two more evaluations" (against finite differences). A node can only name earlier nodes, so evaluation in build order is always right and a shared node is evaluated once.
-- **Where:** `src/core/field/lux_noise.axle:1-66`, `src/core/field/lux_field.axle:1-25,343-408,497-623`.
+- **Where:** calx's `LatticeNoise32`, `src/core/field/field.axle:1-25,343-408,497-623`.
 - **Docs:** `doc/handbook/render/15-view-layers.md` §3.1-3.2.
 
 ### L-68. I want a composition of noises and warps never to alias, however far or oblique the view
@@ -805,7 +805,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** the bounds are numbers of the node (`lip`), computed in the builders, so the cost per hit is zero; the octave loop skips the noise lookup when `keep <= 0`.
 - **Cost:** `O(octaves kept)` a noise; no memory per hit.
 - **Why this and not another:** "as the water taught" (handbook 15 §3.3): same weights as the ocean. The widening by the larger of the two warping fields' bounds is a known loose spot (above).
-- **Where:** `src/core/field/lux_field.axle:16-21,186-259,567-604,552-562`.
+- **Where:** `src/core/field/field.axle:16-21,186-259,567-604,552-562`.
 - **Docs:** `doc/handbook/render/15-view-layers.md` §3.2-3.3.
 
 ### L-69. I want a scrolling field to keep its precision after hours without an f64 per point
@@ -814,7 +814,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `prepare(seconds)` loops over the nodes once a frame; `luxfScroll` is two adds and a copy of the Jacobian.
 - **Cost:** `O(nodes)` a frame, `O(1)` a point; 2 floats an offset a node.
 - **Why this and not another:** comment on the f32 clock above; no measured alternative.
-- **Where:** `src/core/field/lux_field.axle:34-36,318-330,487-494,528-534`.
+- **Where:** `src/core/field/field.axle:34-36,318-330,487-494,528-534`.
 - **Docs:** `doc/handbook/render/15-view-layers.md` §3.4.
 
 ### L-70. I want a hit to evaluate only the field nodes its look needs
@@ -823,7 +823,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one `bool` mark array and one stack `3 N + 8` ints reused for every look; the stage order is made by five passes over the ops (`for stage of 0..5`).
 - **Cost:** compile `O(looks * (N + ops * 5 + marked nodes))`, once; memory flat arrays only; `shade` is `O(listed nodes + ops)`.
 - **Why this and not another:** `not documented`; the flat arrays serve "no `Vec` in the hot loop" (`lux_field.axle:119`).
-- **Where:** `src/render/lux/look/lux_look.axle:254-320,430-453`.
+- **Where:** `src/render/surface/look/lux_look.axle:254-320,430-453`.
 - **Docs:** `doc/handbook/render/15-view-layers.md` §3.1 ("a depth-first mark").
 
 ### L-71. I want a ray to pass through a thin perforated surface (a portal's sheet, a stained pane, a curtain of leaves) bent and tinted
@@ -832,7 +832,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** a normalisation (one sqrt and divisions) per crossing; `luxFaceAxes` is two compares.
 - **Cost:** `O(1)` a crossing; no memory.
 - **Why this and not another:** `lux_thin.axle:1-12`: a thin surface "has no inside worth tracing"; the program traces the onward ray so thin surfaces nest with any other surface.
-- **Where:** `src/render/lux/look/lux_thin.axle:1-45`; interface flag `src/render/lux/look/lux_look.axle:59-78,217-223`.
+- **Where:** `src/render/surface/look/lux_thin.axle:1-45`; interface flag `src/render/surface/look/lux_look.axle:59-78,217-223`.
 - **Docs:** `doc/handbook/render/17-media-and-interfaces.md` §3.
 
 ---
@@ -846,7 +846,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** the three channels go into one `f32x8` (lanes 3-7 padded with the last channel) through `luxExpNeg8`; no allocation, no scalar `exp` call (`luxmExp`, `lux_medium.axle:135-143`).
 - **Cost:** `O(1)` a segment: one lane exponential (the measured fog loop with the same exponential costs 0.53 ns/px, L-55), a 3-vector product; `d` is floored at 0. Memory: a medium is 7 floats.
 - **Why this and not another:** handbook 14 §3.8: the walk used to multiply a fixed transmittance per water cell (0.45, 0.8, 0.92), so depth "graded in steps, one per block, and the shallows ended in a hard pale band"; now both terms are continuous in the distance.
-- **Where:** `src/render/lux/medium/lux_medium.axle:30-40,92-96,135-143`.
+- **Where:** `src/render/environment/medium/lux_medium.axle:30-40,92-96,135-143`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.8; `doc/handbook/render/17-media-and-interfaces.md` §3.
 
 ### L-73. I want the glow of deep water to settle exactly on the colour an artist chose, and the glow to rise smoothly with distance
@@ -855,7 +855,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** `luxMediumGlowKept(m, keep, light)` takes the transmittance already computed: "one exponential, not two" per segment; divisions guarded by `max(., 1e-6)`.
 - **Cost:** `O(1)` a segment; 3 divisions guarded; no memory.
 - **Why this and not another:** `lux_medium.axle:116-119`: the art-directed colour becomes a physical source. Alternative (a fixed fog colour with a distance ramp) is implied by "continuous in the distance"; no measurement.
-- **Where:** `src/render/lux/medium/lux_medium.axle:98-133`; `src/render/lux/medium/lux_immersion.axle:81-84`.
+- **Where:** `src/render/environment/medium/lux_medium.axle:98-133`; `src/render/environment/medium/lux_immersion.axle:81-84`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.8; `doc/handbook/render/17-media-and-interfaces.md` §3.
 
 ### L-74. I want a ray to bend entering water and to reflect totally when it cannot leave
@@ -865,7 +865,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one sqrt, one normalisation, `(1 - c)^5` as `m2 m2 m`; the reflection `i - 2 (i . n) n` is built before the branch.
 - **Cost:** `O(1)`: one `sqrt` for `cosT`, one normalisation (a `sqrt` and a division) and a Schlick of four multiplications; no memory.
 - **Why this and not another:** Schlick here, the exact equations in L-75: the file says "Schlick's approximation, which this replaced" for the view's Fresnel only; this one keeps Schlick for the refraction (the choice is `not documented`).
-- **Where:** `src/render/lux/medium/lux_medium.axle:24-28,54-90`.
+- **Where:** `src/render/environment/medium/lux_medium.axle:24-28,54-90`.
 - **Docs:** `doc/handbook/render/17-media-and-interfaces.md` §3.
 
 ### L-75. I want the Fresnel reflectance of water at grazing angles to be right where the whole picture of the water's edge lives
@@ -875,7 +875,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** 3 square roots and 4 divisions; the index depends only on `f0` and is not hoisted out of the pixel loop (a possible hoist, not made: `UNVERIFIED` as a cost).
 - **Cost:** `O(1)` a water pixel.
 - **Why this and not another:** Schlick rejected on the numbers above (`lux_interface.axle:150-155`). The header of the same file and handbook 17 §3 still say "Schlick's" (Doubts).
-- **Where:** `src/render/lux/medium/lux_interface.axle:149-166`.
+- **Where:** `src/render/environment/medium/lux_interface.axle:149-166`.
 - **Docs:** `doc/handbook/render/17-media-and-interfaces.md` §3 (stale: shows the Schlick form).
 
 ### L-76. I want the patch of water a pixel covers, so the waves can be filtered by what that pixel can resolve
@@ -885,7 +885,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one square root and two divisions; `flat` floored at `1e-6`.
 - **Cost:** `O(1)` a water pixel; feeds `sampleFootprint` (L-65).
 - **Why this and not another:** handbook 14 §3.6.1 records the failure of using the long side alone for the fade ("distant water a flat mirror: about 8 m at 200 m for a grazing view, where the short side is 0.4 m").
-- **Where:** `src/render/lux/medium/lux_interface.axle:26-60,102-123`.
+- **Where:** `src/render/environment/medium/lux_interface.axle:26-60,102-123`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.6, §3.6.2.
 
 ### L-77. I want a reflection of distant water never to be sent into the water it leaves
@@ -894,7 +894,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** one compare and, in the corrected case, one normalisation.
 - **Cost:** `O(1)`.
 - **Why this and not another:** `lux_interface.axle:137-139`: "a fixed floor lifted the grazing reflections of distant water above the foot of what they mirror" (handbook 14 §3.6.1 row 4: the fixed rise 0.02, inherited from the earlier water, made the waterline vanish in distant reflections).
-- **Where:** `src/render/lux/medium/lux_interface.axle:31-35,133-147`.
+- **Where:** `src/render/environment/medium/lux_interface.axle:31-35,133-147`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.6.1.
 
 ### L-78. I want a reflected sky to be blurred by the waves too small to see, but a reflected building to stay a building
@@ -903,7 +903,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** the roughness uses `lightPow(lost, 0.25)` (deterministic, no libm); the lookup is the sky's prefiltered levels (L-18).
 - **Cost:** `O(1)` a reflected-to-sky pixel; a grid read for the blur.
 - **Why this and not another:** handbook 14 §3.6.1 row 3: blending every reflection toward the blurred sky made the shore float above its reflection; only a sky hit is blurred.
-- **Where:** `src/render/lux/medium/lux_interface.axle:62-100,125-131,168-171`.
+- **Where:** `src/render/environment/medium/lux_interface.axle:62-100,125-131,168-171`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.6.
 
 ### L-79. I want the view from under water: a circular window onto the world, mirror outside it
@@ -912,7 +912,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** the boundary distance is one division `(top - o_y)/d_y`; `luxExit` mirrors `d` in the underside's normal.
 - **Cost:** `O(1)` a boundary crossing; handbook 14 §3.9: "a short walk under water (64 m at most) plus, for rays that reach the surface, one ray above it and one reflected below".
 - **Why this and not another:** `not documented` (the physics is the standard one).
-- **Where:** `src/render/lux/medium/lux_immersion.axle:1-22,26-79`; defaults `src/render/lux/medium/lux_interface.axle:43-59`.
+- **Where:** `src/render/environment/medium/lux_immersion.axle:1-22,26-79`; defaults `src/render/environment/medium/lux_interface.axle:43-59`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.9; `doc/handbook/render/17-media-and-interfaces.md` §3.
 
 ### L-80. I want what lies under water to be lit by a sun that is low at dusk, without tracing through dozens of water cells
@@ -922,7 +922,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** the refraction is "computed once a frame", not per point; the dive is floored so a path through the medium stays finite.
 - **Cost:** `O(1)` a frame for the refraction, `O(1)` a point for the path.
 - **Why this and not another:** handbook 14 §3.8: the baked volumes carry the sun in a straight line and dim it by the cells' opacities, so a bed six metres down "arrives black".
-- **Where:** `src/render/lux/medium/lux_immersion.axle:23-24,41-48,81-95`.
+- **Where:** `src/render/environment/medium/lux_immersion.axle:23-24,41-48,81-95`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.8.
 
 ---
@@ -937,7 +937,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(particles + covered pixels)`, serial; `side <= 0.025 H`, so at most `(0.025 * 720)^2 = 324` pixels a sprite at 720 lines (derived); undo memory `20 bytes` a covered pixel (8 + 3 x 4).
 - **Why this and not another:** `lux_sprites.axle:6-12`: drawn before the display so bloom takes the bright ones; put back before the picture is read as a history ("an upscaler's output is the next frame's history"). Handbook 16 §4 says particles drawn into the output "do reach the upscaler's history ... bounded by the next frame's 3 x 3 colour-box clamp":
   that text and the file's header disagree on whether the undo is applied before the swap (Doubts).
-- **Where:** `src/render/lux/sprite/lux_sprites.axle:1-163`.
+- **Where:** `src/render/image/post/lux_sprites.axle:1-163`.
 - **Docs:** `doc/handbook/render/15-view-layers.md` §3.6; `doc/handbook/render/16-upscale.md` §4.
 
 ---
@@ -952,7 +952,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(neighbours)` to build, `O(1)` to clip; 28 bytes of moments. `LuxMoments` is exported and tested (`tests/src/lux_temporal.axle`) but the upscaler's own clamp is an RGB min-max box (L-85): the YCoCg clip is not called by `lux_upscale.axle` (a search of `src/` and `examples/` finds it only in `src/lib.axle` and tests).
 - **Why this and not another:** `lux_clip.axle:1-17`: YCoCg separates brightness from colour, so a box around a grey neighbourhood is narrow in colour and wide in brightness, "the shape real neighbourhoods have". Alternative (dropping the history on every move) is what "made a picture shimmer for a second after the camera stops". But handbook 13 §3.6 records that the first use of this clip (history kept while moving, 12 frames,
   clipped to the YCoCg box, 2026-11-23) was withdrawn: "repeated bilinear reprojection is a repeated low-pass filter" (the kernel's deviation grows as the square root of the frames, "more than a pixel of blur" with 12) and reflections were lost; the module stays exported and tested.
-- **Where:** `src/render/lux/temporal/lux_clip.axle:1-124`.
+- **Where:** `src/render/image/reuse/lux_clip.axle:1-124`.
 - **Docs:** `doc/handbook/render/13-dusk.md` §3.6 (the withdrawn use); `doc/handbook/render/07-accumulation.md` §3-4 (the earlier accumulation); the clip's own law is `MISSING` as a chapter section.
 
 ### L-83. I want a picture computed small to be rebuilt at the window's size from jittered samples
@@ -964,7 +964,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(ow * oh)` a frame with 4 sample reads and one box read a pixel. Measured (1920 x 1056 out, 640 x 352 computed, 23 threads): 4.5 ms for the first version (3 x 3 gather and box per output pixel, divisions) -> about 3.0 ms (boxes once per computed pixel, 2 x 2 gather, reciprocals), about 35 ns an output pixel on one thread
   (handbook 16 §5). Memory 40 bytes an output pixel: two colour histories (3 floats each) + two states (2 floats each) (`LuxuHistory`, `lux_upscale.axle:66-78`).
 - **Why this and not another:** handbook 16 §2: shading costs about 486 ns a pixel on one thread, so at 60 frames a second the CPU computes about 300 000 pixels against two million on a 1080p screen; bilinear scaling of a 640 x 360 picture "was what the owner called 480p".
-- **Where:** `src/render/lux/temporal/lux_upscale.axle:1-60,81-112,145-346`.
+- **Where:** `src/render/image/reuse/lux_upscale.axle:1-60,81-112,145-346`.
 - **Docs:** `doc/handbook/render/16-upscale.md` §2-5.
 
 ### L-84. I want history reprojected as the surface moved, refused where it belongs to another surface
@@ -974,7 +974,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** edges read with a clamp, not a branch per tap; the history place uses the nearest sample's motion only (one record read a pixel).
 - **Cost:** `O(1)` a pixel: 4 colour reads + 1 state read; motion buffer 20 bytes per computed pixel.
 - **Why this and not another:** handbook 16 §6: the still view "blinked" because the depth test threw its history away on silhouettes and walls seen edge on (distance moved by tens of metres with the sub-pixel offset); a sample that has not moved cannot have revealed anything, so its history is kept (`lxtStillWall` failed before, passes after).
-- **Where:** `src/render/lux/temporal/lux_upscale.axle:31-32,54-60,206-264,445-460`.
+- **Where:** `src/render/image/reuse/lux_upscale.axle:31-32,54-60,206-264,445-460`.
 - **Docs:** `doc/handbook/render/16-upscale.md` §3, §6.
 
 ### L-85. I want the history clamped to what the present supports, loosely for a still pixel, tightly for a moving or restless one
@@ -984,7 +984,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** the box is computed separably: min and max over three rows column by column, then over three columns (exact: `min` and `max` are exact), six reads a pixel instead of 27; the box band is built per job for the computed rows its output rows read, "at three times the size nine output pixels share each".
 - **Cost:** box band `(bandTo - bandFrom) * w * 6 floats` allocated per call, never a picture-sized buffer (22 MB at 1280 x 720 computed saved, handbook 16 §5).
 - **Why this and not another:** `lux_upscale.axle:34-43` and handbook 16 §6; the RGB box (not the YCoCg of L-82) is what the upscaler uses.
-- **Where:** `src/render/lux/temporal/lux_upscale.axle:34-46,186-191,308-335,502-542`.
+- **Where:** `src/render/image/reuse/lux_upscale.axle:34-46,186-191,308-335,502-542`.
 - **Docs:** `doc/handbook/render/16-upscale.md` §3, §5, §6.
 
 ### L-86. I want the ripple of an exponential mean over a repeating sub-pixel cycle to be small, and the cycle short
@@ -994,7 +994,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** a radical inverse is a `while (i > 0)` loop of `i % b` and `i / b` over the digits; `luxuPhase` wraps a negative index.
 - **Cost:** `O(log n)` an offset per frame (a handful of integer operations), 0 memory.
 - **Why this and not another:** the measured trade-off in the comment, quoted above; alternatives 16 and 4 recorded there.
-- **Where:** `src/render/lux/temporal/lux_upscale.axle:380-387,430-438,462-484,544-550`.
+- **Where:** `src/render/image/reuse/lux_upscale.axle:380-387,430-438,462-484,544-550`.
 - **Docs:** `doc/handbook/render/16-upscale.md` §3 (it says "k of 16", `cap` 8/48/4; the code has cycle 8, still 192: Doubts).
 
 ### L-87. I want each pixel's memory length to match how fast its light changes
@@ -1004,7 +1004,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** a `match` on an `i8` enum; integers and compares only.
 - **Cost:** `O(1)` a pixel; 5th float of the motion record.
 - **Why this and not another:** the measured values in the field comments (`lux_upscale.axle:382-427`).
-- **Where:** `src/render/lux/temporal/lux_upscale.axle:348-428`.
+- **Where:** `src/render/image/reuse/lux_upscale.axle:348-428`.
 - **Docs:** `doc/handbook/render/16-upscale.md` §3 (stale numbers).
 
 ### L-88. I want a picture that stays still when the camera is still
@@ -1015,7 +1015,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** see each entry.
 - **Cost:** see each entry; the whole is measured by `--flicker --steady` runs: viewpoint 2 upper half 0.48 -> 0.06 (handbook 16 §6); a still picture reads 1.7 ms a frame, tracing nothing (ledger §1 row 7).
 - **Why this and not another:** ledger §1: shading every pixel with a random sample was "grain, ghosts" (row 1); handbook 02 (determinism) lists the three sources: random sampling, history, threads.
-- **Where:** as listed in each entry; `src/render/pathlight/pathlight_post.axle:189-193,318-326`.
+- **Where:** as listed in each entry; `src/render/image/post/pathlight_post.axle:189-193,318-326`.
 - **Docs:** `doc/handbook/concepts/02-determinism.md`; `doc/handbook/render/16-upscale.md` §6.
 
 ### L-89. I want to know that no part of this zone depends on the order threads run in
@@ -1024,7 +1024,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Instructions:** pass functions take `begin, end` row bounds; scratch belongs to a chunk, "not to a thread" (`pathlight_facecache.axle:20-22`).
 - **Cost:** none beyond the structure.
 - **Why this and not another:** `doc/handbook/concepts/02-determinism.md` §2.3 and ledger §7 (one worker a core: 12, 5.7 times the one-thread frame; a worker a hardware thread, 23: 6.4 times, "12 % more than 12 for twice the processor time").
-- **Where:** `src/render/pathlight/pathlight_post.axle:141-155,376-423`, `src/render/pathlight/pathlight_facecache.axle:19-24`, `src/render/lux/graph/lux_scheduler.axle:13-23`.
+- **Where:** `src/render/image/post/pathlight_post.axle:141-155,376-423`, `src/render/light/reuse/pathlight_facecache.axle:19-24`, `src/render/light/layers/lux_scheduler.axle:13-23`.
 - **Docs:** `doc/handbook/concepts/02-determinism.md` §2.3; `doc/handbook/standards/02-shared-buffers.md`.
 
 ---
@@ -1035,57 +1035,57 @@ Mechanisms with a formula or a rule in the code and no, or only a passing, sente
 
 | Mechanism | File | What is not written down |
 |---|---|---|
-| Unsharp mask clamped to the neighbours' range (L-12) | `src/render/pathlight/pathlight_post.axle:34-35,715-735,789-796` | the formula, the share 0.6 and the no-halo clamp; handbook 08 mentions only the neighbour loads |
-| Vignette, highlight desaturation and grade (L-11) | `src/render/pathlight/pathlight_post.axle:77-88,621-639,697-713` | the laws and their constants (0.9, 0.8, 2.5, 0.85, 1.12) and why |
-| Edge-avoiding a-trous filter (L-36) | `src/render/pathlight/pathlight_filter.axle:1-178` | the weights, the tolerance from the pixel's variance, the three rounds, the reach law and why `denoise` is off by default; the ledger has no row for it |
-| Moon lift and the night share (L-24) | `src/render/pathlight/pathlight_sky.axle:58-70,157-169,201-208` | the constants (ratio 2.5e-6, lift 26 000), the tint, why the dome and the grid use the same scale |
-| Ground beyond the world's edge and the haze glare constants (L-26, L-27) | `src/render/pathlight/pathlight_sky.axle:85-108,664-688` | the glare cone (0.55, 0.4, 0.9), the dip fade 2.5 and the mix constants 0.6 / 0.25; handbook 05 §4.1 has only the flattening and the dome |
-| Sky baker thread protocol (L-20) | `src/render/pathlight/pathlight_sky.axle:172-301` | the gate's states, who writes what when, the memory-ordering argument, why `stop` waits |
-| Caustic pattern (L-29) | `src/render/pathlight/pathlight_shade.axle:71-97` | the function, its constants and why it is a two-train sine pattern; handbook 14 §3.8 only names `caustic(x, z, t)` |
-| Cost meter of the governor (L-52) | `src/render/lux/graph/lux_budget.axle:33,61-69` | the running mean of weight 1/8 and what it feeds |
-| Compile complexity of the lux graph (L-49) | `src/render/lux/graph/lux_graph.axle:225-313` | an honest bound (the file and handbook 12 now both say `O(L^3 E^2)` worst case, from the fixed point `findLive` -> `feedsLiveLayer` -> `layerReads`) |
-| YCoCg history clip (L-82) | `src/render/lux/temporal/lux_clip.axle:1-124` | its law (reach along the line to the mean), and that the upscaler does not call it (only handbook 13 §3.6 mentions the withdrawn use) |
-| Hash primes and quality (L-40) | `src/render/pathlight/pathlight_noise.axle:10-33`, `src/core/field/lux_noise.axle:20-29` | why these constants and the statistical quality of the 24 bits; handbook 02 §2.1 gives the policy only |
-| Face cache slot hash and eviction (L-33) | `src/render/pathlight/pathlight_facecache.axle:63-67` | the slot function (`(h * 40503) & mask`) and the expected collision rate; handbook 11 §4 was not read for it (`UNVERIFIED`) |
-| Light memo's collision rule (L-32) | `src/render/pathlight/pathlight_sparse.axle:356-411` | handbook 04 §1.0 lists the class; the slot hash and the "a second key takes its place" rule are not described |
-| Camera basis and `project` (L-42) | `src/render/pathlight/pathlight_camera.axle:58-117` | the yaw/pitch convention beyond the file's own header, the 0.01 rad pole margin |
-| Sprite style and texel (L-81) | `src/render/lux/sprite/lux_sprites.axle:69-82,149-163` | fade distances 0.4 / 2.0 m, the 0.025 share, the 0.45 rim; handbook 15 §3.6 was read only by its heading (`UNVERIFIED`) |
-| Shading constants (L-39) | `src/render/pathlight/pathlight_shade.axle:31-47` | the access floor 0.35, flood 0.3, cloud removal 0.78, horizon -0.04; handbook 05 §3 was not read line by line (`UNVERIFIED`) |
-| Planar layout and lane helpers (L-54) | `src/render/lux/simd/lux_simd.axle:44-67` | `luxMin8/Max8/Clamp8` semantics (the NaN rule) are in the code only |
+| Unsharp mask clamped to the neighbours' range (L-12) | `src/render/image/post/pathlight_post.axle:34-35,715-735,789-796` | the formula, the share 0.6 and the no-halo clamp; handbook 08 mentions only the neighbour loads |
+| Vignette, highlight desaturation and grade (L-11) | `src/render/image/post/pathlight_post.axle:77-88,621-639,697-713` | the laws and their constants (0.9, 0.8, 2.5, 0.85, 1.12) and why |
+| Edge-avoiding a-trous filter (L-36) | `src/render/image/reuse/pathlight_filter.axle:1-178` | the weights, the tolerance from the pixel's variance, the three rounds, the reach law and why `denoise` is off by default; the ledger has no row for it |
+| Moon lift and the night share (L-24) | `src/render/light/sky/pathlight_sky.axle:58-70,157-169,201-208` | the constants (ratio 2.5e-6, lift 26 000), the tint, why the dome and the grid use the same scale |
+| Ground beyond the world's edge and the haze glare constants (L-26, L-27) | `src/render/light/sky/pathlight_sky.axle:85-108,664-688` | the glare cone (0.55, 0.4, 0.9), the dip fade 2.5 and the mix constants 0.6 / 0.25; handbook 05 §4.1 has only the flattening and the dome |
+| Sky baker thread protocol (L-20) | `src/render/light/sky/pathlight_sky.axle:172-301` | the gate's states, who writes what when, the memory-ordering argument, why `stop` waits |
+| Caustic pattern (L-29) | `src/render/light/shading/pathlight_shade.axle:71-97` | the function, its constants and why it is a two-train sine pattern; handbook 14 §3.8 only names `caustic(x, z, t)` |
+| Cost meter of the governor (L-52) | `src/render/light/layers/lux_budget.axle:33,61-69` | the running mean of weight 1/8 and what it feeds |
+| Compile complexity of the lux graph (L-49) | `src/render/light/layers/lux_graph.axle:225-313` | an honest bound (the file and handbook 12 now both say `O(L^3 E^2)` worst case, from the fixed point `findLive` -> `feedsLiveLayer` -> `layerReads`) |
+| YCoCg history clip (L-82) | `src/render/image/reuse/lux_clip.axle:1-124` | its law (reach along the line to the mean), and that the upscaler does not call it (only handbook 13 §3.6 mentions the withdrawn use) |
+| Hash primes and quality (L-40) | calx's `LatticeNoise32`, calx's `LatticeNoise32` | why these constants and the statistical quality of the 24 bits; handbook 02 §2.1 gives the policy only |
+| Face cache slot hash and eviction (L-33) | `src/render/light/reuse/pathlight_facecache.axle:63-67` | the slot function (`(h * 40503) & mask`) and the expected collision rate; handbook 11 §4 was not read for it (`UNVERIFIED`) |
+| Light memo's collision rule (L-32) | `src/render/light/reuse/pathlight_sparse.axle:356-411` | handbook 04 §1.0 lists the class; the slot hash and the "a second key takes its place" rule are not described |
+| Camera basis and `project` (L-42) | `src/render/scene/pathlight_camera.axle:58-117` | the yaw/pitch convention beyond the file's own header, the 0.01 rad pole margin |
+| Sprite style and texel (L-81) | `src/render/image/post/lux_sprites.axle:69-82,149-163` | fade distances 0.4 / 2.0 m, the 0.025 share, the 0.45 rim; handbook 15 §3.6 was read only by its heading (`UNVERIFIED`) |
+| Shading constants (L-39) | `src/render/light/shading/pathlight_shade.axle:31-47` | the access floor 0.35, flood 0.3, cloud removal 0.78, horizon -0.04; handbook 05 §3 was not read line by line (`UNVERIFIED`) |
+| Planar layout and lane helpers (L-54) | `src/core/simd/lanes.axle:44-67` | `LaneMath32::minFast/Max8/Clamp8` semantics (the NaN rule) are in the code only |
 
 ## Doubts
 
 Comments or chapters that look stale, wrong or contradicting. Status after the reconciliation of 2026-11-26: items 1-6,
 8, 9, 10, 12-20 are settled (the chapter or the comment named in each was corrected). Still open: item 7 (the header of
-`src/render/lux/medium/lux_interface.axle` still says Schlick; that file belongs to another owner, so only its chapter,
-`17-media-and-interfaces.md` §3, was corrected), item 11 (`src/render/lux/fluid/lux_ocean.axle`, another owner's file),
+`src/render/environment/medium/lux_interface.axle` still says Schlick; that file belongs to another owner, so only its chapter,
+`17-media-and-interfaces.md` §3, was corrected), item 11 (`src/render/environment/water/lux_ocean.axle`, another owner's file),
 and item 21 (the world size is not in the code read; unverified).
 
 1. `doc/handbook/render/08-display.md` §3.1: "The game caps it at 4 so that night stays dark"; `pathlight_post.axle:48-49` bounds the exposure at `0.04..90` and the cap, if any, is in a program outside this zone (`UNVERIFIED`).
 2. `doc/handbook/render/08-display.md` §5 table ("Display 44 ms", compose and pack 39 ms with 3 `sqrt`) against ledger §5 row 4 (21 ms, no `sqrt`) and the code (`pathlight_post.axle:506-658`): the chapter's table describes an older step.
-3. `src/render/pathlight/pathlight_sky.axle:228-229`: "some two and a half seconds of work" for one bake; `doc/handbook/render/06-sky.md` §2.1 and §7: 0.16 ms an integral, 1.3 s on one thread.
-4. Accuracy of the quick angles: `src/render/pathlight/pathlight_sky.axle:529-530` says 1e-5 radian, `src/core/math/trig.axle:298,310,349` says 1.2e-5, `doc/handbook/render/06-sky.md` §4 table says 2e-5.
-5. `doc/handbook/render/06-sky.md` §5: a star's brightness `k^2 (0.75 + 0.25 sin(...))`; `src/render/pathlight/pathlight_celestial.axle:51-52` has `0.9 + 0.1 sin(...)`.
-6. `src/render/pathlight/pathlight_shaft.axle:1-13`: the header describes only the jittered per-pixel march and the frame average; `skyShare`/`marchShare` (138-215), which draw no random number, are what the pictures use (`doc/handbook/render/01-frame.md` §5.1).
-7. `src/render/lux/medium/lux_interface.axle:11` (header: "Fresnel Schlick's") against `luxViewFresnel` at 149-166 (exact equations, "Schlick's approximation, which this replaced"); `doc/handbook/render/17-media-and-interfaces.md` §3 (`fresnel F = f0 + (1 - f0)(1 - max(-n.d, 0.001))^5`) also shows the old form.
-8. `src/render/lux/graph/lux_graph.axle:28-29` ("quadratic in the edges") and `doc/handbook/render/12-lux-layers.md` §5 (`O(L^2 E)`) against the nesting `findLive` -> `feedsLiveLayer` -> `layerReads` (`lux_graph.axle:227-272,299-313`): about `O(L^3 E^2)`; harmless at tens of layers but not what the text says.
-9. `doc/handbook/render/12-lux-layers.md` §5: exposure loop "0.29 ns/px" and fog "13.2 to 14.0"; `src/render/lux/simd/lux_simd.axle:5-9`: 0.32 and 14.0.
-10. `src/render/lux/simd/lux_simd.axle:8-9`: the sentence is broken ("the exponential bel" then a new line "call to a scalar `exp` stops it"): a word is missing.
-11. `src/render/lux/fluid/lux_ocean.axle:296-297`: two comments in a row ("The spacing of the grid ..." and "Bytes the cascade's spectrum ... hold"); the first describes `spacing()` (305) but sits above `bytes()` (298).
+3. `src/render/light/sky/pathlight_sky.axle:228-229`: "some two and a half seconds of work" for one bake; `doc/handbook/render/06-sky.md` §2.1 and §7: 0.16 ms an integral, 1.3 s on one thread.
+4. Accuracy of the quick angles: `src/render/light/sky/pathlight_sky.axle:529-530` says 1e-5 radian, calx's `F32`, `PureTrig32`, `FastMath32` says 1.2e-5, `doc/handbook/render/06-sky.md` §4 table says 2e-5.
+5. `doc/handbook/render/06-sky.md` §5: a star's brightness `k^2 (0.75 + 0.25 sin(...))`; `src/render/light/sky/pathlight_celestial.axle:51-52` has `0.9 + 0.1 sin(...)`.
+6. `src/render/image/post/pathlight_shaft.axle:1-13`: the header describes only the jittered per-pixel march and the frame average; `skyShare`/`marchShare` (138-215), which draw no random number, are what the pictures use (`doc/handbook/render/01-frame.md` §5.1).
+7. `src/render/environment/medium/lux_interface.axle:11` (header: "Fresnel Schlick's") against `luxViewFresnel` at 149-166 (exact equations, "Schlick's approximation, which this replaced"); `doc/handbook/render/17-media-and-interfaces.md` §3 (`fresnel F = f0 + (1 - f0)(1 - max(-n.d, 0.001))^5`) also shows the old form.
+8. `src/render/light/layers/lux_graph.axle:28-29` ("quadratic in the edges") and `doc/handbook/render/12-lux-layers.md` §5 (`O(L^2 E)`) against the nesting `findLive` -> `feedsLiveLayer` -> `layerReads` (`lux_graph.axle:227-272,299-313`): about `O(L^3 E^2)`; harmless at tens of layers but not what the text says.
+9. `doc/handbook/render/12-lux-layers.md` §5: exposure loop "0.29 ns/px" and fog "13.2 to 14.0"; `src/core/simd/lanes.axle:5-9`: 0.32 and 14.0.
+10. `src/core/simd/lanes.axle:8-9`: the sentence is broken ("the exponential bel" then a new line "call to a scalar `exp` stops it"): a word is missing.
+11. `src/render/environment/water/lux_ocean.axle:296-297`: two comments in a row ("The spacing of the grid ..." and "Bytes the cascade's spectrum ... hold"); the first describes `spacing()` (305) but sits above `bytes()` (298).
 12. `doc/handbook/render/14-water-surface.md` §3.6: "The fade uses the side of the square of the same area, the geometric mean `a / sqrt(cos v)`"; §3.6.2 and `lux_ocean.axle:396-397` fade by `max(across, spacing)` of the anisotropic taps (the §3.6 text was superseded and not edited).
 13. `doc/handbook/render/14-water-surface.md` §5: "16 384 noise evaluations" at construction; `lux_ocean.axle:529-532` evaluates the gust noise four times a cell (65 536 for `128 x 128`). Update time 0.25 ms (handbook) against 0.26 ms (`lux_ocean.axle:48`).
-14. `src/render/lux/temporal/lux_upscale.axle:393-395` ("an exponential mean of a 16-periodic signal") while the default cycle is 8 (386); `doc/handbook/render/16-upscale.md` §3: "Halton(2, 3) point k of 16", "cap 8 moving, 48 still, 4 for water" against the policy defaults 8 / 192 / 32 / 4 / 96 (386-418).
-15. `src/render/lux/temporal/lux_upscale.axle:412-418`: the doc comment of `cap` (how the policy cuts the base memory) sits above the field `slow`; the function `cap` (420) has none.
+14. `src/render/image/reuse/lux_upscale.axle:393-395` ("an exponential mean of a 16-periodic signal") while the default cycle is 8 (386); `doc/handbook/render/16-upscale.md` §3: "Halton(2, 3) point k of 16", "cap 8 moving, 48 still, 4 for water" against the policy defaults 8 / 192 / 32 / 4 / 96 (386-418).
+15. `src/render/image/reuse/lux_upscale.axle:412-418`: the doc comment of `cap` (how the policy cuts the base memory) sits above the field `slow`; the function `cap` (420) has none.
 16. `doc/handbook/render/13-dusk.md` §3.9: the governor "steps ... up after 30 frames below 75 %"; `lux_budget.axle:20-33,87-124` rises on a predicted cost under 85 % with a patience that doubles (30 to 480) after hunting (and the file's own header, lines 8-12, says "75 %" alone hunted).
-17. Sprites and the history: `src/render/lux/sprite/lux_sprites.axle:8-12` says the program puts the pixels back before the picture is read as a history, "a sprite never enters a history, so it leaves no trail"; `doc/handbook/render/16-upscale.md` §4 says particles drawn into the output do reach the upscaler's history and leave a faint trail bounded by the clamp.
-18. `src/render/lux/look/lux_look.axle:5-9`: the header puts `Rough` and `Emit` both at "stage 3", but the codes are 2 and 3 and `compile` orders by those five kinds (`lux_look.axle:30-41,284-290`): harmless because they commute, but the two texts disagree.
+17. Sprites and the history: `src/render/image/post/lux_sprites.axle:8-12` says the program puts the pixels back before the picture is read as a history, "a sprite never enters a history, so it leaves no trail"; `doc/handbook/render/16-upscale.md` §4 says particles drawn into the output do reach the upscaler's history and leave a faint trail bounded by the clamp.
+18. `src/render/surface/look/lux_look.axle:5-9`: the header puts `Rough` and `Emit` both at "stage 3", but the codes are 2 and 3 and `compile` orders by those five kinds (`lux_look.axle:30-41,284-290`): harmless because they commute, but the two texts disagree.
 19. `doc/handbook/render/11-face-cache.md` §6 "360 chunks x 256 faces x 124 bytes = 11.4 MB" for the batches: a batch slot also holds `pending` (4 B) and `queued` (1 B) (`pathlight_facecache.axle:129-150`), 129 bytes, about 11.9 MB (derived).
-20. `src/render/pathlight/pathlight_facecache.axle:48-53,123-126`: the stamp `epoch * 2` overflows `i64` once the caller's base epoch reaches `2^30`; the comment claims "a game left running does not come back to an epoch" (only true below that base; `UNVERIFIED` that any caller gets there).
-21. `src/render/lux/fluid/lux_ocean.axle:33`: "period 1 024 m, three times the world": the world's size is not in the file or the handbook chapter read (`UNVERIFIED`).
+20. `src/render/light/reuse/pathlight_facecache.axle:48-53,123-126`: the stamp `epoch * 2` overflows `i64` once the caller's base epoch reaches `2^30`; the comment claims "a game left running does not come back to an epoch" (only true below that base; `UNVERIFIED` that any caller gets there).
+21. `src/render/environment/water/lux_ocean.axle:33`: "period 1 024 m, three times the world": the world's size is not in the file or the handbook chapter read (`UNVERIFIED`).
 
 ## Summary
 
-Read in full: every file of `src/render/pathlight` except `pathlight_settings.axle` (only its constants and field list were listed), every file of `src/render/lux` (graph, fluid, look, medium, simd, sprite, temporal), `src/core/field/lux_field.axle`, `src/core/field/lux_noise.axle`, and the quick-trigonometry block of `src/core/math/trig.axle`;
+Read in full: every file of `src/render/{environment,surface,image}` except `pathlight_settings.axle` (only its constants and field list were listed), every file of `src/render/{layers,environment,surface,image}` (graph, fluid, look, medium, simd, sprite, temporal), `src/core/field/field.axle`, calx's `LatticeNoise32`, and the quick-trigonometry block of calx's `F32`, `PureTrig32`, `FastMath32`;
 and, in the handbook, the complexity ledger, `render/01` §5, `04` §2, `06`, `07` §3-5, `08` §3-5, `10` §2.3, `11` §3 and §6, `12`, `14`, `15` §3-5, `16` §2-6, `17`, `18`, and the rule table of `standards/01`. Chapters `02`, `03`, `05`, `09`, `13` (apart from §3.6 and §3.9), `concepts/01-03` and `standards/02-03` were only skimmed by heading or grepped
 for names, so entries whose **Docs** line cites them for more than a title are marked "not read in detail". The 89 entries (L-01 to L-89) group into display, sky and clouds, sparse light and the face cache, the lux graph and governor, the ocean, looks and fields, media, sprites and the temporal stages. Not verified: any timing (nothing was built or run; every
 "measured" figure is quoted with its file), the cost of the hash in L-40, the cache-fit claim of L-50, the `LuxGraph.compile` bound of L-49 (counted from the loops only), the Axle compiler reasons behind L-14 and L-20 (they are quoted from comments), the cap on exposure of Doubt 1, and the world size of Doubt 21. This file was the only one created in the repository; no other repository file was edited.

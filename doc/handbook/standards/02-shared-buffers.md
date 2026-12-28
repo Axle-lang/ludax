@@ -107,4 +107,4 @@ light, the block table, the atlas, the sky, the settings, the base cell, the sky
 ## 8. Source
 
 `games/blockland/src/app/mc_frame.axle` (the fields of `McFrame`, `McFrameSet`, `McCorners`),
-`mc_worker.axle` (`MCW_*`, `plane`), `src/render/pathlight/pathlight_pixels.axle` (`pixelAt`, `pixelPut`).
+`mc_worker.axle` (`MCW_*`, `plane`), `src/render/image/pixels/pathlight_pixels.axle` (`pixelAt`, `pixelPut`).

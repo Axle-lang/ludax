@@ -6,11 +6,9 @@ The rules for where code goes are in [the architecture](../guide/architecture.md
 
 | Layer | Area | Responsibility | Files |
 |---|---|---|---|
-| 1 | [`src/core`](core.md) | maths, memory, containers (packed and paletted ones included), ids, random numbers, time, log, jobs, profiler, test harness | 37 |
-| 2 | [`src/data`](data.md) | virtual file system, asset database, importers (glTF, `.bbmodel`, images, audio), serialisation (NBT, name tables), codecs (LZ4, inflate/deflate), sector region files, zip archives, whole-file reads and writes (`files.axle`) | 40 |
-| 3 | [`src/world`](world.md) | sparse-set ECS, scenes, transform hierarchy, spatial indices | 9 |
-| 4 | [`src/sim`](sim.md) | `kinetic` physics, `fluid` water, animation, audio, navigation, particles | 93 |
-| 5 | [`src/render`](render.md) | scene extraction, render graph, command stream, CPU backend, the lighting library, the path-lit picture (`pathlight`) and the layered light (`lux`) | 77 |
-| 6 | [`src/runtime`](runtime.md) | main loop, game modules, settings | 10 |
-| 7 | [`src/openworld`](openworld.md) | content modules; independent of each other | 14 |
-| 7 | [`src/voxel`](voxel.md) | content modules; independent of each other | 29 |
+| 1 | [`src/core`](core.md) | maths, the lane exponential, fields, memory, containers (packed and paletted ones, the pinned LRU pool), byte buffers and text, hashes (MD5, SHA-256), ids, time, log, jobs, profiler, process, test harness | 49 |
+| 2 | [`src/data`](data.md) | whole-file reads and writes and folder listings (`io`), codecs (LZ4, inflate/deflate), sector region files and zip archives, images, audio, models and their importers (glTF, `.bbmodel`), serialisation (NBT, name tables, typed-array blobs), virtual file system and packs, asset database | 44 |
+| 3 | [`src/world`](world.md) | sparse-set ECS, scenes and their transform hierarchy, spatial queries (box grid, neighbours, cell walk, ground height), cell partition and streaming, worlds made of cells (`cells`: chunks and their files, the dense grid, the streamed and edited world) and a small stock terrain to fill one | 29 |
+| 4 | [`src/sim`](sim.md) | `kinetic` physics, `fluid` water, animation, audio, navigation, particles, vehicles, missions, time of day and weather | 103 |
+| 5 | [`src/render`](render.md) | scene extraction, command stream, render graph, everything about light (`light`), the environment (water, media), surfaces, the finished image, the CPU backend, the 2D interface | 101 |
+| 6 | [`src/runtime`](runtime.md) | main loop, game modules, settings | 8 |

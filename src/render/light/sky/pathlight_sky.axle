@@ -1,0 +1,753 @@
+// pathlight_sky — the sky of one moment: a radiance map, the sun and the moon as lights, the dome's SH9 and the stars.
+//
+// Ludax's `LightSky` integrates single scattering along a view ray, which is the right answer and too slow to
+// ask once per pixel. So when the time of day changes, the sky's radiance is evaluated over a latitude-
+// longitude grid, in parallel, and every ray afterwards is a bilinear lookup. Blurred copies of the grid
+// stand in for a prefiltered environment: a rough surface reads the blurry one, a mirror the sharp one.
+//
+// The real moon is a million times fainter than the sun, which a camera with a fixed exposure shows as black.
+// Games lift it; here the lift is one named constant (`SKY_MOON_LIFT`) applied to the moon's light, to the
+// moon's scattered sky and to the dome, so the night keeps its physics and only its scale is chosen.
+//
+// The grid and its lookups live in `skygrid`, the cloud deck in `cloud`, and the discs and stars in `celestial`;
+// this file bakes the grid for a time of day and puts the parts together.
+
+use std::concurrent::{AtomicI32, BoundedChannel, Thread};
+use std::lang::{IllegalStateException, InterruptedException};
+
+use calx::{FastMath32, Trig32, Vec2f, Vec3f};
+
+use crate::core::jobs::kernel::RangeKernel;
+use crate::core::jobs::pool::JobPool;
+use crate::core::math::scalar::{clamp, max, saturate, smoothstep, PI, TAU};
+use crate::render::light::light_sh::LightSh9;
+use crate::render::light::light_source::LightSource;
+use crate::render::light::sky::light_sky::LightSky;
+use crate::render::light::sky::pathlight_celestial::{
+    SUN_RADIUS, MOON_RADIUS, DISC_EDGE, lumenMoonDisc, lumenStars
+};
+use crate::render::light::sky::pathlight_cloud::{
+    CloudLight, CloudLayer, lumenCloudLayer, lumenCloudLayerOver
+};
+use crate::render::light::sky::pathlight_skygrid::SkyGrid;
+
+// ---- the grid and its blurred levels (directions: azimuth wraps, elevation is clamped)
+
+const SKY_W : i32 = 128;
+const SKY_H : i32 = 64;
+const SKY_MID_W : i32 = 32;
+const SKY_MID_H : i32 = 16;
+const SKY_LOW_W : i32 = 8;
+const SKY_LOW_H : i32 = 4;
+
+/** The sky is baked by this many rows per job. */
+const SKY_ROWS_PER_JOB : i32 = 2;
+
+/** The roughness below which a surface reads the sharp sky, and below which it reads the middle blur. */
+const SKY_ROUGH_SHARP : f32 = 0.18;
+const SKY_ROUGH_MID : f32 = 0.5;
+
+// ---- the time of day
+
+/** Noon, as a share of the day: the sky before the first `set`. */
+const SKY_NOON : f64 = 0.5;
+
+/** The axial tilt of the sky at the start, and of every sky after, radians. */
+const SKY_TILT_START : f32 = 0.2;
+const SKY_TILT : f32 = 0.25;
+
+// ---- the moon's light
+
+/** The real moon's share of the sun's light, and the factor games lift it by. */
+const SKY_MOON_RATIO : f32 = 0.0000025;
+const SKY_MOON_LIFT : f32 = 26000.0;
+
+/** The night sky is the day sky lit from the moon: the eye's height above the ground and the ground's albedo. */
+const SKY_NIGHT_EYE : f64 = 2.0;
+const SKY_NIGHT_GROUND : f32 = 0.25;
+
+/** Stars show once the sun is lower than this height (the sine of its elevation), at full strength this far below. */
+const SKY_NIGHT_ONSET : f32 = 0.12;
+const SKY_NIGHT_RATE : f32 = 4.0;
+
+// ---- derived colours
+
+/** The zenith's radiance as the clouds and ground are lit by it: a little above the grid's own. */
+const SKY_ZENITH_GAIN : f32 = 1.1;
+
+/** The deep colour is the zenith's radiance filtered by a tint (water takes red first) and scaled by this. */
+const SKY_DEEP_GAIN : f32 = 0.8;
+
+/** Directions the ambient dome is integrated over, per axis. */
+const SKY_DOME_SAMPLES : i32 = 12;
+
+// ---- haze and the ground beyond the world
+
+/** Haze: the direction is flattened towards the horizon by this, and lifted by this much to read the sky above it. */
+const SKY_HAZE_FLATTEN : f32 = 0.25;
+const SKY_HAZE_LIFT : f32 = 0.05;
+
+/** Haze near the sun: the glare starts at this cosine to the sun and is complete `SKY_HAZE_GLARE_SPAN` later. */
+const SKY_HAZE_GLARE_FROM : f32 = 0.55;
+const SKY_HAZE_GLARE_SPAN : f32 = 0.4;
+
+/** In the glare the air takes the dome's irradiance times this. */
+const SKY_HAZE_DOME : f32 = 0.9;
+
+/** The ground beyond the world is read at this height of the horizon (the sine of an elevation just above it). */
+const SKY_GROUND_HORIZON : f32 = 0.02;
+
+/**
+ * The ground beyond the world's edge takes the horizon's colour at the horizon and its own this far below it (the
+ * sine of the dip is 1 / this). Fast, it drew a second, olive horizon under the real one for an eye high above the
+ * sea, between the haze and the edge of the loaded water.
+ */
+const SKY_GROUND_FADE : f32 = 2.5;
+
+/** The far ground is the horizon's colour dimmed to this share, with this share of the earth's own colour in it. */
+const SKY_GROUND_HAZE : f32 = 0.6;
+const SKY_GROUND_EARTH : f32 = 0.25;
+
+// Moonlit air is bluer than the sun's: the tint of the moon's sky radiance.
+fn skyMoonTint() : Vec3f {
+    return Vec3f { x: 0.8, y: 0.9, z: 1.15 };
+}
+
+// The colour a refracted ray ends on is the zenith filtered by this: water takes red first.
+fn skyDeepTint() : Vec3f {
+    return Vec3f { x: 0.04, y: 0.3, z: 0.34 };
+}
+
+// A dim earth: the albedo of the ground beyond the world, linear.
+fn skyEarth() : Vec3f {
+    return Vec3f { x: 0.13, y: 0.15, z: 0.1 };
+}
+
+// The elevation of grid row `row`, at the middle of the row: -pi/2 at the nadir to pi/2 at the zenith.
+fn skyRowElevation(row : i32) : f32 {
+    return (((row as f32) + (0.5 as f32)) / (SKY_H as f32) - (0.5 as f32)) * PI;
+}
+
+// The azimuth of grid column `col`, at the middle of the column: 0 to tau around the horizon.
+fn skyColumnAzimuth(col : i32) : f32 {
+    return (((col as f32) + (0.5 as f32)) / (SKY_W as f32)) * TAU;
+}
+
+/** Fills the radiance grid, one row of directions per job. */
+pub class SkyKernel : RangeKernel {
+    /** The radiance grid. */
+    pub lut : SkyGrid;
+
+    day   : LightSky;
+    night : LightSky;
+
+    /** A kernel with an empty grid. */
+    constructor() {
+        self.lut = new SkyGrid(SKY_W, SKY_H);
+        self.day = LightSky::atDayTime(SKY_NOON, SKY_TILT_START);
+        self.night = new LightSky(Vec3f::unitY(), SKY_NIGHT_EYE, SKY_NIGHT_GROUND);
+    }
+
+    /** Points the kernel at the sky of `dayTime`. */
+    pub fn configure(mut self, dayTime : f64, tilt : f32) : void {
+        self.day = LightSky::atDayTime(dayTime, tilt);
+        self.night = new LightSky(self.day.moonDirection(), SKY_NIGHT_EYE, SKY_NIGHT_GROUND);
+    }
+
+    /** Evaluates rows `begin` up to `end` of the grid. */
+    pub fn runRange(mut self, begin : i32, end : i32) : void {
+        let tint : Vec3f = skyMoonTint();
+        let moonShare : f32 = SKY_MOON_RATIO * (SKY_MOON_LIFT - (1.0 as f32));
+        for (row of begin..end) {
+            let elevation : f32 = skyRowElevation(row);
+            for (col of 0..SKY_W) {
+                let dir : Vec3f = lumenSkyDirection(skyColumnAzimuth(col), elevation);
+                let byDay : Vec3f = self.day.skyRadiance(dir);
+                let byMoon : Vec3f = self.night.skyRadiance(dir).times(tint).scaled(moonShare);
+                self.lut.put(col, row, byDay.plus(byMoon));
+            }
+        }
+    }
+}
+
+// ---- the sky baked in the background, for a clock that never stops
+
+/** Message to the baker thread that starts a bake, and the one that ends it. */
+const SKYB_GO : i32 = 1;
+const SKYB_STOP : i32 = -1;
+
+/** The baker's state: nothing asked, a bake running, a finished bake waiting to be taken. */
+const SKYB_IDLE : i32 = 0;
+const SKYB_BUSY : i32 = 1;
+const SKYB_READY : i32 = 2;
+
+// What the baker thread shares with the sky: the time asked for in, the finished dome out (the grid is the baker's kernel's).
+class SkyBakeGate {
+    pub wake : BoundedChannel;
+
+    // The thread says here that it has left.
+    pub gone  : BoundedChannel;
+    pub state : AtomicI32;
+    pub day   : f64 = 0.0;
+    pub dome  : LightSh9;
+
+    constructor() {
+        self.wake = new BoundedChannel(2);
+        self.gone = new BoundedChannel(1);
+        self.state = new AtomicI32(SKYB_IDLE);
+        self.dome = LightSh9::zero();
+    }
+}
+
+// The ambient dome of a sky: the day's plus the moon's lifted share.
+fn skyDomeOf(real : LightSky) : LightSh9 {
+    let nightSky : LightSky = new LightSky(real.moonDirection(), SKY_NIGHT_EYE, SKY_NIGHT_GROUND);
+    let moonDome : LightSh9 = nightSky
+        .ambient(SKY_DOME_SAMPLES)
+        .scaled(SKY_MOON_RATIO * (SKY_MOON_LIFT - (1.0 as f32)));
+    return real.ambient(SKY_DOME_SAMPLES).plus(moonDome);
+}
+
+// The baker thread: sleeps on its channel, bakes the grid and the dome for the time asked, says so, repeats.
+fn skyBakeWorker(mut gate : Shared<SkyBakeGate>, mut kernel : Shared<SkyKernel>) : void {
+    try {
+        var message : i32 = gate.wake.receive();
+        while (message == SKYB_GO) {
+            kernel.configure(gate.day, SKY_TILT);
+            kernel.runRange(0, SKY_H);
+            gate.dome = skyDomeOf(LightSky::atDayTime(gate.day, SKY_TILT));
+            gate.state.set(SKYB_READY);
+            message = gate.wake.receive();
+        }
+    } catch e : InterruptedException {
+        // The channel was closed under the thread: the sky is gone, so leave quietly.
+    }
+    gate.gone.trySend(SKYB_STOP);
+}
+
+/**
+ * Bakes the radiance grid and the dome of a time of day on one background thread (about 1.3 seconds of work, handbook
+ * 3.6), so that a moving clock never stalls a frame: `request` asks, `ready` says when the grid and dome can be read,
+ * `release` hands the baker back.
+ */
+pub class SkyBaker {
+    gate    : Shared<SkyBakeGate>;
+    kernel  : Shared<SkyKernel>;
+    started : bool = false;
+
+    /** A baker with no thread yet: the first `request` starts it. */
+    constructor() {
+        self.gate = share new SkyBakeGate();
+        self.kernel = share new SkyKernel();
+    }
+
+    /** Starts a bake of `dayTime` when none is running or waiting; false when the baker is busy. */
+    pub fn request(mut self, dayTime : f64) : bool {
+        if (self.gate.state.get() != SKYB_IDLE) {
+            return false;
+        }
+        if (!self.started) {
+            try {
+                Thread::run(skyBakeWorker, mut self.gate, mut self.kernel);
+                self.started = true;
+            } catch e : IllegalStateException {
+                return false;
+            }
+        }
+        self.gate.day = dayTime;
+        self.gate.state.set(SKYB_BUSY);
+        if (!self.gate.wake.trySend(SKYB_GO)) {
+            self.gate.state.set(SKYB_IDLE);
+            return false;
+        }
+        return true;
+    }
+
+    /** True when a finished bake waits to be read through `grid` and `dome`. */
+    pub fn ready(self) : bool {
+        return self.gate.state.get() == SKYB_READY;
+    }
+
+    /** The finished radiance grid. */
+    pub fn grid(self) : SkyGrid {
+        return self.kernel.lut;
+    }
+
+    /** The finished dome. */
+    pub fn dome(self) : LightSh9 {
+        return self.gate.dome;
+    }
+
+    /** Lets the baker bake again once the finished one has been read. */
+    pub fn release(mut self) : void {
+        self.gate.state.set(SKYB_IDLE);
+    }
+
+    /**
+     * Ends the thread and waits until it has left: it writes the grid and the gate, so whoever owns them must not let
+     * them go while a bake is still running (a program that ended in the middle of one crashed on its way out).
+     */
+    pub fn stop(mut self) : void {
+        if (self.started) {
+            self.started = false;
+            if (self.gate.wake.trySend(SKYB_STOP)) {
+                try {
+                    self.gate.gone.receive();
+                } catch e : InterruptedException {
+                    // The thread is gone already.
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Where the mirror's lobe is cut off (past this many squared widths it holds a thousandth of its peak), what makes
+ * up for the light the cut and the polynomial leave out (the integral of `skyLobe` over 0..7 is 0.9411), and the
+ * narrowest lobe taken, radians: a narrower one is this wide.
+ */
+const SKY_LOBE_END : f32 = 7.0;
+const SKY_LOBE_WHOLE : f32 = 1.0625;
+const SKY_LOBE_NARROW : f32 = 0.005;
+
+/** How many samples of the picture wide a rippled mirror's sample of the sky is. */
+const SKY_MIRROR_BLUR : f32 = 2.0;
+
+/** The elevations (sines) between which the cloud deck comes into a mirror: none below, all of it above. */
+const SKY_MIRROR_LOW : f32 = 0.08;
+const SKY_MIRROR_CLOUDS : f32 = 0.3;
+
+// exp(-x) for x in 0..SKY_LOBE_END, as (1 - x/16)^16: within two percent of the peak everywhere, and no libm.
+fn skyLobe(x : f32) : f32 {
+    let a : f32 = (1.0 as f32) - x * (0.0625 as f32);
+    let a2 : f32 = a * a;
+    let a4 : f32 = a2 * a2;
+    let a8 : f32 = a4 * a4;
+    return a8 * a8;
+}
+
+// The dome `a` at `t` 0 and `b` at `t` 1, coefficient by coefficient.
+fn skyDomeMix(a : LightSh9, b : LightSh9, t : f32) : LightSh9 {
+    return LightSh9 {
+        c0: a.c0.lerp(b.c0, t),
+        c1: a.c1.lerp(b.c1, t),
+        c2: a.c2.lerp(b.c2, t),
+        c3: a.c3.lerp(b.c3, t),
+        c4: a.c4.lerp(b.c4, t),
+        c5: a.c5.lerp(b.c5, t),
+        c6: a.c6.lerp(b.c6, t),
+        c7: a.c7.lerp(b.c7, t),
+        c8: a.c8.lerp(b.c8, t),
+    };
+}
+
+/** The unit direction at azimuth `az` (0..tau, from +z toward +x) and elevation `elev` (-pi/2..pi/2). */
+pub fn lumenSkyDirection(az : f32, elev : f32) : Vec3f {
+    let ce : f32 = Trig32::cos(elev);
+    return Vec3f { x: Trig32::sin(az) * ce, y: Trig32::sin(elev), z: Trig32::cos(az) * ce };
+}
+
+/** The smooth part of the sky along one direction (see `LumenSky.veil`). */
+pub struct SkyVeil {
+    /** The radiance of the sky and of the cloud deck over it. */
+    pub color : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The share of the sun, the moon and the stars the deck lets through, 0 to 1. */
+    pub clear : f32 = 1.0;
+}
+
+/** The sky at one moment of the day. */
+pub class LumenSky {
+    kernel  : Shared<SkyKernel>;
+    pool    : JobPool;
+    baker   : SkyBaker;
+    threads : i32 = 1;
+    mid     : SkyGrid;
+    low     : SkyGrid;
+    real    : LightSky;
+
+    // The glide: the grid and dome shown move from `fadeFrom` to `fadeTo` (the last finished bake) as the day goes
+    // from `fadeStart` by `fadeSpan` (the time the bake before took), so a finished bake is never a step.
+    fadeFrom  : SkyGrid;
+    fadeTo    : SkyGrid;
+    domeFrom  : LightSh9;
+    domeTo    : LightSh9;
+    fadeStart : f64 = 0.0;
+    fadeSpan  : f64 = 0.0;
+    fadeShown : f32 = 1.0;
+
+    // What the deck, the ground beyond the rim and the deep lake are lit with while this sky stands. All the
+    // same for every pixel until the time of day changes, so `set` works them out once.
+    clouds    : CloudLight;
+    groundLit : Vec3f;
+
+    // The cosines at the rim of the two discs and the sun's radiance share per unit irradiance: constants of
+    // the model that `view` would otherwise recompute for every pixel.
+    sunLimit  : f32 = Trig32::cos(SUN_RADIUS);
+    sunScale  : f32 = (1.0 as f32) / (PI * Trig32::sin(SUN_RADIUS) * Trig32::sin(SUN_RADIUS));
+    moonLimit : f32 = Trig32::cos(MOON_RADIUS);
+
+    /** The colour a refracted ray ends on when the lake bed is out of reach; set with the sky. */
+    pub deep : Vec3f;
+
+    /** The sun as a light. */
+    pub sun : LightSource;
+
+    /** The moon as a light, lifted by `SKY_MOON_LIFT`. */
+    pub moon : LightSource;
+
+    /** Unit direction toward the sun. */
+    pub sunDir : Vec3f;
+
+    /** Unit direction toward the moon. */
+    pub moonDir : Vec3f;
+
+    /** The sun's irradiance at the ground. */
+    pub sunIrr : Vec3f;
+
+    /** The moon's irradiance, lifted by `SKY_MOON_LIFT`. */
+    pub moonIrr : Vec3f;
+
+    /** The sky dome as nine spherical-harmonic bands, for ambient light. */
+    pub dome : LightSh9;
+
+    /** Time of day this sky was computed for, 0..1. */
+    pub dayTime : f64;
+
+    /** How much of the night sky is showing: 0 day, 1 night. */
+    pub night : f32;
+
+    /** Animation time, for the twinkle and the cloud drift. */
+    pub time : f32;
+
+    /** A sky computed by `workers` threads (at least 1), set to noon. */
+    constructor(workers : i32) {
+        self.kernel = share new SkyKernel();
+        self.pool = new JobPool(workers, self.kernel);
+        self.baker = new SkyBaker();
+        self.threads = workers;
+        self.mid = new SkyGrid(SKY_MID_W, SKY_MID_H);
+        self.low = new SkyGrid(SKY_LOW_W, SKY_LOW_H);
+        self.fadeFrom = new SkyGrid(SKY_W, SKY_H);
+        self.fadeTo = new SkyGrid(SKY_W, SKY_H);
+        self.domeFrom = LightSh9::zero();
+        self.domeTo = LightSh9::zero();
+        self.real = LightSky::atDayTime(SKY_NOON, SKY_TILT_START);
+        self.sun = self.real.sunLight();
+        self.moon = self.real.moonLight();
+        self.sunDir = self.real.sunDirection();
+        self.moonDir = self.real.moonDirection();
+        self.sunIrr = self.real.sunIrradiance();
+        self.moonIrr = self.real.moonIrradiance();
+        self.dome = LightSh9::zero();
+        self.dayTime = SKY_NOON;
+        self.night = 0.0;
+        self.time = 0.0;
+
+        // The derived colours start black; the `set` below is the first to fill them, in this order.
+        self.deep = Vec3f::zero();
+        self.groundLit = Vec3f::zero();
+        self.clouds = CloudLight {
+            sunDir: self.sunDir,
+            sunIrr: self.sunIrr,
+            moonDir: self.moonDir,
+            moonIrr: self.moonIrr,
+            zenith: Vec3f::zero(),
+        };
+        self.set(SKY_NOON);
+    }
+
+    /** Stops the worker threads. */
+    pub fn close(mut self) : void {
+        self.baker.stop();
+        self.pool.shutdown();
+    }
+
+    /** Parks the pool by ending its threads (they cost CPU even when idle); `set` then runs on the caller until `resume`. */
+    pub fn suspend(mut self) : void {
+        self.pool.shutdown();
+    }
+
+    /** Starts the pool again after `suspend`. */
+    pub fn resume(mut self) : void {
+        self.pool.shutdown();
+        self.pool = new JobPool(self.threads, self.kernel);
+    }
+
+    /** Recomputes everything for time of day `dayTime` in 0..1 (0.25 sunrise, 0.5 noon, 0.75 sunset). */
+    pub fn set(mut self, dayTime : f64) : void {
+        self.dayTime = dayTime;
+        self.real = LightSky::atDayTime(dayTime, SKY_TILT);
+
+        self.bakeGrid(dayTime);
+        self.deriveLights();
+        self.deriveGroundTerms();
+        self.deriveDome();
+        // A jump: nothing to glide from, the sky shown is the target.
+        self.fadeFrom.copyFrom(self.kernel.lut);
+        self.fadeTo.copyFrom(self.kernel.lut);
+        self.domeFrom = self.dome;
+        self.domeTo = self.dome;
+        self.fadeStart = dayTime;
+        self.fadeSpan = 0.0;
+        self.fadeShown = 1.0;
+    }
+
+    /**
+     * Follows a moving clock without a stall: the sun, the moon and the derived lights are those of `dayTime` at once,
+     * while the radiance grid and the dome come from a bake in the background and are swapped in when it is done (the
+     * next one is started at once, for the time then). Answers true when a finished bake was swapped in, that is when
+     * the sky of the picture changed a little. A finished bake is not swapped in whole: the grid and the dome move
+     * from what was shown to it over the time the bake before took (in the day's own time, so it needs no clock),
+     * reaching it as the next one finishes; the sky trails the sun by about two bakes, and never steps. `set` is for
+     * a jump (the first sky, a key that skips hours).
+     */
+    pub fn glide(mut self, dayTime : f64) : bool {
+        self.dayTime = dayTime;
+        self.real = LightSky::atDayTime(dayTime, SKY_TILT);
+        self.deriveLights();
+        self.night = saturate(SKY_NIGHT_ONSET - self.sunDir.y * SKY_NIGHT_RATE);
+        var swapped : bool = false;
+        if (self.baker.ready()) {
+            self.fadeFrom.copyFrom(self.kernel.lut);
+            self.fadeTo.copyFrom(self.baker.grid());
+            self.domeFrom = self.dome;
+            self.domeTo = self.baker.dome();
+            self.baker.release();
+            var span : f64 = dayTime - self.fadeStart;
+            if (span < 0.0) {
+                span = span + 1.0;
+            }
+            self.fadeSpan = span;
+            self.fadeStart = dayTime;
+            self.fadeShown = 0.0;
+            swapped = true;
+        }
+        if (self.fadeShown < 1.0) {
+            var done : f64 = dayTime - self.fadeStart;
+            if (done < 0.0) {
+                done = done + 1.0;
+            }
+            var t : f32 = 1.0;
+            if (self.fadeSpan > 0.0 && done < self.fadeSpan) {
+                t = (done / self.fadeSpan) as f32;
+            }
+            self.fadeShown = t;
+            self.kernel.lut.mixInto(self.fadeFrom, self.fadeTo, t);
+            self.kernel.lut.downsampleInto(mut self.mid);
+            self.kernel.lut.downsampleInto(mut self.low);
+            self.dome = skyDomeMix(self.domeFrom, self.domeTo, t);
+        }
+        self.deriveGroundTerms();
+        self.baker.request(dayTime);
+        return swapped;
+    }
+
+    // Bakes the radiance grid for `dayTime` (in parallel when the pool can) and blurs it into the two coarser levels.
+    fn bakeGrid(mut self, dayTime : f64) : void {
+        self.kernel.configure(dayTime, SKY_TILT);
+        if (!self.pool.run(SKY_H, SKY_ROWS_PER_JOB)) {
+            self.kernel.runRange(0, SKY_H);
+        }
+        self.kernel.lut.downsampleInto(mut self.mid);
+        self.kernel.lut.downsampleInto(mut self.low);
+    }
+
+    // The sun and moon as lights and as directions and irradiances; the moon's are lifted.
+    fn deriveLights(mut self) : void {
+        self.sunDir = self.real.sunDirection();
+        self.moonDir = self.real.moonDirection();
+        self.sunIrr = self.real.sunIrradiance();
+        self.moonIrr = self.real.moonIrradiance().scaled(SKY_MOON_LIFT);
+        self.sun = self.real.sunLight();
+        self.moon = self.real.moonLight();
+        self.moon.intensity = self.moon.intensity * SKY_MOON_LIFT;
+    }
+
+    // The zenith colour the clouds mix over, the deep-lake colour, and the light of the earth beyond the world:
+    // lookups into the finished grid. The earth is lit by the dome of the previous time of day (`deriveDome`
+    // runs after this), as it always has been: moving that would change every ground pixel.
+    fn deriveGroundTerms(mut self) : void {
+        let up : Vec3f = self.base(Vec3f::unitY());
+        self.deep = up.times(skyDeepTint()).scaled(SKY_DEEP_GAIN);
+        self.groundLit = self.sunIrr
+            .scaled(max(self.sunDir.y, 0.0) / PI)
+            .plus(self.moonIrr.scaled(max(self.moonDir.y, 0.0) / PI))
+            .plus(self.dome.irradiance(Vec3f::unitY()));
+        self.clouds = CloudLight {
+            sunDir: self.sunDir,
+            sunIrr: self.sunIrr,
+            moonDir: self.moonDir,
+            moonIrr: self.moonIrr,
+            zenith: up.scaled(SKY_ZENITH_GAIN),
+        };
+    }
+
+    // The ambient dome (the day's plus the moon's lifted share) and how much of the night shows.
+    fn deriveDome(mut self) : void {
+        self.dome = skyDomeOf(self.real);
+        self.night = saturate(SKY_NIGHT_ONSET - self.sunDir.y * SKY_NIGHT_RATE);
+    }
+
+    // The place of `dir` on the radiance grid as (u, v) in 0..1: azimuth around, elevation up. The angles are the
+    // quick ones: 1.2e-5 radian against a cell of 0.05 radian, and this runs for every sky, haze and reflection lookup.
+    fn gridPlace(self, dir : Vec3f) : Vec2f {
+        var az : f32 = FastMath32::atan2Coarse(dir.x, dir.z);
+        if (az < 0.0) {
+            az = az + TAU;
+        }
+        let up : f32 = clamp(dir.y, -1.0, 1.0);
+        let el : f32 = FastMath32::atan2Coarse(up, ((1.0 as f32) - up * up).sqrt());
+        return Vec2f { x: az / TAU, y: el / PI + (0.5 as f32) };
+    }
+
+    /** The radiance of the sky towards `dir` without sun, moon, stars or clouds (the grid itself). */
+    pub fn base(self, dir : Vec3f) : Vec3f {
+        return self.kernel.lut.look(self.gridPlace(dir));
+    }
+
+    /**
+     * The environment's radiance along `dir` as a surface of perceptual `roughness` reflects it. Only the
+     * levels the answer is blended from are read: a rough surface never sees the sharp grid, and the blur a
+     * mirror would read is not fetched for it.
+     */
+    pub fn prefiltered(self, dir : Vec3f, roughness : f32) : Vec3f {
+        let place : Vec2f = self.gridPlace(dir);
+        if (roughness < SKY_ROUGH_MID) {
+            let sharp : Vec3f = self.kernel.lut.look(place);
+            if (roughness < SKY_ROUGH_SHARP) {
+                return sharp;
+            }
+            let mid : Vec3f = self.mid.look(place);
+            return sharp.lerp(mid, (roughness - SKY_ROUGH_SHARP) / (SKY_ROUGH_MID - SKY_ROUGH_SHARP));
+        }
+        let mid : Vec3f = self.mid.look(place);
+        let low : Vec3f = self.low.look(place);
+        return mid.lerp(low, saturate((roughness - SKY_ROUGH_MID) / SKY_ROUGH_MID));
+    }
+
+    /**
+     * What an eye at `eye` sees along `dir` in the sky: the radiance map, the two discs, the stars and
+     * the cloud deck; and, below the horizon, the ground beyond the world's edge.
+     */
+    pub fn view(self, dir : Vec3f, eye : Vec3f) : Vec3f {
+        let veil : SkyVeil = self.veil(dir, eye);
+        return veil.color.plus(self.bodies(dir).scaled(veil.clear));
+    }
+
+    /**
+     * The smooth part of the sky along `dir`: the radiance map (or the far ground) with the cloud deck over it, and
+     * how much of what lies behind the deck still shows. `view` is this colour plus `bodies` times `clear`. Both
+     * numbers vary slowly across a picture, so a renderer may sample them sparsely and interpolate; the bodies are
+     * points and discs and must be asked for every pixel.
+     */
+    pub fn veil(self, dir : Vec3f, eye : Vec3f) : SkyVeil {
+        let backdrop : Vec3f = self.backdrop(dir);
+        let layer : CloudLayer = lumenCloudLayer(self.clouds, dir, eye, self.time);
+        if (layer.cover <= 0.0) {
+            return SkyVeil { color: backdrop, clear: 1.0 };
+        }
+        return SkyVeil { color: backdrop.lerp(layer.lit, layer.cover), clear: (1.0 as f32) - layer.cover };
+    }
+
+    /** The sharp part of the sky along `dir`: the sun's and the moon's discs and the stars, before any cloud. */
+    pub fn bodies(self, dir : Vec3f) : Vec3f {
+        return self.addDiscs(Vec3f::zero(), dir);
+    }
+
+    /**
+     * The sky as a rippled mirror shows it: the smooth sky, its clouds where they are large enough, and the sun and the moon not as
+     * discs but spread over a lobe `spread` radians wide that carries the same light. Under one pixel of water the
+     * ripples tilt the mirror by more than a disc is wide, so the disc itself would be met by one pixel in two: a
+     * dotted line that jumps with every move. The lobe is what those dots add up to.
+     */
+    pub fn mirrored(self, dir : Vec3f, eye : Vec3f, spread : f32) : Vec3f {
+        // The deck near the horizon is a field of clouds smaller than the mirror's own blur: read one direction at a
+        // time it is one pixel white and the next one blue. It fades out of the mirror below `SKY_MIRROR_CLOUDS`.
+        let backdrop : Vec3f = self.backdrop(dir);
+        var v : SkyVeil = SkyVeil { color: backdrop, clear: 1.0 };
+        let near : f32 = smoothstep(SKY_MIRROR_LOW, SKY_MIRROR_CLOUDS, dir.y);
+        if (near > 0.0) {
+            let layer : CloudLayer = lumenCloudLayerOver(self.clouds, dir, eye, self.time, SKY_MIRROR_BLUR);
+            let cover : f32 = layer.cover * near;
+            if (cover > 0.0) {
+                v = SkyVeil { color: backdrop.lerp(layer.lit, cover), clear: (1.0 as f32) - cover };
+            }
+        }
+        // The cut-off polynomial `skyLobe` holds 94.1 % of what the exponential does: the lobe is scaled back up so
+        // that it carries the body's whole irradiance.
+        let wide : f32 = max(spread, SKY_LOBE_NARROW);
+        let lobe : f32 = SKY_LOBE_WHOLE / (PI * wide * wide);
+        var lit : Vec3f = v.color;
+        let sunOff : f32 = ((2.0 as f32) - (2.0 as f32) * dir.dot(self.sunDir)) / (wide * wide);
+        if (sunOff < SKY_LOBE_END && self.sunDir.y > 0.0) {
+            lit = lit.plus(self.sunIrr.scaled(skyLobe(sunOff) * lobe * v.clear));
+        }
+        let moonOff : f32 = ((2.0 as f32) - (2.0 as f32) * dir.dot(self.moonDir)) / (wide * wide);
+        if (moonOff < SKY_LOBE_END && self.moonDir.y > 0.0 && self.night > 0.0) {
+            lit = lit.plus(self.moonIrr.scaled(skyLobe(moonOff) * lobe * v.clear));
+        }
+        return lit;
+    }
+
+    // The sky colour with nothing in it. Below the horizon the grid answer would be discarded wholesale, so
+    // only one of the two is asked.
+    fn backdrop(self, dir : Vec3f) : Vec3f {
+        if (dir.y < 0.0) {
+            return self.ground(dir);
+        }
+        return self.base(dir);
+    }
+
+    // `c` with the sun and moon discs and the stars added where `dir` meets them.
+    fn addDiscs(self, c : Vec3f, dir : Vec3f) : Vec3f {
+        var lit : Vec3f = c;
+
+        let sunCos : f32 = dir.dot(self.sunDir);
+        if (sunCos > self.sunLimit) {
+            let edge : f32 = smoothstep(self.sunLimit, self.sunLimit + DISC_EDGE, sunCos);
+            lit = lit.plus(self.sunIrr.scaled(edge * self.sunScale));
+        }
+
+        let moonCos : f32 = dir.dot(self.moonDir);
+        if (moonCos > self.moonLimit) {
+            lit = lit.plus(lumenMoonDisc(dir, self.moonDir, self.moonIrr));
+        }
+
+        if (self.night > 0.0 && dir.y > 0.0) {
+            lit = lit.plus(lumenStars(dir, self.time).scaled(self.night));
+        }
+        return lit;
+    }
+
+    /**
+     * The colour of the air along `dir`, what a distant surface dissolves into. It is the sky near the horizon in
+     * that direction, except around the sun, where the sky is the sun's own glare: there the air takes the dome's
+     * smooth ambient colour instead, so a mountain between you and the sun is hazed, not lit up by a sun it hides.
+     */
+    pub fn haze(self, dir : Vec3f) : Vec3f {
+        let lowered : f32 = dir.y * SKY_HAZE_FLATTEN + SKY_HAZE_LIFT;
+        let flat : Vec3f = Vec3f { x: dir.x, y: lowered, z: dir.z }.normalizedOrZero();
+        let sky : Vec3f = self.base(flat);
+        let near : f32 = saturate((flat.dot(self.sunDir) - SKY_HAZE_GLARE_FROM) / SKY_HAZE_GLARE_SPAN);
+        if (near <= 0.0) {
+            return sky;
+        }
+        return sky.lerp(self.dome.irradiance(flat).scaled(SKY_HAZE_DOME), near);
+    }
+
+    // The ground beyond the world's edge: the horizon's own colour at the horizon, going over some 24 degrees of dip
+    // to that colour dimmed with a quarter of the earth's in it. Far ground is seen through all the air there is.
+    // The radiance map below the horizon holds the sky mirrored (which carries the sun's glare): drawn there it put a
+    // halo under the horizon, so the map is read at the horizon only.
+    fn ground(self, dir : Vec3f) : Vec3f {
+        let along : Vec3f = Vec3f { x: dir.x, y: SKY_GROUND_HORIZON, z: dir.z }.normalizedOrZero();
+        let horizon : Vec3f = self.base(along);
+        // Far ground is seen through all the air there is: mostly the horizon's own colour, dimmed, with a little of
+        // the earth's. Olive under a blue haze read as a second horizon.
+        let earth : Vec3f = horizon
+            .scaled(SKY_GROUND_HAZE)
+            .lerp(skyEarth().times(self.groundLit), SKY_GROUND_EARTH);
+        return horizon.lerp(earth, saturate(-dir.y * SKY_GROUND_FADE));
+    }
+}

@@ -1,0 +1,126 @@
+// pathlight_post_bloom — the order of the bloom's steps: which level is made from which, and where each is folded.
+//
+// The kernels (shrink, blur, fold) are in `pathlight_bloom`; this is how they chain. The half-size level is made from the
+// radiance picture by `bright`; the coarser levels by `coarse` (all on one thread) or by `coarseDeep` between two pool passes
+// (the quarter-size level through the pool, see `LumenPass`); each is folded into the next finer one, and the pass `Fold` puts
+// the last into the half-size level the picture reads.
+
+use crate::core::math::scalar::{max, min};
+use crate::render::image::post::pathlight_bloom::{pkBlurAcross, pkBlurDown, pkFoldRows, pkShrink};
+use crate::render::image::post::pathlight_post_buffers::PostPlanes;
+use crate::render::image::post::pathlight_post_consts::{
+    POST_BLOOM_CEILING, POST_BLOOM_W2, POST_BLOOM_W3, POST_BLOOM_W4
+};
+
+/** The bloom pyramid's steps. */
+pub class PostBloom {
+    /**
+     * The coarser bloom levels: small enough for one thread. The pass `Fold` must follow, once: it folds them into
+     * the half-size level the picture reads, and without it the bloom is that level alone.
+     */
+    pub static fn coarse(bw : i32, bh : i32, mut planes : PostPlanes) : void {
+        let hw : i32 = bw / 2;
+        let hh : i32 = bh / 2;
+        pkShrink(planes.lv1, hw, hh, mut planes.lv2);
+        pkShrink(planes.lv2, hw / 2, hh / 2, mut planes.lv3);
+        pkShrink(planes.lv3, hw / 4, hh / 4, mut planes.lv4);
+        pkBlurAcross(planes.lv2, mut planes.tmp, hw / 2, 0, hh / 2);
+        pkBlurDown(planes.tmp, mut planes.lv2, hw / 2, hh / 2, 0, hh / 2);
+        pkBlurAcross(planes.lv3, mut planes.tmp, hw / 4, 0, hh / 4);
+        pkBlurDown(planes.tmp, mut planes.lv3, hw / 4, hh / 4, 0, hh / 4);
+        pkBlurAcross(planes.lv4, mut planes.tmp, hw / 8, 0, hh / 8);
+        pkBlurDown(planes.tmp, mut planes.lv4, hw / 8, hh / 8, 0, hh / 8);
+        // The coarser levels are folded each into the next finer one, weights included, so that the picture reads one
+        // level for a pixel instead of four; the last fold, into the half-size level, is the pass `Fold`.
+        pkFoldRows(
+            mut planes.lv3,
+            hw / 4,
+            POST_BLOOM_W3,
+            planes.lv4,
+            hw / 8,
+            hh / 8,
+            POST_BLOOM_W4,
+            0,
+            hh / 4
+        );
+        pkFoldRows(
+            mut planes.lv2,
+            hw / 2,
+            POST_BLOOM_W2,
+            planes.lv3,
+            hw / 4,
+            hh / 4,
+            1.0,
+            0,
+            hh / 2
+        );
+    }
+
+    /**
+     * The part of `coarse` that stays on one thread when the quarter-size level goes through the pool: after the pass
+     * `ShrinkCoarse` it shrinks that level to the eighth and sixteenth sizes (from the quarter-size level not yet blurred,
+     * as `coarse` does), blurs those two and folds the sixteenth into the eighth. The passes `BlurAcrossCoarse`,
+     * `BlurDownCoarse` and `FoldCoarse` then finish the quarter-size level, and `Fold` the half-size one. The same operations
+     * in the same order per element as `coarse`, so the picture is the same.
+     */
+    pub static fn coarseDeep(bw : i32, bh : i32, mut planes : PostPlanes) : void {
+        let hw : i32 = bw / 2;
+        let hh : i32 = bh / 2;
+        pkShrink(planes.lv2, hw / 2, hh / 2, mut planes.lv3);
+        pkShrink(planes.lv3, hw / 4, hh / 4, mut planes.lv4);
+        pkBlurAcross(planes.lv3, mut planes.tmp, hw / 4, 0, hh / 4);
+        pkBlurDown(planes.tmp, mut planes.lv3, hw / 4, hh / 4, 0, hh / 4);
+        pkBlurAcross(planes.lv4, mut planes.tmp, hw / 8, 0, hh / 8);
+        pkBlurDown(planes.tmp, mut planes.lv4, hw / 8, hh / 8, 0, hh / 8);
+        pkFoldRows(
+            mut planes.lv3,
+            hw / 4,
+            POST_BLOOM_W3,
+            planes.lv4,
+            hw / 8,
+            hh / 8,
+            POST_BLOOM_W4,
+            0,
+            hh / 4
+        );
+    }
+
+    // Half-size copy of the light above white in the exposed picture: the bloom's source.
+    pub static fn bright(
+        hdr : f32[],
+        bw : i32,
+        exposure : f32,
+        mut planes : PostPlanes,
+        begin : i32,
+        end : i32
+    ) : void {
+        let hw : i32 = bw / 2;
+        var lv1 : f32[] = planes.lv1;
+        for (y of begin..end) {
+            for (x of 0..hw) {
+                var r : f32 = 0.0;
+                var g : f32 = 0.0;
+                var b : f32 = 0.0;
+                for (k of 0..4) {
+                    let at : i64 = (((y * 2 + k / 2) * bw + x * 2 + k % 2) * 3) as i64;
+                    // Exposed and held under the ceiling, as scalars (the same operations as a Vec3f would do).
+                    let cr : f32 = min(hdr[at] * exposure, POST_BLOOM_CEILING);
+                    let cg : f32 = min(hdr[at + 1] * exposure, POST_BLOOM_CEILING);
+                    let cb : f32 = min(hdr[at + 2] * exposure, POST_BLOOM_CEILING);
+                    let m : f32 = max(cr, max(cg, cb));
+                    var keep : f32 = 0.0;
+                    if (m > (1.0 as f32)) {
+                        keep = (m - (1.0 as f32)) / max(m, 0.0001);
+                    }
+                    r = r + cr * keep;
+                    g = g + cg * keep;
+                    b = b + cb * keep;
+                }
+                let o : i64 = ((y * hw + x) * 3) as i64;
+                lv1[o] = r * (0.25 as f32);
+                lv1[o + 1] = g * (0.25 as f32);
+                lv1[o + 2] = b * (0.25 as f32);
+            }
+        }
+    }
+}

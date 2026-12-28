@@ -104,7 +104,7 @@ surfaces, which is exactly an anti-aliased edge.
 ## 8. Source
 
 `games/blockland/src/app/mc_frame.axle` (`temporal`, `blendPixel`, `isEdge`, `history`, `reproject`, `mcfFold`,
-`mcfTameEdge`), `mc_session.axle` (`accumulate`), `src/render/pathlight/pathlight_settings.axle` (`LumenRng`).
+`mcfTameEdge`), `mc_session.axle` (`accumulate`), `src/render/image/settings/pathlight_settings.axle` (`LumenRng`).
 
 `reproject` and the spatial filter remain in the source for the still camera's first frames and for the `denoise`
 setting; neither runs in a default moving frame.

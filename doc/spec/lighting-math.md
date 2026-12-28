@@ -53,8 +53,8 @@ With `α = roughness²`, `h = normalize(l+v)`:
 - `fs = D V F`. **Reciprocity:** `fs(l,v) = fs(v,l)` (tested).
 - Diffuse: Lambert, or Burley/Disney retro-reflection (selectable), weighted by `(1−metallic)`.
 - **Energy compensation (multiple scattering):** directional albedo `E(μ,α) = ∫ fs (n·l) dl` (F = 1) is tabulated
-  by deterministic quadrature (not Monte Carlo noise), built at renderer construction by `LightDfgTable`
-  (`light_dfg.axle`, 24 × 24 entries of a 48-node rule by default; no asset file); Kulla–Conty factor
+  by deterministic quadrature (not Monte Carlo noise), built at renderer construction by `DfgQuad`
+  (calx's `DfgQuad`, 24 × 24 entries of a 48-node rule by default; no asset file); Kulla–Conty factor
   `1 + F0 (1/E(μ) − 1)` restores the lost energy. Tests: white furnace within 1e-3 for all `(μ,α)` on the grid.
 - **Sampling for the reference path tracer:** visible-normal sampling (Heitz 2018). **Consistency test:**
   `∫ pdf = 1` and the estimator of `E(μ,α)` matches the table within its confidence band, with a fixed seed.
@@ -78,7 +78,7 @@ With `α = roughness²`, `h = normalize(l+v)`:
 - **Analytic sky:** single scattering, Rayleigh `β_R(λ) ∝ λ⁻⁴` + Mie (Cornette–Shanks phase, `g≈0.76`) with exact
   optical depth via the **Chapman function** (no ray-march noise), the sun's colour from transmittance. Checks:
   zenith/horizon limits, sunset reddening monotone, energy of the horizon colour bounded.
-- **Voxel flood** attenuation law is *calibrated to the physical inverse-square* — see `voxel/light`; the
+- **Voxel flood** attenuation law is *calibrated to the physical inverse-square* — see `render/light/flood`; the
   calibration error is measured and reported, not asserted.
 - **Hemisphere AO / sky access:** cosine-weighted hemisphere sampling (Malley); estimator checked against the
   analytic occlusion of a known configuration (infinite wall at distance `a`, tilted plane).
@@ -98,7 +98,7 @@ With `α = roughness²`, `h = normalize(l+v)`:
   doc comment, e.g. `D_GGX: rel. error ≤ 4 ulp for α ≥ 0.045`; asserted over a deterministic Pcg32 sweep.
 - Division guards instead of traps; denominators have documented floors (`α ≥ 0.045`, `n·v ≥ 1e-4`).
 - Sums in tests use Kahan/Neumaier summation; quadrature uses Gauss–Legendre (nodes computed by Newton's method, not
-  tabulated: `light_quadrature.axle`; order stated) in θ and uniform trapezoid in φ (spectrally accurate for periodic
+  tabulated: calx's `GaussRule`; order stated) in θ and uniform trapezoid in φ (spectrally accurate for periodic
   integrands).
 - No libm in the shading path: `sin/cos/exp/log/pow` are the deterministic polynomial versions of the maths layer,
   with measured accuracy; `pow(x, 5)` is multiplications.
@@ -119,7 +119,7 @@ A scene unit is `LIGHT_SUN_LUX / π` ≈ 31 831 cd/m², so the multiplier on sce
 at EV100 ≈ 14.7 (`ev100ForSunlitWhite`).
 
 Auto-exposure is not a histogram. The reflected-light meter `LightUnits::ev100ForAverage` exposes an average radiance
-the way a meter would; the post (`src/render/pathlight/pathlight_post.axle`) takes the geometric mean of luminance
+the way a meter would; the post (`src/render/image/post/pathlight_post.axle`) takes the geometric mean of luminance
 (`POST_KEY` 0.17, follow 0.78, the floor 2·10⁻⁵) and moves the exposure toward it with `blend = saturate(9 · dt)`: linear
 in `dt`, not the exponential `1 − exp(−dt/τ)` of an earlier plan, and so not exactly frame-rate independent.
 

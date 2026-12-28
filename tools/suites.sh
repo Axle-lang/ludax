@@ -13,8 +13,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 missing=0
 for dir in "$root/tests/src" "$root/games"/*/tests/src; do
     [ -d "$dir" ] || continue
-    for name in $(grep -ho 'pub class [A-Za-z0-9]*Suite' "$dir"/*.axle | awk '{print $3}'); do
-        if ! grep -qE "${name}::run[(](mut )?c[)]" "$dir"/*.axle; then
+    for name in $(grep -rho --include='*.axle' 'pub class [A-Za-z0-9]*Suite' "$dir" | awk '{print $3}'); do
+        if ! grep -rqE --include='*.axle' "${name}::run[(](mut )?c[)]" "$dir"; then
             echo "suite never run: $name ($dir)" >&2
             missing=$((missing + 1))
         fi

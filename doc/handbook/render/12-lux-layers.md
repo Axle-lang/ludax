@@ -4,7 +4,7 @@
 
 ## 1. Contract
 
-`src/render/lux/graph` is the frame of the layered light. Each computation of light (sky tables, shadow pages, fog,
+`src/render/light/layers` is the frame of the layered light. Each computation of light (sky tables, shadow pages, fog,
 shading, grade) is a **layer**; the buffers between layers are **transient** (one frame) or **caches** (kept across
 frames). The library decides what runs, when a cache becomes visible, and how the screen layers group; the program
 runs the layers on its job pool.
@@ -124,7 +124,7 @@ Every frame:
 | `endFrame`, `swapIfDue` | `O(runs)`; a swap is two integer stores |
 | `LuxCache.carry` | `O(size)`, only for partial refreshes |
 
-The SIMD lanes (`src/render/lux/simd/lux_simd.axle`), measured on 2026-11-23, one thread, 921 600 pixels:
+The SIMD lanes (`src/core/simd/lanes.axle`), measured on 2026-11-23, one thread, 921 600 pixels:
 
 | Loop | Scalar | `f32x8` |
 |---|---|---|
@@ -154,13 +154,13 @@ The SIMD lanes (`src/render/lux/simd/lux_simd.axle`), measured on 2026-11-23, on
 
 ## 8. Source
 
-- `src/render/lux/graph/lux_key.axle`: `LuxKey`, `LUX_IN_*`.
-- `src/render/lux/graph/lux_view.axle`: `LuxView`, `sunStep`, `sunBlend`, `cameraCell`.
-- `src/render/lux/graph/lux_layer.axle`: `LuxDomain`, `LuxLayerDesc`, `luxLayer`.
-- `src/render/lux/graph/lux_graph.axle`: `LuxGraph`.
-- `src/render/lux/graph/lux_cache.axle`: `LuxCache`.
-- `src/render/lux/graph/lux_scheduler.axle`: `LuxScheduler`.
-- `src/render/lux/graph/lux_budget.axle`: `LuxBudget`, `LUX_FRAME_60`.
-- `src/render/lux/graph/lux_tiles.axle`: `LuxTiles`, `LuxTile`.
-- `src/render/lux/simd/lux_simd.axle`: `luxExpNeg8`, `luxExp2Neg8`, `luxClamp8`, `luxMix8`, `luxMin8`, `luxMax8`.
+- `src/render/light/layers/lux_key.axle`: `LuxKey`, `LUX_IN_*`.
+- `src/render/light/layers/lux_view.axle`: `LuxView`, `sunStep`, `sunBlend`, `cameraCell`.
+- `src/render/light/layers/lux_layer.axle`: `LuxDomain`, `LuxLayerDesc`, `luxLayer`.
+- `src/render/light/layers/lux_graph.axle`: `LuxGraph`.
+- `src/render/light/layers/lux_cache.axle`: `LuxCache`.
+- `src/render/light/layers/lux_scheduler.axle`: `LuxScheduler`.
+- `src/render/light/layers/lux_budget.axle`: `LuxBudget`, `LUX_FRAME_60`.
+- `src/render/light/layers/lux_tiles.axle`: `LuxTiles`, `LuxTile`.
+- `src/core/simd/lanes.axle`: `luxExpNeg8`, `luxExp2Neg8`; the other lane operations are calx's `LaneMath32`.
 - Tests: `tests/src/lux_graph.axle`, `tests/src/lux_schedule.axle`, `tests/src/lux_simd.axle`.

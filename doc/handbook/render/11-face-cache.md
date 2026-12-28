@@ -4,7 +4,7 @@
 
 ## 1. Contract
 
-`LumenFaceCache` and `LumenFaceBatch` (`src/render/pathlight/pathlight_facecache.axle`) keep the diffuse light of
+`LumenFaceCache` and `LumenFaceBatch` (`src/render/light/reuse/pathlight_facecache.axle`) keep the diffuse light of
 the faces of the world from one picture to the next.
 
 - **In**: for a face (a flat patch the caller names with an `i64` key) and an epoch, nine lights (a 3 by 3 lattice
@@ -183,6 +183,6 @@ a face once), a crowded cache, the turns of `faceStagger`, the blend between epo
 
 ## 9. Source
 
-`src/render/pathlight/pathlight_facecache.axle`; `games/blockland/src/app/mc_worker.axle` (`faceShare`,
+`src/render/light/reuse/pathlight_facecache.axle`; `games/blockland/src/app/mc_worker.axle` (`faceShare`,
 `pointLight`, `facePlace`, `cacheable`, `fogKeep`, `fogAdd`), `mc_frame.axle` (`trace`, `fill`, `publishFaces`),
 `mc_session.axle` (`pass`).

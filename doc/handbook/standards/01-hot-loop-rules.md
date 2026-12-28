@@ -10,7 +10,7 @@ ludax. Each was paid for: the last column is what breaking it cost, measured on 
 | # | Rule | What breaking it cost | Where it was found |
 |---|---|---|---|
 | R1 | **No integer division or remainder.** Wrap an index with a comparison, a mask, or a subtraction from an anchor. | 13 ns a ray at the horizon | `McView.slotOf` did four `%` a section |
-| R2 | **No exact trigonometry for a table lookup.** Use `atan2Quick` / `asinQuick`; better, compare a sine. | 18 ns a ray | the skyline took a square root, a division and an `atan2` |
+| R2 | **No exact trigonometry for a table lookup.** Use `FastMath32::atan2Coarse`; better, compare a sine. | 18 ns a ray | the skyline took a square root, a division and an `atan2` |
 | R3 | **No string in a loop.** Anything derived from a name is a table built once. | per hit on birch and spruce leaves | `McRenderTable.fixedColor` called `endsWith` three times |
 | R4 | **Bind fields to locals before the loop.** A store through an array may alias any field, so the compiler reloads every field it reads, each iteration. | 13 ms a frame in the display | `LumenPost.compose` |
 | R5 | **One lookup, not several, when the levels can be folded once.** | 2 bilinear reads a pixel | the bloom read four levels a pixel; three are folded into one a frame |
@@ -44,7 +44,7 @@ is fine: the compiler turns it into a multiplication.
 ### R2 and R8 — Trigonometry
 
 To find the row of a direction in a table you need the angle to a fraction of a cell, not to a rounding of `f32`.
-`atan2Quick` is a five-term polynomial within `1e-5` radian ([3.6](../render/06-sky.md) §4). Better still is not to
+`FastMath32::atan2Coarse` is a five-term polynomial within `1e-5` radian ([3.6](../render/06-sky.md) §4). Better still is not to
 need the angle: `dir.y` of a unit direction **is** `sin(elevation)`, and sine is monotonic on `[-90°, 90°]`, so two
 elevations compare as their sines do.
 
@@ -104,7 +104,7 @@ These are not rules for us but costs to know (`AXLE_COMPILER_FINDINGS.md`):
 
 | Date | Rule | Change | Gain |
 |---|---|---|---|
-| 2026-11-10 | R2 | `atan2Quick`, `asinQuick` in `core/math/trig` | 10 ns a sky lookup |
+| 2026-11-10 | R2 | a coarse arctangent and arcsine (now calx's `FastMath32::atan2Coarse`) | 10 ns a sky lookup |
 | 2026-11-10 | R9 | column skip (`MCT_ABOVE`), window ceiling | sky ray 350 to 95 ns |
 | 2026-11-10 | R1 | `slotOf` by anchor | horizon ray 143 to 120 ns |
 | 2026-11-10 | R3 | `fixed` colour table | part of the above |

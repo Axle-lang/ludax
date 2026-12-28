@@ -1,7 +1,7 @@
 # Problems glossary: core, world, runtime, openworld
 
 "I want X" -> the mathematical or algorithmic means the code uses, and what it costs. Zone: `src/core/**`,
-`src/world/**`, `src/runtime/**`, `src/openworld/**`. Every formula, constant and complexity below was read in the
+`src/world/**`, `src/runtime/**`, `src/sim/{vehicle,mission,environment}/**`. Every formula, constant and complexity below was read in the
 file cited; `UNVERIFIED` marks what could not be confirmed from code or docs. Costs marked "derived" are counted from
 the expression in the source, not measured. Nothing was built or run for this glossary.
 
@@ -55,27 +55,27 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Means:** Cody-Waite argument reduction by quarter turns, then the msun/fdlibm minimax kernels on [-pi/4, pi/4] (the code names "FreeBSD msun library (Sun's fdlibm)").
 - **Mathematics:** `n = round(x * 2/pi)` (`TRIG_INV_PIO2`); `r = ((x - n p1) - n p2) - n p3` with `pi/2 = p1 + p2 + p3` split so `n * p_i` is exact for `n < 2^20`; quadrant `n & 3` selects `sin`, `cos`, `-sin`, `-cos` of `r`. `sinKernel(r) = r + r z P(z)`, `z = r^2`, P a degree-5 polynomial in z; `cosKernel(r) = 1 - z/2 + z^2 Q(z)`, Q degree 5. Arguments beyond `1e6` are first wrapped by whole turns (accuracy then degrades with `|x|`).
 - **Instructions:** one multiply, one `round`, three fused-style multiply-subtracts, a 6-coefficient Horner polynomial (about 7 multiplies and 6 adds), a 4-way `match` on the quadrant. Only IEEE-754 add, multiply, divide are used, so results do not depend on libm. f32 `sin`/`cos` widen to f64, evaluate, round once.
-- **Cost:** O(1), no table, no memory. Header measurement (by `tests/src/math_trig.axle`): f64 within 1e-15 absolute (worst 4.5e-16) for |x| up to 1e3 in the sweep; f32 versions within 1.3e-7 absolute (`trig.axle:11-17`). No timing is stated for these exact versions; `atan2Quick` is said to be "about fifteen times cheaper" than the exact atan2 (`trig.axle:310`).
+- **Cost:** O(1), no table, no memory. Header measurement (before the code moved to calx): f64 within 1e-15 absolute (worst 4.5e-16) for |x| up to 1e3 in the sweep; f32 versions within 1.3e-7 absolute. No timing is stated for these exact versions; `FastMath32::atan2Coarse` is said to be "about fifteen times cheaper" than the exact atan2.
 - **Why this and not another:** the header says the C library's `sin`/`cos` "are allowed to differ between platforms and versions, which would make a replay or a lock-step simulation drift" (`trig.axle:3-6`). Deterministic-by-construction is the stated reason.
-- **Where:** `src/core/math/trig.axle:24-38`, `:57-132`, `:259-267`.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** `determinism` covers the policy in general (UNVERIFIED that it names these kernels); formulas MISSING.
 
 ### C-06. I want atan, atan2, acos, asin that never produce NaN and never trap
 - **Means:** msun atan argument reduction onto [0, 7/16] around atan(0.5), atan(1), atan(1.5), pi/2, then an odd+even polynomial split; `atan2` by dividing the smaller by the larger; `acos`/`asin` via `atan2` with `sqrt((1-x)(1+x))`.
 - **Mathematics:** breakpoints 0.4375, 0.6875, 1.1875, 2.4375. Reductions: `(2x-1)/(2+x)` (about atan 0.5), `(x-1)/(x+1)` (atan 1 = pi/4), `(x-1.5)/(1+1.5x)`, `-1/x` (pi/2). Result `hi - ((a (odd+even) - lo) - a)` with `hi`/`lo` the split angle constant. `atan2`: if `|x| >= |y|` use `atan(y/x)` and shift by `+-pi` when `x<0`; else `pi/2 - atan(x/y)` or `-pi/2 - atan(x/y)`. `acos(x) = atan2(sqrt((1-x)(1+x)), x)`; `asin(x) = atan2(x, sqrt((1-x)(1+x)))`. Edge answers: `atan2(0,0) = 0`; `acos` of `x >= 1` is 0; of `x <= -1` is pi; NaN input to `atan` is 0.
 - **Instructions:** one divide in the reduction, then a 6-term odd and a 5-term even Horner polynomial in `z = a^2`, `w = z^2`; branch on the interval. `sqrt` is the hardware instruction wrapped to return 0 for negative/NaN (`sqrt`, `sqrtD`).
-- **Cost:** O(1). Accuracy: within 1e-15 absolute in f64, f32 within 1.3e-7 (`trig.axle:11-17`).
-- **Why this and not another:** the quick version in C-07 exists because this one is too costly "for every pixel" (`trig.axle:296-297`).
-- **Where:** `src/core/math/trig.axle:40-54`, `:150-257`, `:274-292`.
+- **Cost:** O(1). Accuracy: within 1e-15 absolute in f64, f32 within 1.3e-7.
+- **Why this and not another:** the quick version in C-07 exists because this one is too costly "for every pixel".
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** MISSING.
 
 ### C-07. I want a cheap angle for a table lookup by direction (a sky map, a horizon), for every pixel
 - **Means:** Abramowitz and Stegun 4.4.47 five-term polynomial in f32 plus octant folding.
-- **Mathematics:** `atan(q) ~= q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)` for `0 <= q <= 1`, with `a1 = 0.9998660, a3 = -0.3302995, a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351`; error below `1.2e-5` rad (0.0006 degree). Folding: `q = min(|x|,|y|)/max(|x|,|y|)`; if `|y| > |x|` then `a = pi/2 - a`; if `x < 0` then `a = pi - a`; if `y < 0` then `a = -a`. `asinQuick(v) = atan2Quick(v, sqrt(1 - v^2))` with `v` clamped to [-1,1].
+- **Mathematics:** `atan(q) ~= q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)` for `0 <= q <= 1`, with `a1 = 0.9998660, a3 = -0.3302995, a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351`; error below `1.2e-5` rad (0.0006 degree). Folding: `q = min(|x|,|y|)/max(|x|,|y|)`; if `|y| > |x|` then `a = pi/2 - a`; if `x < 0` then `a = pi - a`; if `y < 0` then `a = -a`. `asinQuick(v) = FastMath32::atan2Coarse(v, sqrt(1 - v^2))` with `v` clamped to [-1,1].
 - **Instructions:** one f32 division (`q = lo/hi`), about six multiplies (`q*q`, four in the Horner chain, one outer `q`), 4 adds, three conditional folds; origin returns 0 before the divide.
-- **Cost:** O(1); "about fifteen times cheaper than the exact one" (`trig.axle:310`); `sky` section 4 tabulates "f32, one division, five multiplications" against f64 minimax. No memory.
-- **Why this and not another:** not for "anything that integrates" (`trig.axle:311`). `hot-loop` R2/R8 add that the best option is not to need the angle at all: `dir.y` of a unit direction is `sin(elevation)` and sine is monotonic on [-90, 90] degrees.
-- **Where:** `src/core/math/trig.axle:294-361`.
+- **Cost:** O(1); "about fifteen times cheaper than the exact one"; `sky` section 4 tabulates "f32, one division, five multiplications" against f64 minimax. No memory.
+- **Why this and not another:** not for "anything that integrates". `hot-loop` R2/R8 add that the best option is not to need the angle at all: `dir.y` of a unit direction is `sin(elevation)` and sine is monotonic on [-90, 90] degrees.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** `sky` section 4 (`doc/handbook/render/06-sky.md:106-125`) and `hot-loop` R2/R8.
 
 ### C-08. I want a square root and a tangent that cannot return NaN or infinity
@@ -84,7 +84,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one compare plus the hardware `sqrtss/sqrtsd` (IEEE-fixed, so deterministic); `tan` is two kernel calls plus one divide.
 - **Cost:** O(1); `tan` costs about two `sin`/`cos` evaluations (derived).
 - **Why this and not another:** the header notes that pi/2 in floating point is not exactly pi/2, so the pole "rarely happens".
-- **Where:** `src/core/math/trig.axle:41-54`, `:138-148`.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** MISSING.
 
 ---
@@ -324,7 +324,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** FNV: 1 xor + 1 multiply per byte (serial dependency); mix: 3 xor-shifts, 2 multiplies, 1 add; all `i64` wrapping arithmetic.
 - **Cost:** FNV O(bytes); mix O(1), about 6 ops. No memory. No measured figure.
 - **Why this and not another:** "fixed by their definition" so a content hash on disk and a simulation both need them; used by `Map` for integer keys.
-- **Where:** `src/core/id/hash.axle:10-56`.
+- **Where:** `src/core/hash/hash.axle:10-56`.
 - **Docs:** MISSING.
 
 ### C-33. I want a generational handle so a stale reference can be detected
@@ -382,7 +382,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** `find`: one `std` hash lookup for the id then a `Map.find`; `put` interns first.
 - **Cost:** O(1) expected per op; a removed key's text stays in the interner ("a few bytes"), so memory is monotone in distinct keys ever put.
 - **Why this and not another:** `Map` cannot hold strings.
-- **Where:** `src/core/collections/string_map.axle:13-105`.
+- **Where:** `src/core/id/string_map.axle:13-105`.
 - **Docs:** MISSING.
 
 ### C-39. I want a stack-friendly handle-addressed pool where stale handles are caught
@@ -391,7 +391,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** insert: allocator create + store (+ one doubling when the slot index equals capacity); get: an `isAlive` check then an array read.
 - **Cost:** O(1) amortised; a removed value's bytes stay until the slot is reused (so an owning `T` keeps its memory until then).
 - **Why this and not another:** a `Vec` would shift indices; a generation makes a dangling id detectable instead of silently reading the new tenant.
-- **Where:** `src/core/collections/slab.axle:21-124`.
+- **Where:** `src/core/id/slab.axle:21-124`.
 - **Docs:** MISSING.
 
 ### C-40. I want to iterate every item with a component quickly, and look one up by entity index in O(1)
@@ -436,7 +436,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** `get`: three integer divisions by a runtime value (`64 / bits`, `i / per`, `i % per`; `REVIEW_CORE:191`), shift, mask; `set`: the same plus a read-modify-write of the word (`& ~(mask << shift) | v << shift`). C-45 removes the divisions.
 - **Cost:** O(1) per cell; memory `ceil(cells / per) * 8` bytes. Measured (`REVIEW_CORE`): "PackedCells.get/set with a constant width 2490 / 1035 Mcells/s ... LLVM folds the division when the width is a constant" (`doc/handbook/history/core-review.md:304`).
 - **Why this and not another:** one definition of the layout "so they cannot disagree about where entry `i` lives" (header).
-- **Where:** `src/core/collections/packed_cells.axle:45-92`.
+- **Where:** `src/core/collections/packed/packed_cells.axle:45-92`.
 - **Docs:** MISSING as a chapter; measurements only in `REVIEW_CORE` and `CORE_EXTRACTION`.
 
 ### C-45. I want to find the word and bit of a packed cell without an integer divide
@@ -445,7 +445,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one 64-bit multiply, one shift, one multiply-subtract; branch on `i < limit`.
 - **Cost:** O(1). Measured (`REVIEW_CORE`): `PalettedPool.get` 5-bit palette 1020 -> 1390 Mcells/s with `PackedLayout` ("multiply instead of divide, exact below 2^26 cells, divide above") (`doc/handbook/history/core-review.md:300`).
 - **Why this and not another:** `hot-loop` R1: an integer divide is "20 to 40 cycles, more than a ray step"; "a division by a constant is fine: the compiler turns it into a multiplication" - here the width is a runtime value so the constant is built once.
-- **Where:** `src/core/collections/packed_cells.axle:30-42`, `:66-75`, `:94-115`.
+- **Where:** `src/core/collections/packed/packed_cells.axle:30-42`, `:66-75`, `:94-115`.
 - **Docs:** `hot-loop` R1 explains the rule; the magic-number construction is MISSING.
 
 ### C-46. I want to pack and unpack a whole run of cells without any per-cell division
@@ -454,7 +454,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one shift per entry, one store per word; no divide.
 - **Cost:** O(cells). Measured (`REVIEW_CORE`): `PalettedPool.pack` 1380 -> 1790 Mcells/s with `packValues` (`doc/handbook/history/core-review.md:302`); `expand` 2020 vs 1800 Mcells/s (slower, "not understood", `:303`).
 - **Why this and not another:** the same bytes `set` would write, without `set`'s division (header).
-- **Where:** `src/core/collections/packed_cells.axle:117-199`.
+- **Where:** `src/core/collections/packed/packed_cells.axle:117-199`.
 - **Docs:** `REVIEW_CORE` only.
 
 ### C-47. I want many small paletted containers (voxel sections) without an object each
@@ -463,7 +463,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** `get`: form branch, `PackedCells.getIn` (multiply instead of divide), a palette read; `set` on a paletted container: tries the last `(container, value)` hit before a linear `indexOf` over up to 256 entries; a full palette triggers `grow`.
 - **Cost:** `get` O(1); `set` O(palette) worst, O(1) on a run; `grow` O(cells) with an 8 KB `u16[cells]` allocation per call (`REVIEW_CORE:236` and `:310`, still true at `paletted_pool.axle:390-428`); `bytesUsed`/`bytesReserved` report live and allocated bytes. Measured (`REVIEW_CORE`): `set` incl. growth 112 -> 143-160 Mcells/s (`:301`).
 - **Why this and not another:** "an object with its own palette array and data array costs a few hundred bytes for a section that is nothing but air" (header).
-- **Where:** `src/core/collections/paletted_pool.axle:1-134`, `:168-181`, `:327-373`, `:651-663`.
+- **Where:** `src/core/collections/packed/paletted_pool.axle:1-134`, `:168-181`, `:327-373`, `:651-663`.
 - **Docs:** `REVIEW_CORE` / `CORE_EXTRACTION` (move log) only.
 
 ### C-48. I want to convert a flat array of states to the smallest container form, and back
@@ -472,7 +472,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** `expandAt` hoists `per` and the mask, peels `bits` from each word and maps through the palette; `pack` resets only the touched entries of the shared scratch map afterwards.
 - **Cost:** O(cells) each; `PalettedScratch` memory: `4 x idRange + (2 + 8 + 2) x cells` bytes (derived: `i32 map`, `u16 list`, `u64 longs`, `u16 flat`).
 - **Why this and not another:** "one per thread" scratch avoids allocation per call.
-- **Where:** `src/core/collections/paletted_pool.axle:44-76`, `:430-511`, `:516-648`.
+- **Where:** `src/core/collections/packed/paletted_pool.axle:44-76`, `:430-511`, `:516-648`.
 - **Docs:** `REVIEW_CORE` only.
 
 ### C-49. I want a bump allocator for per-frame scratch
@@ -494,7 +494,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one 64-bit multiply-add per draw, two shifts, one xor, one rotate; no memory but 16 bytes of state.
 - **Cost:** O(1) per draw. No timing figure.
 - **Why this and not another:** a 128-bit Pcg64 is "not offered: Axle has no 128-bit integer". No global generator and no clock seeding: "where a seed comes from is a decision of the caller".
-- **Where:** `src/core/rng/pcg32.axle:25-57`.
+- **Where:** calx's `Pcg32`.
 - **Docs:** `determinism` section 2.1 (general policy; UNVERIFIED that it explains Pcg32 itself).
 
 ### C-51. I want unbiased random integers in a range and a fair shuffle
@@ -503,7 +503,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one `u32` modulo for the threshold and one for the result (two integer divisions per call: this is not a hot-loop primitive); shuffle: `n-1` draws.
 - **Cost:** `nextBelow` expected under 2 draws; shuffle O(n); `permutation` allocates `n` `i32`.
 - **Why this and not another:** "without modulo bias" (doc comment).
-- **Where:** `src/core/rng/pcg32.axle:77-125`.
+- **Where:** calx's `Pcg32`.
 - **Docs:** MISSING.
 
 ### C-52. I want uniform floats in [0,1) that never reach 1.0
@@ -511,8 +511,8 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Mathematics:** `nextF32 = (u32 >>> 8) * 2^-24` (every value exactly representable); `nextF64 = ((u64) >>> 11) * 2^-53`; `rangeF32(lo,hi) = lo + (hi - lo) f`.
 - **Instructions:** a shift, an integer-to-float convert, one multiply. `nextF64` consumes two 32-bit draws.
 - **Cost:** O(1).
-- **Why this and not another:** "1.0 never occurs" is stated in the doc comment (`pcg32.axle:60`).
-- **Where:** `src/core/rng/pcg32.axle:16-21`, `:63-70`, `:100-103`.
+- **Why this and not another:** "1.0 never occurs" is stated in the doc comment (calx's `Pcg32`).
+- **Where:** calx's `Pcg32`.
 - **Docs:** MISSING.
 
 ### C-53. I want deterministic "random" per lattice point, cell or pixel with no stored state
@@ -521,16 +521,16 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** three multiplies and xors, then the 6-op mix; no table.
 - **Cost:** O(1), no memory.
 - **Why this and not another:** order-independence: "the order cells are visited in changes nothing, and a world needs no storage beyond its seed" (`partition.axle:11-13`).
-- **Where:** `src/core/field/lux_noise.axle:26-31`, `src/openworld/partition.axle:202-203`.
+- **Where:** calx's `LatticeNoise32`, `src/world/streaming/partition.axle:202-203`.
 - **Docs:** `determinism` (policy) and `view-layers` for the noise corner (UNVERIFIED that it names the constants).
 
 ### C-54. I want smooth 2D noise with its exact derivative
-- **Means:** value noise on a unit lattice with a cubic fade and an analytic gradient (`luxNoise2`).
+- **Means:** value noise on a unit lattice with a cubic fade and an analytic gradient (`LatticeNoise32::value2Grad`).
 - **Mathematics:** corners `a,b,c,d` hashed at (ix,iy), (ix+1,iy), (ix,iy+1), (ix+1,iy+1) in [0,1); `s(t) = t^2 (3 - 2t)`, `s'(t) = 6 t (1 - t)`; `top = a + (b-a) s(fx)`, `bottom = c + (d-c) s(fx)`, `n = top + (bottom - top) s(fy)`; `dn/dx = s'(fx) ((b-a) + ((d-c) - (b-a)) s(fy))`, `dn/dy = s'(fy)(bottom - top)`. The slope is at most `1.5` per lattice cell (`|s'| <= 1.5`, corners in [0,1)), exported as `LUX_NOISE_SLOPE`, the Lipschitz bound a domain warp needs.
 - **Instructions:** 4 hashes, 2 `floor`s (integer truncation with a fix-up for negatives), about 20 multiplies; the value and two derivatives are written into a caller `f32[]` ("a struct built per call is not kept in registers", F14).
 - **Cost:** O(1) per sample; "a gradient costs a few multiplies more than the value, not two more evaluations" (header). Measured: a field node "a noise octave 4 hashes" (`view-layers` section 5).
 - **Why this and not another:** exact gradients let a normal or a bend be taken from a composition without finite differences.
-- **Where:** `src/core/field/lux_noise.axle:1-66`.
+- **Where:** calx's `LatticeNoise32`.
 - **Docs:** `view-layers` sections 3.2-3.3 and 5 (`doc/handbook/render/15-view-layers.md`).
 
 ### C-55. I want to describe a wobbling quantity (a swirl, heat haze, wind) as data and evaluate it with its gradient at every hit
@@ -539,7 +539,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** nodes in ascending order, a `match` over the op code per node into free functions; registers `LUX_FIELD_SLOT = 8` floats per node in one `f32[]` per worker; `evaluate` binds the tape arrays to locals once ("a store through `r` could change them for all the compiler knows"); `prepare` packs flat arrays when nodes were added and computes scroll offsets once per frame.
 - **Cost:** O(nodes) per hit plus 4 hashes per octave; memory 8 floats per node per worker (32 B) plus 4 constants per node on the tape; "the portal ... 112 ns a hit, one thread; 14 nodes, 448 bytes a worker" (`view-layers` section 5).
 - **Why this and not another:** a DAG "by construction" (a node can only name earlier nodes) needs no compiler or cycle check; a trait per node would add dispatch. Domain warping is credited to Quilez in the op comment.
-- **Where:** `src/core/field/lux_field.axle:1-35`, `:111-470`, `:496-623`.
+- **Where:** `src/core/field/field.axle:1-35`, `:111-470`, `:496-623`.
 - **Docs:** `view-layers` (`doc/handbook/render/15-view-layers.md`).
 
 ### C-56. I want a field that does not alias when a pixel covers many noise cells
@@ -548,7 +548,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one `smoothstep` per octave; an octave with `keep == 0` skips its noise evaluation entirely.
 - **Cost:** O(octaves kept); fine octaves are free.
 - **Why this and not another:** "as the water taught" (header; ocean cascades use the same fade). The `Mul` bound assumes both operands in [0,1].
-- **Where:** `src/core/field/lux_field.axle:12-21`, `:198-208`, `:227-258`, `:550-604`.
+- **Where:** `src/core/field/field.axle:12-21`, `:198-208`, `:227-258`, `:550-604`.
 - **Docs:** `view-layers` section 3.3 (the footprint is stated safe there, line 56 of that file, by `|p'(x)-p'(y)| <= (1+sL)|x-y|`).
 
 ### C-57. I want a scrolling field that does not drift after hours of play
@@ -557,7 +557,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** per frame per scroll node: 2 f64 multiplies and wraps; per point: one add.
 - **Cost:** O(scroll nodes) per frame; a jump every `4096 / speed` seconds (over two hours at 0.5 units a second).
 - **Why this and not another:** the f32-clock alternative is the failure mode quoted above.
-- **Where:** `src/core/field/lux_field.axle:22-23`, `:34-36`, `:318-330`, `:486-494`.
+- **Where:** `src/core/field/field.axle:22-23`, `:34-36`, `:318-330`, `:486-494`.
 - **Docs:** `view-layers` section 3.4.
 
 ---
@@ -579,7 +579,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one integer divide per call (not per item); `forCount` calls `pool.run`.
 - **Cost:** O(1) to choose; a worker count of 0 or less means `cpuCount() - 1`.
 - **Why this and not another:** four chunks a worker gives load balancing without many atomics (UNVERIFIED reasoning; the code states the constant only).
-- **Where:** `src/runtime/fan_out.axle:14-51`; `src/core/jobs/pool.axle:109-112`.
+- **Where:** `src/core/jobs/fan_out.axle:14-51`; `src/core/jobs/pool.axle:109-112`.
 - **Docs:** `job-pool` section 6 (kernel rules).
 
 ### C-60. I want a fixed simulation step with smooth rendering at any frame rate
@@ -637,7 +637,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** see C-34.
 - **Cost:** O(1) per op.
 - **Why this and not another:** "this file owns existence and nothing else, so a store can ask 'is this still alive' without knowing about transforms or names" (header).
-- **Where:** `src/world/world.axle:13-50`.
+- **Where:** `src/world/ecs/world.axle:13-50`.
 - **Docs:** MISSING.
 
 ### C-66. I want to store a component per entity densely and skip dead entities safely
@@ -646,7 +646,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** `has`: alive check + one sparse lookup; `get` skips the check (join callers already did it).
 - **Cost:** O(1) per op; `sweep` O(n); memory two sparse sets: about `4 x (maxIndex+1) x 2 + (4+4+sizeof(T)+4) x n` bytes (derived).
 - **Why this and not another:** a destroyed entity's component stays until `sweep`, but `has`/`getOr` already refuse it (header).
-- **Where:** `src/world/store.axle:14-109`.
+- **Where:** `src/world/ecs/store.axle:14-109`.
 - **Docs:** MISSING (`doc/spec/rendering.md` mentions it; UNVERIFIED depth).
 
 ### C-67. I want every entity that has components A and B (and C)
@@ -655,7 +655,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** a cursor `at` over `0..len`, `a.has(world,e) && b.has(world,e)`; the join holds only a position so stores can be mutated through `setValueAt`/`set` while joining; add/remove/sweep during a join is unsupported.
 - **Cost:** O(min(|A|,|B|)) per full pass, O(1) per `has`; no allocation.
 - **Why this and not another:** "the cost follows the rarest kind and the order is the smallest store's dense order, the same on every run".
-- **Where:** `src/world/query.axle:20-95`.
+- **Where:** `src/world/ecs/query.axle:20-95`.
 - **Docs:** MISSING.
 
 ### C-68. I want a parent/child tree with O(1) attach and detach
@@ -664,7 +664,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** detach: 4 link updates; attach: cycle walk then detach + tail link.
 - **Cost:** attach O(depth) (the ancestor walk), detach O(1); memory 24 bytes per slot (six `i32`, derived).
 - **Why this and not another:** linked sibling lists give O(1) change with no allocation and a deterministic walk order.
-- **Where:** `src/world/hierarchy.axle:14-124`.
+- **Where:** `src/world/scene/hierarchy.axle:14-124`.
 - **Docs:** MISSING.
 
 ### C-69. I want world transforms of a scene tree that are recomputed only where something changed
@@ -673,7 +673,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** `update` first clears the `moved` flags of every slot, then visits every root's subtree: the traversal is O(slots) per pending update even if one entity changed (derived from `scene.axle:304-325`), but only dirty entities and their descendants pay the transform multiply.
 - **Cost:** O(slots) traversal + O(changed subtree) multiplies; memory per slot: two `DTransform` (2 x 80 B = 160 B) + flags + name index (derived). `worldTransform(id)` calls `update` first.
 - **Why this and not another:** header: "recomputed lazily and only below what changed". The `Vec`-backed arrays are indexed by slot number.
-- **Where:** `src/world/scene.axle:25-326` (`refresh` `:287-301`, `update` `:304-325`).
+- **Where:** `src/world/scene/scene.axle:25-326` (`refresh` `:287-301`, `update` `:304-325`).
 - **Docs:** MISSING.
 
 ### C-70. I want to reparent an entity and keep it where it is in the world
@@ -682,7 +682,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** two `worldTransform` calls (each runs `update` if pending), one inverse and one multiply.
 - **Cost:** O(slots) for the implicit `update` if anything is pending, plus O(1).
 - **Why this and not another:** `attach` (keep local) vs `attachKeepWorld` (keep world) are both provided.
-- **Where:** `src/world/scene.axle:197-233`.
+- **Where:** `src/world/scene/scene.axle:197-233`.
 - **Docs:** MISSING.
 
 ### C-71. I want to destroy an entity and everything below it
@@ -691,7 +691,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** `pushChildren` per popped slot; `world.destroy`.
 - **Cost:** O(subtree size); returns the number destroyed.
 - **Why this and not another:** a stack avoids recursion depth limits (UNVERIFIED stated reason).
-- **Where:** `src/world/scene.axle:117-149`.
+- **Where:** `src/world/scene/scene.axle:117-149`.
 - **Docs:** MISSING.
 
 ### C-72. I want to dump a scene as stable text for diffs, and save/load it as JSON
@@ -700,7 +700,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** explicit stacks, children pushed in reverse so they pop in attach order (`childrenReversed` allocates a `Vec<i64>` per node).
 - **Cost:** O(entities) in work, but the text is built with `out = out + line` (`inspect.axle:35,55`), which is O(n^2) in total length if Axle string concatenation copies (UNVERIFIED).
 - **Why this and not another:** "two equal scenes give equal text and a diff of two dumps says what moved".
-- **Where:** `src/world/inspect.axle:17-115`, `src/world/scene_json.axle:1-313`.
+- **Where:** `src/world/scene/inspect.axle:17-115`, `src/world/scene/scene_json.axle:1-313`.
 - **Docs:** MISSING.
 
 ### C-73. I want a broad-phase "what is near this box"
@@ -709,7 +709,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** insert: for each touched cell one `Map.getOr`, two `Vec.push`, one `Map.put`; query: for each cell a chain walk with `seen.put`. Rebuilt each frame (`clear` then `insert`) rather than updated.
 - **Cost:** insert O(cells touched) up to `12^3 = 1728` per box (derived); query O(cells covered + entries met) plus O(big boxes); `seen.clear()` costs O(used + table) so it is paid per query (see Doubts). Memory per entry 12 B (`bits` i64 + `chain` i32) plus the head map (21 B per distinct cell).
 - **Why this and not another:** "for things that move every frame that is cheaper than moving entries" (header).
-- **Where:** `src/world/spatial.axle:42-206`.
+- **Where:** `src/world/spatial/spatial_grid.axle:42-206`.
 - **Docs:** MISSING.
 
 ### C-74. I want rays and shadows against small shapes inside one cell (a flower, a lever, a torch)
@@ -718,7 +718,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** three reciprocals once per call (or 0 for a parallel axis, selected without a branch via `?:`); per box 3 axis intervals; keep the smallest `t`.
 - **Cost:** `intersect` O(boxes of that block); `seal` O(blocks x boxes) once; memory 24 bytes per box (`6 f32`) plus 4 arrays of `blocks` entries.
 - **Why this and not another:** exactness: "a flower hides what it covers and nothing else, and its shadow is its own outline" (header).
-- **Where:** `src/world/shape/shape_bank.axle:1-244`.
+- **Where:** `src/world/cells/grid/shape_bank.axle:1-244`.
 - **Docs:** `shapes` (`doc/handbook/render/18-shapes.md`).
 
 ---
@@ -794,7 +794,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** line cutting by `TextScan.lineAt(text, n)` per line, which rescans from the start each time.
 - **Cost:** O(lines x bytes) for `read` (quadratic in the file size, derived from `settings_text.axle:56` calling `lineAt` for each index; `lineAt` scans from byte 0, `text.axle:139-153`); fine for a settings file, poor for a large one. The mission text parser has the same shape (`mission_text.axle:378-380`).
 - **Why this and not another:** "one typo does not throw away the rest of a player's file".
-- **Where:** `src/runtime/settings_text.axle:48-262`, `src/runtime/text.axle:139-158`.
+- **Where:** `src/runtime/settings_text.axle:48-262`, `src/core/text/text_scan.axle:139-158`.
 - **Docs:** MISSING.
 
 ### C-83. I want to parse numbers from text identically on every machine
@@ -803,7 +803,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one multiply-add per digit; one `pow10` (about log2(n) multiplies); one divide or multiply.
 - **Cost:** O(digits).
 - **Why this and not another:** "the same text always means the same number on every machine" (header). Not exact for more than 15 digits (the mantissa accumulates in f64).
-- **Where:** `src/runtime/text.axle:218-399`.
+- **Where:** `src/core/text/text_scan.axle:218-399`.
 - **Docs:** MISSING.
 
 ---
@@ -816,7 +816,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one divide per axis (by a runtime size), a compare/fix-up; one sqrt for distance.
 - **Cost:** O(1).
 - **Why this and not another:** the distance to the nearest edge (not the centre) is what the streamer's radius means.
-- **Where:** `src/openworld/partition.axle:54-92`.
+- **Where:** `src/world/streaming/partition.axle:54-92`.
 - **Docs:** MISSING.
 
 ### C-85. I want a world that needs no storage beyond its seed, with the same content whichever way the player arrives
@@ -825,7 +825,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** per entry: 1 bounded draw, 3 float draws (6 `u32` draws), a linear walk over templates, one `GroundHeight` call (a trait call).
 - **Cost:** O(perCell x templates) per new cell; per-cell lists are intrusive linked entries (`heads`, `tails`, `counts` maps + `nextEntry`).
 - **Why this and not another:** "the order cells are visited in changes nothing" (header). Authoring must happen before a cell's first use.
-- **Where:** `src/openworld/partition.axle:95-216`.
+- **Where:** `src/world/streaming/partition.axle:95-216`.
 - **Docs:** MISSING.
 
 ### C-86. I want only the cells near the player to exist as entities, without flicker
@@ -834,7 +834,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** release pass over the active map; activate pass over the window; each spawn creates `scene.add("")` + `setLocal`; despawn scans all members to find the cell's entities.
 - **Cost:** per update O(window cells + candidate sort k^2 + active); `despawnCell` is O(members) per released cell, plus a `sweep` O(members) (derived from `streamer.axle:252-264`); with a 256 m cell (the field default of `WorldPartition`, `partition.axle:96`) and the default 600 m load radius the window is 49 cells (derived: `reach = 600/256 + 1 = 3`, `7 x 7`).
 - **Why this and not another:** hysteresis stops "a player pacing back and forth across the edge" from making a cell flicker; budgets spread "a long jump" over frames (header).
-- **Where:** `src/openworld/streamer.axle:64-386`.
+- **Where:** `src/world/streaming/cell_streamer.axle:64-386`.
 - **Docs:** MISSING.
 
 ### C-87. I want a time of day that gives sun direction and a cheap light tint
@@ -842,8 +842,8 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Mathematics:** `angle = (t - 0.25) 2 pi`; `sun = normalize(cos angle, sin angle, tilt)`; `daylight = smoothstep(-0.12, 0.3, sun.y)`; `warm = smoothstep(0, 0.45, sun.y)`; `green = lerp(0.45, 0.97, warm)`, `blue = lerp(0.2, 0.9, warm)`; sun light `(daylight, green daylight, blue daylight)`; moon `= -sun`; `isDay = sun.y > 0`. Time of day: 0 midnight, 0.25 sunrise, 0.5 noon, 0.75 sunset ("the lighting library's" convention).
 - **Instructions:** one deterministic `sin`, one `cos`, one normalise, 2 smoothsteps.
 - **Cost:** O(1); clock advance subtracts whole days in a loop (O(days spanned) per call).
-- **Why this and not another:** the tint is "only for things that do not want the full model" (the `LightSky::atDayTime` atmosphere exists in `src/render/light/light_sky.axle`).
-- **Where:** `src/openworld/sky_clock.axle:59-150`.
+- **Why this and not another:** the tint is "only for things that do not want the full model" (the `LightSky::atDayTime` atmosphere exists in `src/render/light/sky/light_sky.axle`).
+- **Where:** `src/sim/environment/sky_clock.axle:59-150`.
 - **Docs:** `sky` covers the full atmosphere; this cheap tint is MISSING.
 
 ### C-88. I want weather that changes on its own, deterministically, and can be saved by seed and time
@@ -852,7 +852,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** O(1) draws per change; outputs are 5 `f64` lerps.
 - **Cost:** O(changes crossed) per `advance`.
 - **Why this and not another:** "a save needs only the seed and the elapsed time" (header).
-- **Where:** `src/openworld/weather.axle:40-354`.
+- **Where:** `src/sim/environment/weather.axle:40-354`.
 - **Docs:** MISSING.
 
 ### C-89. I want an arcade car that is a pure function of (parameters, state, input, ground)
@@ -869,7 +869,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** per substep: 12 `GroundHeight` calls (8 in `loads` including the look-ahead at `p + v h`, 4 in `lowestBody`), 4 sin and 4 cos (derived), ~12 small structs passed by value; default `substeps = 2`.
 - **Cost:** O(substeps) per step with a trait call to the ground per wheel; memory O(1), the state is a plain `VehicleState`.
 - **Why this and not another:** "an arcade model on purpose: believable numbers, a handful of knobs, no tyre lookup tables" (`vehicle_params.axle:11-12`); it uses `sinD`/`cosD`/`sqrtD` so "the answer is the same on every machine" (`vehicle_model.axle:5-6`).
-- **Where:** `src/openworld/vehicle_model.axle:275-320`, `:323-657`; `src/openworld/vehicle_params.axle:202-247`.
+- **Where:** `src/sim/vehicle/vehicle_model.axle:275-320`, `:323-657`; `src/sim/vehicle/vehicle_params.axle:202-247`.
 - **Docs:** MISSING.
 
 ### C-90. I want a ground the world and vehicles can stand on, supplied by the game
@@ -878,7 +878,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** 2 deterministic `sinD`.
 - **Cost:** O(1).
 - **Why this and not another:** the open world "does not own a terrain" (header).
-- **Where:** `src/openworld/terrain.axle:12-57`.
+- **Where:** `src/world/spatial/ground.axle:12-57`.
 - **Docs:** MISSING.
 
 ### C-91. I want multi-stage missions authored as data, checked for mistakes, and played as a state machine
@@ -887,7 +887,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** each event is offered to every active mission's open-stage objectives (`handle`); name lookup `missionOfWord` is a linear scan.
 - **Cost:** `update` O(events x active objectives + missions) plus `refresh` passes O(missions^2) in the worst case (derived); `validate` O(missions x (missions + edges) x missions) due to the linear `missionOfWord` inside `reaches` (derived).
 - **Why this and not another:** events and a fixed order make "a run ... a function of the definitions, the events and the time steps alone".
-- **Where:** `src/openworld/mission_book.axle:554-649`, `src/openworld/mission_board.axle:238-507`, `src/openworld/mission_text.axle:376-409`, `src/openworld/mission_check.axle:1-50`.
+- **Where:** `src/sim/mission/mission_book.axle:554-649`, `src/sim/mission/mission_board.axle:238-507`, `src/sim/mission/mission_text.axle:376-409`, `src/sim/mission/mission_check.axle:1-50`.
 - **Docs:** MISSING.
 
 ### C-92. I want mission progress saved to bytes, refused when the definitions changed, and never half-applied
@@ -896,7 +896,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** big-endian 32-bit words; a 64-bit value is two words.
 - **Cost:** O(missions + objectives + flags) both ways.
 - **Why this and not another:** all-or-nothing load: "a save from other definitions is refused, not misapplied".
-- **Where:** `src/openworld/mission_book.axle:651-693`, `src/openworld/mission_save.axle:85-325`, `src/openworld/mission_raw.axle`.
+- **Where:** `src/sim/mission/mission_book.axle:651-693`, `src/sim/mission/mission_save.axle:85-325`, `src/sim/mission/mission_raw.axle`.
 - **Docs:** MISSING.
 
 ---
@@ -921,7 +921,7 @@ Nothing of this zone is covered by a dedicated handbook chapter except the job p
 
 | Mechanism | File | What is not written down |
 |---|---|---|
-| Exact trigonometry | `src/core/math/trig.axle` | the Cody-Waite split, the kernel polynomials and the atan breakpoints exist only in code comments; only the accuracy figures are in the header; `doc/handbook` has no chapter on determinism of `sin`/`cos` beyond policy |
+| Exact trigonometry | calx's `F32`, `PureTrig32`, `FastMath32` | the Cody-Waite split, the kernel polynomials and the atan breakpoints exist only in code comments; only the accuracy figures are in the header; `doc/handbook` has no chapter on determinism of `sin`/`cos` beyond policy |
 | Scalar helpers and f64 twins | `scalar.axle`, `tools/gen_math_f64.sh` | what is generated and what is hand-written (`trig`, `scalar`, `convert`, `frustum` are not generated); the `wrapAngle` closed form; the `approxEq` rule |
 | Vector, quaternion, matrix conventions | `vec3.axle`, `quat.axle`, `mat3.axle`, `mat4.axle` | the conventions are in file headers only; the slerp threshold `0.9995`, antiparallel threshold `-0.999999`, `fromMat3` branch rule, matrix inverse by 2x2 minors, the perspective/ortho/reversed-depth matrices (no derivation anywhere) |
 | TRS transform limits | `transform.axle`, `scene.axle` | when `Transform.mul`/`inverse` and the scene's world transforms are inexact (non-uniform scale under rotation) is stated only in a header |
@@ -935,29 +935,29 @@ Nothing of this zone is covered by a dedicated handbook chapter except the job p
 | `PalettedPool` | `collections/paletted_pool.axle` | the three forms, growth, compaction trigger (`garbage >= 256` and half the used pool), bytes per container and per width; measurements exist only in `doc/handbook/history/core-review.md` |
 | `Arena` | `mem/arena.axle` | its role; `doc/handbook/history/core-review.md:241` says it has no user besides its test |
 | Entity ids and the allocator | `id/entity_id.axle`, `id/id_allocator.axle` | generation rules (starts at 1, wrap skips 0, last-freed-first reuse) |
-| `Pcg32` | `rng/pcg32.axle` | the output function, stream selection, rejection sampling; `doc/handbook/concepts/02-determinism.md` states policy only |
+| `Pcg32` | calx's `Pcg32` | the output function, stream selection, rejection sampling; `doc/handbook/concepts/02-determinism.md` states policy only |
 | Value noise with exact gradient | `field/lux_noise.axle` | the corner hash constants (`73856093`, `19349663`, `2654435761`) and the `1.5` slope bound |
 | `FixedStep`, `Timer`, `Stopwatch` | `time/*.axle` | integer-nanosecond accumulator, `alpha`, drop counter, `atHertz` rounding |
 | `Profiler`, `Logger` | `profile/*.axle`, `log/*.axle` | ring layout, inclusive/self definitions, memory per sample |
-| Scene graph | `world/scene.axle`, `hierarchy.axle`, `store.axle`, `query.axle`, `world.axle` | lazy update, traversal order, dirty/moved flags, join cost rule ("walk the smallest store") |
-| Scene text and JSON | `world/inspect.axle`, `scene_json.axle` | the file format (`ludax.scene` version 1) and rounding to 1/1000 |
-| `SpatialGrid` | `world/spatial.axle` | the thresholds 12 and 48 cells, 21-bit cell keys, rebuild-per-frame policy |
+| Scene graph | `world/scene/scene.axle`, `hierarchy.axle`, `store.axle`, `query.axle`, `world.axle` | lazy update, traversal order, dirty/moved flags, join cost rule ("walk the smallest store") |
+| Scene text and JSON | `world/scene/inspect.axle`, `scene_json.axle` | the file format (`ludax.scene` version 1) and rounding to 1/1000 |
+| `SpatialGrid` | `world/spatial/spatial_grid.axle` | the thresholds 12 and 48 cells, 21-bit cell keys, rebuild-per-frame policy |
 | Main loop and scheduler | `runtime/game_loop.axle`, `scheduler.axle`, `fan_out.axle` | the frame order, clamp (250 ms), step cap (8), time scale in thousandths, scheduler tie rule and cost |
 | Input | `runtime/input_state.axle`, `input_tape.axle`, `action_map.axle` | the 320-code layout, the 1/4096 quantisation, the tape byte format (`LXIT`), dead-zone formula |
 | Settings and text parsing | `runtime/settings.axle`, `settings_text.axle`, `text.axle` | the file grammar, the number parser's exactness (15 digits, `10^22`), error reporting |
-| Cell partition and streaming | `openworld/partition.axle`, `streamer.axle` | cell key packing, scatter rule and its seed derivation, hysteresis and budgets |
-| Sky clock tint | `openworld/sky_clock.axle` | the dawn/warm smoothstep ranges and the green/blue ramps (-0.12..0.3, 0..0.45, 0.45..0.97, 0.2..0.9) |
-| Weather | `openworld/weather.axle` | the profile numbers and the transition table |
-| Vehicle model | `openworld/vehicle_model.axle`, `vehicle_params.axle`, `vehicle_state.axle` | every formula in C-89: torque curve, friction circle, steering law, spring, bump stop, ground clamp |
-| Missions | `openworld/mission_*.axle` | the text grammar, the update order, the save byte format (`LXMS`), the fingerprint |
+| Cell partition and streaming | `world/streaming/partition.axle`, `streamer.axle` | cell key packing, scatter rule and its seed derivation, hysteresis and budgets |
+| Sky clock tint | `sim/environment/sky_clock.axle` | the dawn/warm smoothstep ranges and the green/blue ramps (-0.12..0.3, 0..0.45, 0.45..0.97, 0.2..0.9) |
+| Weather | `sim/environment/weather.axle` | the profile numbers and the transition table |
+| Vehicle model | `sim/vehicle/vehicle_model.axle`, `vehicle_params.axle`, `vehicle_state.axle` | every formula in C-89: torque curve, friction circle, steering law, spring, bump stop, ground clamp |
+| Missions | `src/sim/mission/mission_*.axle` | the text grammar, the update order, the save byte format (`LXMS`), the fingerprint |
 | Test harness | `core/test/checks.axle` | (small; covered in `CLAUDE.md`) |
 
 ## Doubts
 
-1. **A hash seed that is not what its comment said (resolved in the comments).** The seed `1469598103934665603` was called "the FNV-1a 64-bit offset basis" at `src/runtime/input_state.axle:32-33` and an FNV-1a start at `src/openworld/mission_book.axle:38-39`; both comments now say it is the basis with its last digit dropped. The real basis is `14695981039346656037` (`0xcbf29ce484222325`), which is `-3750763034362895579` as the signed constant in `src/core/id/hash.axle:10`. The seed in the two files has 19 digits: it is the real one with its last digit dropped. It only seeds a fold of `hashCombine`, so nothing breaks; the constant is kept, because changing it would change saved fingerprints (`MissionBook.fingerprint`) and input hashes.
-2. **`Scene.find` after the newest same-name entity dies (a code bug, not a comment: the doc contract is kept, the behaviour is not).** `src/world/scene.axle:10-11` (header) and `:105` say `find` answers "the most recently created living entity of that name". `add` overwrites the name entry (`:81`) and `forgetName` removes it when the entity goes (`:145-147`); an older living entity with the same name is not restored, so `find` then answers the none id.
+1. **A hash seed that is not what its comment said (resolved in the comments).** The seed `1469598103934665603` was called "the FNV-1a 64-bit offset basis" at `src/runtime/input_state.axle:32-33` and an FNV-1a start at `src/sim/mission/mission_book.axle:38-39`; both comments now say it is the basis with its last digit dropped. The real basis is `14695981039346656037` (`0xcbf29ce484222325`), which is `-3750763034362895579` as the signed constant in `src/core/hash/hash.axle:10`. The seed in the two files has 19 digits: it is the real one with its last digit dropped. It only seeds a fold of `hashCombine`, so nothing breaks; the constant is kept, because changing it would change saved fingerprints (`MissionBook.fingerprint`) and input hashes.
+2. **`Scene.find` after the newest same-name entity dies (a code bug, not a comment: the doc contract is kept, the behaviour is not).** `src/world/scene/scene.axle:10-11` (header) and `:105` say `find` answers "the most recently created living entity of that name". `add` overwrites the name entry (`:81`) and `forgetName` removes it when the entity goes (`:145-147`); an older living entity with the same name is not restored, so `find` then answers the none id.
 3. **Profiler reads the clock when disabled (resolved in the comment).** `src/core/profile/profiler.axle:14-15` now says a scope reads no clock when the profiler is off, and that `beginFrame` and `endFrame` read the clock once each regardless (they call `nowNanos()` before the flag is checked, `:106-108`, `:180-182`). `src/runtime/game_loop.axle:7-8` ("only the optional profiler reads real time") is still true in effect (no simulation reads it).
-4. **Unguarded divisions despite the "every divide is guarded" rule.** `VehicleParams.torqueAt` divides by `peakRpm - idleRpm` and `redlineRpm - peakRpm` (`src/openworld/vehicle_params.axle:202-213`); equal values trap. `VehicleModel.turning` divides by `cosD(angle)` (`vehicle_model.axle:520-548`), which is zero at `maxSteer = pi/2`. `VehicleModel.loads` divides by `h` (`:333-355`), guarded only by the `dt <= 0` test in `step` (`:275-282`). `Mat4.perspective` and the other constructors are guarded; these are not.
+4. **Unguarded divisions despite the "every divide is guarded" rule.** `VehicleParams.torqueAt` divides by `peakRpm - idleRpm` and `redlineRpm - peakRpm` (`src/sim/vehicle/vehicle_params.axle:202-213`); equal values trap. `VehicleModel.turning` divides by `cosD(angle)` (`vehicle_model.axle:520-548`), which is zero at `maxSteer = pi/2`. `VehicleModel.loads` divides by `h` (`:333-355`), guarded only by the `dt <= 0` test in `step` (`:275-282`). `Mat4.perspective` and the other constructors are guarded; these are not.
 5. **Singular tests are absolute, not relative.** `Mat4.inverse` treats `|det| <= 1e-30` as singular (`mat4.axle:30`, `:379`); `Mat3` the same (`mat3.axle:11-12`). A uniform scale of `1e-8` has a 4x4 determinant of `1e-32` and would be treated as non-invertible (derived). The vector guard `V3_TINY = 1e-20` is on a squared length, so vectors shorter than `1e-10` normalise to zero.
 6. **`SpatialGrid.query` clears a map every call (resolved: it does not).** Each query takes a stamp of its own and writes it beside the entities it meets (`beginQuery` at `spatial.axle:134`, `firstSight` at `:143-149`); `seen.clear()` runs only when the stamps run out (`:136`). The comment at `spatial.axle:42` said "wider than this many cells" while the test is `span >= 12`, where `span = x1 - x0` is the last cell minus the first (`:27`, `cellsOf` at `:200`): a box 13 cells across is the first "big" one. The comment now says so. Cell keys alias beyond about +-1,048,576 cells (`:50-54`).
 7. **Streamer despawn is quadratic in members.** `streamer.axle:252-264` scans every member for each released cell and then sweeps all members; releasing `k` cells costs O(k x members). `activeKeyAt` (`:284-295`) is O(active).

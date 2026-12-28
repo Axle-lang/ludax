@@ -4,7 +4,7 @@
 
 ## 1. Contract
 
-`LumenSky` (`src/render/pathlight/pathlight_sky.axle`) is the sky of one moment of the day.
+`LumenSky` (`src/render/light/sky/pathlight_sky.axle`) is the sky of one moment of the day.
 
 | Call | Returns | Cost | Smooth? |
 |---|---|---|---|
@@ -24,14 +24,14 @@ Identity: `view(d) = veil(d).colour + bodies(d) * veil(d).clear` ([1.1](../conce
 
 A latitude-longitude picture of the sky's radiance without sun disc, moon, stars or clouds: 128 cells round the
 azimuth (it wraps), 64 from nadir to zenith (it is clamped), three `f32` a cell. Each cell is a single-scattering
-integral through the atmosphere (`src/render/light/light_sky.axle`), 0.16 ms a direction, 1.3 s for the grid on one
+integral through the atmosphere (`src/render/light/sky/light_sky.axle`), 0.16 ms a direction, 1.3 s for the grid on one
 thread: it is **baked**, not evaluated per pixel. Two blurred copies (32 x 16, 8 x 4) serve rough reflections.
 
 ### 2.2 Where a direction falls
 
 ```
-u = atan2Quick(d_x, d_z) / (2 pi)        wrapped into 0..1
-v = asinQuick(d_y) / pi + 0.5
+u = FastMath32::atan2Coarse(d_x, d_z) / (2 pi)        wrapped into 0..1
+v = asinCoarse(d_y) / pi + 0.5
 ```
 
 ### 2.3 Reading it (`SkyGrid.look`)
@@ -83,7 +83,7 @@ sampled every 4 pixels.
 
 One sample of the sky covers `across = reach * 0.0068 / dir.y` blocks of the deck (`reach = (150 - 24) / dir.y`): its
 angle times the distance, stretched by the slant. Near the horizon that is more than a cloud, and the plain cover was
-one sample white and the next blue: a horizon that sizzled with every move. `lnFbm2Soft` replaces by its mean every
+one sample white and the next blue: a horizon that sizzled with every move. `LatticeNoise32::fbm2XzFiltered` replaces by its mean every
 layer of the noise whose wavelength is under `2 across`, and in part those under `4 across`:
 
 ```
@@ -105,7 +105,7 @@ In a rippled mirror (`LumenSky.mirrored`, [3.10](10-water.md)) the deck fades ou
 
 ## 4. Quick trigonometry
 
-`atan2Quick` and `asinQuick` (`src/core/math/trig.axle`).
+calx's `FastMath32::atan2Coarse`, and the arcsine written with it in `gridPlace` (`src/render/light/sky/pathlight_sky.axle`).
 
 ```
 atan(q) ≈ q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)        for 0 <= q <= 1
@@ -117,13 +117,13 @@ a1 = 0.9998660, a3 = -0.3302995, a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351
 ```
 q = min(|x|, |y|) / max(|x|, |y|)
 a = atan(q);   if |y| > |x|: a = pi/2 - a;   if x < 0: a = pi - a;   if y < 0: a = -a
-asinQuick(s) = atan2Quick(s, sqrt(1 - s^2))
+asinCoarse(s) = FastMath32::atan2Coarse(s, sqrt(1 - s^2))
 ```
 
 | | Exact (`atan2`) | Quick |
 |---|---|---|
 | Arithmetic | `f64`, minimax with argument reduction | `f32`, one division, five multiplications |
-| Error | 1.3e-7 | 1.2e-5 (checked by `tests/src/math_trig.axle`) |
+| Error | 1.3e-7 | 1.2e-5 (calx's bound) |
 | Use | anything that integrates or accumulates | a table lookup by direction |
 
 `1e-5` radian is 1/5000 of a grid cell. Both are deterministic: only IEEE additions, multiplications and divisions.
@@ -173,10 +173,10 @@ Before, the grid was recomputed on the tick: 365 ms, every 0.85 s.
 | Date | Change |
 |---|---|
 | 2026-11-09 | `SkyBaker` and `glide`: the grid is baked in the background |
-| 2026-11-10 | `atan2Quick`, `asinQuick`; `look` in scalars, wrap without a remainder |
+| 2026-11-10 | a coarse arctangent and arcsine; `look` in scalars, wrap without a remainder |
 | 2026-11-10 | `veil` / `bodies` split; `CloudLayer` returned apart from the blend |
 
 ## 10. Source
 
-`src/render/pathlight/pathlight_sky.axle`, `pathlight_skygrid.axle`, `pathlight_cloud.axle`,
-`pathlight_celestial.axle`, `pathlight_noise.axle`; `src/core/math/trig.axle`; `src/render/light/light_sky.axle`.
+`src/render/light/sky/pathlight_sky.axle`, `pathlight_skygrid.axle`, `pathlight_cloud.axle`,
+`pathlight_celestial.axle`, calx's `LatticeNoise32`; calx's `F32`, `PureTrig32`, `FastMath32`; `src/render/light/sky/light_sky.axle`.

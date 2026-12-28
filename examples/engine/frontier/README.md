@@ -1,6 +1,6 @@
 # frontier
 
-An open-world drive on the engine's runtime layer and the `openworld` module, with no window and no dependency but
+An open-world drive on the engine's runtime layer and its open-world bricks, with no window and no dependency but
 ludax.
 
 A scripted driver takes a car across a generated landscape that is streamed in cells around it, completes a
@@ -58,7 +58,7 @@ squares in the corner are the legend.
   program.
 - Streamed entities are scenery: they carry a transform and a template, nothing collides with them and nothing
   draws them. The depots' crates are picked up by distance, not by a physics query. There is no navigation and no
-  coupling to `kinetic`: the car's physics is the openworld module's own arcade model.
+  coupling to `kinetic`: the car's physics is `src/sim/vehicle`, an arcade model.
 - The scheduler's costs are work units counted by the systems (cells touched, events handled), not time, so they
   repeat exactly; nothing here measures real time, and the profiler is off.
 - The weather and sky run and are hashed, but nothing in the drive reads them. `SkyClock` is built to feed

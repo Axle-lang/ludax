@@ -29,7 +29,7 @@ lists them.
 - **Why this and not another:** the settings comment says "a stiffer stack wants more velocityIterations, a game with fast small objects
   wants a shorter substep" (`physics_settings.axle:1-6`); a variable step is not offered (header `physics_world.axle:1-8`: "never changes, so
   the same inputs give the same state"). `advance()` exists for callers that pace themselves with a `FixedStep`.
-- **Where:** `src/sim/kinetic/physics_world.axle:423` (`step`), `:440` (`advance`), `src/sim/kinetic/physics_settings.axle:10`.
+- **Where:** `src/sim/kinetic/physics_world.axle:423` (`step`), `:440` (`advance`), `src/sim/kinetic/solve/physics_settings.axle:10`.
 - **Docs:** MISSING (`doc/roadmap.md:28-31` has one line).
 
 ### S-02. I want bodies to fall, be pushed, drag and spin, and to push a body with an impulse at a point
@@ -56,7 +56,7 @@ lists them.
   (`body_store.axle:193-262,289-298`); `removeBody` first deactivates every joint of the slot, O(J) (`physics_world.axle:99-112`).
 - **Cost:** O(1) per lookup; O(J) per removal; arrays never shrink (slotCount only grows).
 - **Why this and not another:** not documented (comment: "stays invalid even after its slot is reused", `body_store.axle:1-7`).
-- **Where:** `src/sim/kinetic/body_store.axle:180`, `:193`, `:289`.
+- **Where:** `src/sim/kinetic/body/body_store.axle:180`, `:193`, `:289`.
 - **Docs:** MISSING.
 
 ### S-04. I want mass, inertia and a bounding box from a shape
@@ -70,7 +70,7 @@ lists them.
   and kinematic bodies get mass 0 (`body_store.axle:266-285`).
 - **Cost:** O(1) per body.
 - **Why this and not another:** shapes are centred on the centre of mass so the tensor stays diagonal and "a body needs only three numbers" (`shape.axle:1-9`). No compound or mesh shape exists in the zone.
-- **Where:** `src/sim/kinetic/shape.axle:115` (`inertia`), `:162` (`aabb`), `:97` (`volume`).
+- **Where:** `src/sim/kinetic/shape/shape.axle:115` (`inertia`), `:162` (`aabb`), `:97` (`volume`).
 - **Docs:** MISSING.
 
 ---
@@ -89,7 +89,7 @@ lists them.
   planes O(planes x N); final pair sort O(K log K). Memory: order i32 + key f64 per slot, one DAabb per slot, pair list 8 bytes a pair doubling from 64
   (`:16-17,199-208`). The sweep axis is fixed at X. No measured figure.
 - **Why this and not another:** the header says the sort and the (lower, higher) pair order make "the pair list the same for the same scene whatever order the sweep found them in" (`broad_phase.axle:1-6`); no grid or tree alternative is discussed.
-- **Where:** `src/sim/kinetic/broad_phase.axle:67` (`update`), `:105` (`sweep`), `:127` (`testPlanes`).
+- **Where:** `src/sim/kinetic/contact/broad_phase.axle:67` (`update`), `:105` (`sweep`), `:127` (`testPlanes`).
 - **Docs:** MISSING.
 
 ### S-06. I want to switch collisions off between groups, between jointed bodies and between two resting bodies
@@ -99,7 +99,7 @@ lists them.
   `BroadPhase.active`: awake and (dynamic, or kinematic and moving) (`broad_phase.axle:159-169`).
 - **Cost:** O(J log J) per step for the skip list, O(log J) per candidate pair.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/kinetic/broad_phase.axle:173`, `src/sim/kinetic/physics_world.axle:511`.
+- **Where:** `src/sim/kinetic/contact/broad_phase.axle:173`, `src/sim/kinetic/physics_world.axle:511`.
 - **Docs:** MISSING.
 
 ### S-07. I want two convex shapes to know if they touch and by how much (sphere, box, capsule, plane)
@@ -108,7 +108,7 @@ lists them.
 - **Instructions:** `collidePlaced` clears the scratch buffer, orders the pair, calls the test, flips the normal if swapped (`narrow.axle:35-51,81-86`). A plane as first shape answers false.
 - **Cost:** O(1) per pair (box-box the largest: S-09).
 - **Why this and not another:** "so each combination is written once" (`narrow.axle:1-5`). No GJK/EPA exists in the zone (the box case is a hand-written SAT).
-- **Where:** `src/sim/kinetic/narrow.axle:20,35,44`.
+- **Where:** `src/sim/kinetic/contact/narrow.axle:20,35,44`.
 - **Docs:** MISSING.
 
 ### S-08. I want contacts for spheres, capsules and planes
@@ -119,7 +119,7 @@ lists them.
 - **Instructions:** all f64; every divide guarded; feature ids: sphere 0, capsule ends 0 and 1, capsule pair 0 plus end 1-4, box corners 0-7.
 - **Cost:** O(1) per pair; no measured figure.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/kinetic/narrow_basic.axle:49,76,94,112,152,220`, `src/sim/kinetic/kinetic_geometry.axle:22,35`.
+- **Where:** `src/sim/kinetic/contact/narrow_basic.axle:49,76,94,112,152,220`, `src/sim/kinetic/shape/kinetic_geometry.axle:22,35`.
 - **Docs:** MISSING.
 
 ### S-09. I want box against box contacts that do not flicker when a stack rests
@@ -129,7 +129,7 @@ lists them.
 - **Instructions:** cheapest groups first (A faces, B faces, edges) with early exit on the first separating axis (`:264-276`); `faceContact` picks the incident face most anti-parallel to the reference normal (`incidentFace`, `:422-451`), clips it against 4 side planes (two `ClipPoly` scratch polygons ping-pong, `:455-478`), keeps vertices below the reference face at half-way height with depth -dist (`:405-412`), then `reduceToFour`.
 - **Cost:** O(1) per pair, a few hundred flops (15 axes with 6 absolute dot products each, 9 cross products, 4 clip passes of a polygon of at most 8 vertices). No measured figure.
 - **Why this and not another:** face contacts are preferred "which keeps a resting stack from flickering between the two" (`narrow_box.axle:5-9`); the biases 0.98 / 0.95 / 0.0005 are tuned constants with no stated derivation.
-- **Where:** `src/sim/kinetic/narrow_box.axle:259` (`boxBox`), `:292`, `:307`, `:330`, `:378`.
+- **Where:** `src/sim/kinetic/contact/narrow_box.axle:259` (`boxBox`), `:292`, `:307`, `:330`, `:378`.
 - **Docs:** MISSING.
 
 ### S-10. I want at most four well-spread contact points per pair
@@ -138,7 +138,7 @@ lists them.
 - **Instructions:** four linear scans over the points, then clear and re-add the four.
 - **Cost:** O(n), n at most 8 here (a clipped quad, or the 8 corners of box-plane). A manifold keeps `CONTACT_MAX_POINTS` = 4 (`:11`).
 - **Why this and not another:** "four well spread points hold a box up; more only cost time" (`contact_buffer.axle:101-104`).
-- **Where:** `src/sim/kinetic/contact_buffer.axle:105`.
+- **Where:** `src/sim/kinetic/contact/contact_buffer.axle:105`.
 - **Docs:** MISSING.
 
 ### S-11. I want a contact point to be recognised again next step (stable feature ids)
@@ -147,7 +147,7 @@ lists them.
 - **Instructions:** clip step: for each polygon edge a, b with signed plane distances da, db keep b if inside and add the crossing a + (b - a) da/(da - db) when the sides differ (`clip_poly.axle:60-84`).
 - **Cost:** O(vertices) per clip plane.
 - **Why this and not another:** "so the same geometric configuration gives the same ids on the next step" (`clip_poly.axle:1-5`).
-- **Where:** `src/sim/kinetic/clip_poly.axle:60,88`.
+- **Where:** `src/sim/kinetic/shape/clip_poly.axle:60,88`.
 - **Docs:** MISSING.
 
 ### S-12. I want a sphere or capsule to collide with a box
@@ -156,7 +156,7 @@ lists them.
 - **Instructions:** about 42 distance-to-box evaluations (clamps) per capsule/box pair.
 - **Cost:** O(40) distance evaluations per capsule/box pair (constant); O(1) for sphere/box.
 - **Why this and not another:** not documented beyond the convexity remark.
-- **Where:** `src/sim/kinetic/narrow_box.axle:116,127,177,232`, `src/sim/kinetic/kinetic_geometry.axle:78`.
+- **Where:** `src/sim/kinetic/contact/narrow_box.axle:116,127,177,232`, `src/sim/kinetic/shape/kinetic_geometry.axle:78`.
 - **Docs:** MISSING.
 
 ---
@@ -172,7 +172,7 @@ lists them.
 - **Instructions:** `state.load` copies v, w, 1/m and the world inverse inertia of every body into flat f64 arrays (176 bytes a slot: vel 48, pseudo 48, invM 8, invI 72; grown by half again), with zero inverse mass for static, kinematic and sleeping bodies so the same formulas serve every pair (`solver_state.axle:40-79`); `prepare` per point; `warmStart`; 10 velocity iterations (`physics_settings.axle:18`).
 - **Cost:** O(velocityIterations x (C + J)) per step plus O(N) for load/store. ContactPoint is about 252 bytes of fields (12 f64, six Vec3d, three i32) and the set keeps two copies, this step and the last (`contact_set.axle:94-120`). No measured figure.
 - **Why this and not another:** not documented (no direct or block solver is discussed).
-- **Where:** `src/sim/kinetic/contact_solver.axle:19` (`prepare`), `:103` (`iterate`), `src/sim/kinetic/physics_world.axle:459` (`solve`).
+- **Where:** `src/sim/kinetic/solve/contact_solver.axle:19` (`prepare`), `:103` (`iterate`), `src/sim/kinetic/physics_world.axle:459` (`solve`).
 - **Docs:** MISSING.
 
 ### S-14. I want a stack to settle quickly (warm starting)
@@ -181,7 +181,7 @@ lists them.
 - **Instructions:** `beginStep` copies all of last step's points and manifolds into the old lists, O(C + M); `inherit` is O(log M + 4) per point.
 - **Cost:** O(C log M) per step.
 - **Why this and not another:** "which is what lets a stack settle" (`contact_set.axle:1-7`); the alternative is the `warmStarting` switch.
-- **Where:** `src/sim/kinetic/contact_set.axle:109,133`, `src/sim/kinetic/contact_solver.axle:94`.
+- **Where:** `src/sim/kinetic/contact/contact_set.axle:109,133`, `src/sim/kinetic/solve/contact_solver.axle:94`.
 - **Docs:** MISSING.
 
 ### S-15. I want a ball to bounce to the right height and rest without hopping (restitution)
@@ -190,7 +190,7 @@ lists them.
 - **Instructions:** reads `prevLinearVelocity` and `prevAngularVelocity` of both bodies at each contact point.
 - **Cost:** O(1) per contact.
 - **Why this and not another:** explained in the comment of `bounceSpeed` (each bounce would otherwise climb a little higher).
-- **Where:** `src/sim/kinetic/contact_solver.axle:57`.
+- **Where:** `src/sim/kinetic/solve/contact_solver.axle:57`.
 - **Docs:** MISSING.
 
 ### S-16. I want overlapping bodies pushed apart without adding energy (split impulse)
@@ -199,7 +199,7 @@ lists them.
 - **Instructions:** 6 position iterations (`positionIterations`, `physics_settings.axle:21`); pseudo arrays zeroed in `load`.
 - **Cost:** O(positionIterations x (C + J)) per step.
 - **Why this and not another:** "fixing a penetration never adds real energy" (`contact_solver.axle:1-7`).
-- **Where:** `src/sim/kinetic/contact_solver.axle:74,138`.
+- **Where:** `src/sim/kinetic/solve/contact_solver.axle:74,138`.
 - **Docs:** MISSING.
 
 ### S-17. I want a ball-and-socket joint (shoulder, pendulum pivot) that does not drift
@@ -208,7 +208,7 @@ lists them.
 - **Instructions:** `prepare` computes anchors, K^-1 (a 3x3 inverse per joint per step), re-applies the carried impulse; velocity loop 10x, position loop 6x. A joint to the world uses the extra solver slot with zero inverse mass (`solver_state.axle:1-8,45`).
 - **Cost:** O(J) per iteration, one 3x3 inverse per joint per step.
 - **Why this and not another:** the header says "Baumgarte, a fraction `jointBeta` of it per step" (`joint_solver.axle:1-6`); in the code the bias is used only in the position (pseudo-velocity) pass, never in the velocity pass (see Doubts).
-- **Where:** `src/sim/kinetic/joint_solver.axle:82` (`preparePoint`), `:153` (`iterate`), `:181` (`iteratePosition`), `src/sim/kinetic/physics_world.axle:289` (`addBallSocket`).
+- **Where:** `src/sim/kinetic/solve/joint_solver.axle:82` (`preparePoint`), `:153` (`iterate`), `:181` (`iteratePosition`), `src/sim/kinetic/physics_world.axle:289` (`addBallSocket`).
 - **Docs:** MISSING.
 
 ### S-18. I want a rigid rod between two points (distance joint)
@@ -217,7 +217,7 @@ lists them.
 - **Instructions:** one row per joint; the accumulated impulse lives in `lin.x`.
 - **Cost:** O(1) per joint per iteration.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/kinetic/joint_solver.axle:61`, `src/sim/kinetic/physics_world.axle:303`.
+- **Where:** `src/sim/kinetic/solve/joint_solver.axle:61`, `src/sim/kinetic/physics_world.axle:303`.
 - **Docs:** MISSING.
 
 ### S-19. I want a hinge (door, knee) with angle limits
@@ -226,7 +226,7 @@ lists them.
 - **Instructions:** reference directions refA/refB are stored at creation (`physics_world.axle:318-335`); `setHingeLimits(lower, upper)` in radians from the creation pose; `hingeAngle` reads the angle.
 - **Cost:** O(1) per joint per iteration: three angular rows plus the 3-row point block.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/kinetic/joint_solver.axle:108` (`prepareHinge`), `:240` (`iterateHinge`), `:223` (`positionHinge`), `src/sim/kinetic/physics_world.axle:318,338`.
+- **Where:** `src/sim/kinetic/solve/joint_solver.axle:108` (`prepareHinge`), `:240` (`iterateHinge`), `:223` (`positionHinge`), `src/sim/kinetic/physics_world.axle:318,338`.
 - **Docs:** MISSING.
 
 ### S-20. I want resting bodies to cost (almost) nothing, and a stack never to lose its top while the bottom settles (sleeping islands)
@@ -235,7 +235,7 @@ lists them.
 - **Instructions:** `Sleeper.update` allocates `parent`, `ready`, `blocked`, `idOf` (n+1 ints each) every step and walks all manifolds and joints (`:59-92,117-172`); sleepers get zero velocities; `SolverState.load` gives sleepers zero inverse mass.
 - **Cost:** O(N + M + J) per step with near-linear union-find, plus four O(N) allocations per step. A sleeping body still costs a flag test in every loop over slots.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/kinetic/sleeper.axle:59` (`update`), `:19` (`wakeIsland`).
+- **Where:** `src/sim/kinetic/solve/sleeper.axle:59` (`update`), `:19` (`wakeIsland`).
 - **Docs:** MISSING.
 
 ### S-21. I want a sleeping pile to wake when something touches it
@@ -244,7 +244,7 @@ lists them.
 - **Instructions:** `collide` answers true when it woke anything; `advance` repeats it at most `WORLD_COLLIDE_PASSES` = 3 times (`physics_world.axle:39-40,447-450,553-558`); setters (`setPosition`, `applyForce`, ...) also wake.
 - **Cost:** O(N) per wake (full slot scan), up to 3 broad + narrow passes in a step that wakes something.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/kinetic/sleeper.axle:19`, `src/sim/kinetic/physics_world.axle:531`.
+- **Where:** `src/sim/kinetic/solve/sleeper.axle:19`, `src/sim/kinetic/physics_world.axle:531`.
 - **Docs:** MISSING.
 
 ---
@@ -266,7 +266,7 @@ lists them.
 - **Instructions:** one pass over slots; quantisation makes the hash "independent of the last bit of a float".
 - **Cost:** O(N). The hash is an i64 (the engine's `hashCombine`).
 - **Why this and not another:** comment: "which no two correct compilers agree on" (`state_hash.axle:1-6`).
-- **Where:** `src/sim/kinetic/state_hash.axle:30`, `src/sim/kinetic/physics_measure.axle`, `src/sim/kinetic/physics_world.axle:703-723`.
+- **Where:** `src/sim/kinetic/body/state_hash.axle:30`, `src/sim/kinetic/body/physics_measure.axle`, `src/sim/kinetic/physics_world.axle:703-723`.
 - **Docs:** MISSING.
 
 ### S-24. I want to see the physics world (shapes, contacts, joints) as lines and points
@@ -278,35 +278,35 @@ lists them.
 - **Where:** `src/sim/kinetic/physics_world.axle:648`, `src/sim/kinetic/debug_draw.axle`.
 - **Docs:** MISSING.
 
-## Water on a heightfield: `HydroWorld` (`src/sim/fluid/hydro_*`)
+## Water on a heightfield: `HydroWorld` (`src/sim/fluid/shallow/**/hydro_*`)
 
 `HydroWorld` is the engine for new work (`doc/spec/fluid.md:1-12`): metres, seconds, f32, a regular grid of square cells over a bed the game hands in as a plain `f32[]`.
 
 ### S-25. I want a river, lake or flood over terrain, that is stable and does not need a huge time step budget
-- **Means:** second-order finite-volume shallow-water solver on a collocated grid: Audusse hydrostatic reconstruction on the surface bed + h, minmod-limited slopes, HLL flux with Davis speeds and Toro's dry-side speeds ("Audusse et al. 2004/2005 on a Kurganov-Petrova footing", the file's own words, `hydro_flux.axle:3-4`).
-- **Mathematics:** unknowns per cell: depth h, discharge per metre qx, qz (= h u, h w). Per face: HLL mass flux F = (S_R m_L - S_L m_R + S_L S_R (h_R - h_L)) / (S_R - S_L), m = h u_n, same form for normal and tangential momentum (`hydro_flux.axle:238-244`); S_L = min(u_L - c_L, u_R - c_R), S_R = max(u_L + c_L, u_R + c_R), c = sqrt(g h); dry side: S_L = u_R - 2 c_R, S_R = u_R + c_R (and mirrored) (`:208-221`); S_L and S_R are clipped to <= 0 and >= 0. Momentum flux per side adds the hydrostatic correction (1/2) g (h_rec^2 - h_face^2) (`:187-189`). Time stepping: forward Euler; the unsplit scheme is positive below Courant 0.5 (`doc/spec/fluid.md:50`). Forward Euler means first order in time.
+- **Means:** second-order finite-volume shallow-water solver on a collocated grid: Audusse hydrostatic reconstruction on the surface bed + h, minmod-limited slopes, HLL flux with Davis speeds and Toro's dry-side speeds ("Audusse et al. 2004/2005 on a Kurganov-Petrova footing", the file's own words, calx's `ShallowFace32`).
+- **Mathematics:** unknowns per cell: depth h, discharge per metre qx, qz (= h u, h w). Per face: HLL mass flux F = (S_R m_L - S_L m_R + S_L S_R (h_R - h_L)) / (S_R - S_L), m = h u_n, same form for normal and tangential momentum (calx's `ShallowFace32`); S_L = min(u_L - c_L, u_R - c_R), S_R = max(u_L + c_L, u_R + c_R), c = sqrt(g h); dry side: S_L = u_R - 2 c_R, S_R = u_R + c_R (and mirrored) (`:208-221`); S_L and S_R are clipped to <= 0 and >= 0. Momentum flux per side adds the hydrostatic correction (1/2) g (h_rec^2 - h_face^2) (`:187-189`). Time stepping: forward Euler; the unsplit scheme is positive below Courant 0.5 (`doc/spec/fluid.md:50`). Forward Euler means first order in time.
 - **Instructions:** four passes over the active tiles, a barrier after each: `faces` (flux of the west and north face of every cell, stored in two views of the face), `scale` (positivity factor), `update` (cells), then boundary/lips/sources/particles/drifters (serial), then `surface` and `settleFoam` (`hydro_world.axle:567-604`, `hydro_passes.axle:1-21`). Struct-of-arrays, padded by a 2-cell ghost ring so the 4-cell stencil needs no bounds tests (`hydro_grid.axle:1-10`); array bases hoisted into locals in `update` (`hydro_passes.axle:245-266`); the flux function is the one non-inlined call and holds 26 bounds checks (`doc/spec/fluid.md:180-182`).
 - **Cost:** O(active cells) per substep; per cell about 57 ns single-threaded (`doc/spec/fluid.md:128`); measured: 512 x 512 grid with 47 104 cells awake (18 %): 2.72 ms per substep and 64 ms per million cell-steps on 1 worker, 0.58 ms and 13.8 ms on 8 workers (`doc/spec/fluid.md:118-124`). Memory 94 bytes a cell without dye, 142 with the default 4 tracers; 512 x 512 is 24.6 MB (37 MB with tracers), 1024 x 1024 is 98 MB (149 MB) (`doc/spec/fluid.md:98-116`). The code comment in `hydro_grid.axle:18` says 90 bytes; the listed items sum to 94 (see Doubts).
 - **Why this and not another:** `doc/spec/fluid.md:37-47`: "Chosen over keeping the linearised pipe model because it is the cheapest scheme that has all of" well-balanced, positive, sharp but monotone, robust. Stated price: a sudden bed step loses head (broad-crested weir with a sharp upstream edge passes 0.78 of the ideal Q = 1.705 b H^1.5; a ramped edge 0.996, test `weir`, `doc/spec/fluid.md:53-56,176-179`).
-- **Where:** `src/sim/fluid/hydro_flux.axle:127` (`flux`), `:201` (`solve`), `src/sim/fluid/hydro_passes.axle:63,194,234,387`, `src/sim/fluid/hydro_world.axle:567` (`substep`).
+- **Where:** calx's `ShallowFace32` (`flux`), `:201` (`solve`), `src/sim/fluid/shallow/grid/hydro_passes.axle:63,194,234,387`, `src/sim/fluid/shallow/hydro_world.axle:567` (`substep`).
 - **Docs:** `doc/spec/fluid.md` ("HydroWorld: design", "Scheme and why", "Memory budget", "Measured").
 
 ### S-26. I want a lake at rest to stay perfectly still over a rough bed, a cliff or a thin shoreline (well balancing)
 - **Means:** reconstruct the face states from the surface (bed + h), not from h, with the bed under the face taken as the higher of the two cell beds (Audusse hydrostatic reconstruction); limited slopes vanish on a flat surface.
-- **Mathematics:** surface slope in a cell = minmod(d_low, d_mid) with d = (bed_i - bed_j) + (h_i - h_j); face depth = max(h_cell +- slope/2, 0) minus the part under the sill, sill = bed_R - bed_L (`hydro_flux.axle:143-178`). At rest all slopes are exactly 0, both face states are equal, so the momentum balance of a cell is a difference of equal numbers. Checked "over a rough bed with a 2 m step (surface error 0 after 20 forced-awake steps)" and over a rim with islands and thin films (`doc/spec/fluid.md:40-43`).
-- **Instructions:** slopes are used only when the whole stencil is at least `slopeDepth` = 4 x `dryDepth` (0.004 m) deep, else first order (`hydro_flux.axle:147-148`, `hydro_world.axle:557`); bed ghosts repeat the edge (`hydro_grid.axle:268-286`). The surface is never formed as an absolute elevation, only differences of bed + h, so a lake 500 m above the datum is as quiet as at sea level (`hydro_grid.axle:12-16`).
+- **Mathematics:** surface slope in a cell = minmod(d_low, d_mid) with d = (bed_i - bed_j) + (h_i - h_j); face depth = max(h_cell +- slope/2, 0) minus the part under the sill, sill = bed_R - bed_L (calx's `ShallowFace32`). At rest all slopes are exactly 0, both face states are equal, so the momentum balance of a cell is a difference of equal numbers. Checked "over a rough bed with a 2 m step (surface error 0 after 20 forced-awake steps)" and over a rim with islands and thin films (`doc/spec/fluid.md:40-43`).
+- **Instructions:** slopes are used only when the whole stencil is at least `slopeDepth` = 4 x `dryDepth` (0.004 m) deep, else first order (calx's `ShallowFace32`, `hydro_world.axle:557`); bed ghosts repeat the edge (`hydro_grid.axle:268-286`). The surface is never formed as an absolute elevation, only differences of bed + h, so a lake 500 m above the datum is as quiet as at sea level (`hydro_grid.axle:12-16`).
 - **Cost:** included in S-25 (no extra pass).
 - **Why this and not another:** `doc/spec/fluid.md:37-47` (the pipe model has no hydrostatic reconstruction: "no wet/dry well-balancing over a bed step", audit paragraph).
-- **Where:** `src/sim/fluid/hydro_flux.axle:127-198`.
+- **Where:** calx's `ShallowFace32`.
 - **Docs:** `doc/spec/fluid.md` ("Scheme and why").
 
 ### S-27. I want water fronts and bores that stay sharp without overshoot or negative depth
 - **Means:** minmod slope limiter (total-variation diminishing) on surface and velocities, HLL Riemann solver, and a per-cell positivity scale.
-- **Mathematics:** minmod(a, b) = 0 if a b <= 0, else the one of smaller magnitude (`hydro_flux.axle:104-112`). Positivity: each cell sums the outflow its four faces want, W = (E + W + S + N) dt/dx, and uses s = min(1, h/W); a face is paid by its donor, so both cells use the donor's factor and the water that leaves one cell is exactly the water that arrives in the other (`hydro_passes.axle:194-218,280-300`). Volume is conserved to rounding (`doc/spec/fluid.md:43-45`).
+- **Mathematics:** minmod(a, b) = 0 if a b <= 0, else the one of smaller magnitude (calx's `ShallowFace32`). Positivity: each cell sums the outflow its four faces want, W = (E + W + S + N) dt/dx, and uses s = min(1, h/W); a face is paid by its donor, so both cells use the donor's factor and the water that leaves one cell is exactly the water that arrives in the other (`hydro_passes.axle:194-218,280-300`). Volume is conserved to rounding (`doc/spec/fluid.md:43-45`).
 - **Instructions:** the limiter is switched off (first order) in and next to dry cells; the scale pass also stores each tracer's concentration (`hydro_passes.axle:220-228`).
 - **Cost:** one extra O(active cells) pass per substep.
 - **Why this and not another:** not documented beyond "second order in space where the stencil is wet, first order at rims" (`doc/spec/fluid.md:43-45`).
-- **Where:** `src/sim/fluid/hydro_flux.axle:104`, `src/sim/fluid/hydro_passes.axle:194` (`scale`), `:234` (`update`).
+- **Where:** calx's `ShallowFace32`, `src/sim/fluid/shallow/grid/hydro_passes.axle:194` (`scale`), `:234` (`update`).
 - **Docs:** `doc/spec/fluid.md` ("Scheme and why").
 
 ### S-28. I want the time step to adapt so the water never outruns the grid
@@ -315,25 +315,25 @@ lists them.
 - **Instructions:** the 1 m/s floor (`HYDRO_QUIET_SPEED`, `:42`) bounds the substep of a world with only sources; a world with nothing awake, no particles and no active source/vent returns at once (`:522-530`).
 - **Cost:** substeps per step = ceil(dt c_max / (cfl dx)); work scales with it.
 - **Why this and not another:** `doc/spec/fluid.md:50-51`; the legacy pipe model instead caps its push and slows waves in deep water (`fluid_pipes.axle`, see S-43).
-- **Where:** `src/sim/fluid/hydro_world.axle:519` (`step`), `:548` (`scheme`).
+- **Where:** `src/sim/fluid/shallow/hydro_world.axle:519` (`step`), `:548` (`scheme`).
 - **Docs:** `doc/spec/fluid.md` ("Scheme and why"); the 1 m/s floor is not mentioned there (see Doubts).
 
 ### S-29. I want rivers with bed friction and eddy viscosity that cannot destabilise the scheme
 - **Means:** Manning friction applied semi-implicitly on discharge; viscosity as a conservative momentum flux limited to its explicit stability bound.
-- **Mathematics:** q' = q / (1 + dt g n^2 |u| / h^(4/3)): code `ease = 1 / (1 + drag |u| (1/h) / cbrt(h))` with drag = dt g n^2 (`hydro_passes.axle:243,338-346`); n = Manning roughness, default 0.03 s/m^(1/3). Cube root without libm: a fourth root as the guess and 3 Newton steps y <- (2y + x/y^2)/3 (`:51-58`). Viscous flux -nu h min(.) du/dx per face (`hydro_flux.axle:190-193`), nu limited to 0.5 dx^2/(4 dt) (`hydro_world.axle:46-47,551-552`). Speed cap `maxSpeed` 40 m/s and momentum under `restSpeed` 1e-5 m/s dropped (`:347-357`).
+- **Mathematics:** q' = q / (1 + dt g n^2 |u| / h^(4/3)): code `ease = 1 / (1 + drag |u| (1/h) / cbrt(h))` with drag = dt g n^2 (`hydro_passes.axle:243,338-346`); n = Manning roughness, default 0.03 s/m^(1/3). Cube root without libm: a fourth root as the guess and 3 Newton steps y <- (2y + x/y^2)/3 (`:51-58`). Viscous flux -nu h min(.) du/dx per face (calx's `ShallowFace32`), nu limited to 0.5 dx^2/(4 dt) (`hydro_world.axle:46-47,551-552`). Speed cap `maxSpeed` 40 m/s and momentum under `restSpeed` 1e-5 m/s dropped (`:347-357`).
 - **Instructions:** friction skipped when the cell is at rest; the cube root is skipped at rest ("skipping the friction cube root at rest gained about 5 %", `doc/spec/fluid.md:180-182`).
 - **Cost:** O(1) per cell per substep.
 - **Why this and not another:** semi-implicit "so it is stable at any depth" (`hydro_params.axle:131-133`).
-- **Where:** `src/sim/fluid/hydro_passes.axle:234-384`, `src/sim/fluid/hydro_params.axle:127`.
+- **Where:** `src/sim/fluid/shallow/grid/hydro_passes.axle:234-384`, `src/sim/fluid/shallow/grid/hydro_params.axle:127`.
 - **Docs:** `doc/spec/fluid.md` ("Scheme and why", "robust").
 
 ### S-30. I want a calm lake to cost nothing, and a localised flood to cost only what moves
 - **Means:** activity tiles of 32 x 8 cells with a flag; a flagged tile runs with its eight neighbours; a tile clears its flag when its speeds and surface jumps are below the rest thresholds.
-- **Mathematics:** none: plain arithmetic. Rest when all speeds < `restSpeed` and every relative surface jump < `restJump` 1e-4 (`hydro_passes.axle:379-383`, `hydro_flux.axle:196`); water cannot cross more than one cell per substep so it cannot leave the dilated set (`hydro_grid.axle:22-26`).
+- **Mathematics:** none: plain arithmetic. Rest when all speeds < `restSpeed` and every relative surface jump < `restJump` 1e-4 (`hydro_passes.axle:379-383`, calx's `ShallowFace32`); water cannot cross more than one cell per substep so it cannot leave the dilated set (`hydro_grid.axle:22-26`).
 - **Instructions:** a face next to a sleeping tile is sealed: no mass, no along-face momentum, but the hydrostatic push stays, written by the running tile alone so each face has one writer (`hydro_passes.axle:97-152`); anything adding water or momentum calls `wake`; `buildActive` lists flagged tiles and neighbours in tile order (`hydro_grid.axle:381`).
 - **Cost:** a calm world costs one flag scan over the tiles per substep; tile memory 24 bytes (`doc/spec/fluid.md:115-116`); measured "zero cells awake" for a calm lake (test, `doc/spec/fluid.md:70-76`).
 - **Why this and not another:** not compared; the legacy engine uses a per-column awake list (S-44).
-- **Where:** `src/sim/fluid/hydro_grid.axle:381`, `src/sim/fluid/hydro_passes.axle:99`.
+- **Where:** `src/sim/fluid/shallow/grid/hydro_grid.axle:381`, `src/sim/fluid/shallow/grid/hydro_passes.axle:99`.
 - **Docs:** `doc/spec/fluid.md` ("Activity and sleeping").
 
 ### S-31. I want the same water on one thread or on eight, bit for bit
@@ -342,7 +342,7 @@ lists them.
 - **Instructions:** `HydroKernel` is a dispatcher kernel (a pool serves one kernel for life) with stages Faces, Scale, Update, Surface, SettleFoam, Fly; grain 4 tiles (about 1000 cells) or 2048 particles per chunk (`hydro_runner.axle:18-22,25-43`). Rule learned in the doc: never copy a `Shared<...>` into a local inside worker code (the count is not atomic; it crashed once) (`doc/spec/fluid.md:66-69`).
 - **Cost:** speed-up measured 64 -> 13.8 ms per million cell-steps from 1 to 8 workers (4.6x) (`doc/spec/fluid.md:122-123`).
 - **Why this and not another:** the contract is the job library's (`core/jobs/kernel`), cited at `hydro_runner.axle:5-9`.
-- **Where:** `src/sim/fluid/hydro_runner.axle:46` (`HydroKernel`), `:95` (`HydroRunner`).
+- **Where:** `src/sim/fluid/shallow/hydro_runner.axle:46` (`HydroKernel`), `:95` (`HydroRunner`).
 - **Docs:** `doc/spec/fluid.md` ("Passes of a substep"); `doc/handbook/engine/01-job-pool.md` for the pool itself (not read for this file).
 
 ### S-32. I want walls, open outfalls and water edits (pour, fill a basin, inflows, sinks)
@@ -351,7 +351,7 @@ lists them.
 - **Instructions:** `fillGhosts` refills the 2-cell ring every substep (O(perimeter)); `fillBasin` allocates `seen` and `queue` of the grid size.
 - **Cost:** O(perimeter) per substep for ghosts; O(K) for `fillBasin`; inflow O(block) per port per substep.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/fluid/hydro_grid.axle:291-362`, `src/sim/fluid/hydro_sources.axle:133`, `src/sim/fluid/hydro_world.axle:336,427,445,465`.
+- **Where:** `src/sim/fluid/shallow/grid/hydro_grid.axle:291-362`, `src/sim/fluid/shallow/grid/hydro_sources.axle:133`, `src/sim/fluid/shallow/hydro_world.axle:336,427,445,465`.
 - **Docs:** `doc/spec/fluid.md` ("HydroWorld: design" call list); formulas MISSING.
 
 ### S-33. I want water that is accounted for: where every cubic metre is
@@ -360,7 +360,7 @@ lists them.
 - **Instructions:** `ledger()` returns a `HydroLedger` with `residual()`; sums are f64; parcels keep the remainder of an f32 rounding in an f64 carry (`hydro_lips.axle:23-26`).
 - **Cost:** O(K) to sum the grid (`volume()`); the other terms are running sums.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/fluid/hydro_world.axle:1006-1030`, `src/sim/fluid/hydro_grid.axle:434-470`.
+- **Where:** `src/sim/fluid/shallow/hydro_world.axle:1006-1030`, `src/sim/fluid/shallow/grid/hydro_grid.axle:434-470`.
 - **Docs:** `doc/spec/fluid.md` ("Books", "Deposits").
 
 ### S-34. I want a waterfall: water that leaves a cliff as a falling curtain and lands in a pool
@@ -369,7 +369,7 @@ lists them.
 - **Instructions:** `detect` scans every face once (O(K), allocates the lip arrays) on bed change; `launch` runs every substep over the lips; each layer is flown for the time it has been due, so the curtain has no hole whatever the step (`hydro_lips.axle:21-23`).
 - **Cost:** particles alive per metre of crest ~ fallTime x landingSpeed / spacing^2: about 580 for a 10 m fall at 0.5 m (9.2 k for a 16 m crest) (`doc/spec/fluid.md:85-91`); 93 761 particles falling cost 0.47 ms per substep on 8 workers (grid included), 5.2 ms per million particle-steps; 38 bytes a particle (`doc/spec/fluid.md:124-128,114-115`). `setBedAt` re-detects every lip: fine for edits, not per frame (`doc/spec/fluid.md:266`).
 - **Why this and not another:** "A heightfield cannot make a falling sheet of water" (`hydro_lips.axle:3`).
-- **Where:** `src/sim/fluid/hydro_lips.axle:91` (`detect`), `:261` (`launch`), `:310` (`release`), `:348` (`launchLayers`).
+- **Where:** `src/sim/fluid/shallow/airborne/hydro_lips.axle:91` (`detect`), `:261` (`launch`), `:310` (`release`), `:348` (`launchLayers`).
 - **Docs:** `doc/spec/fluid.md` ("Overfall").
 
 ### S-35. I want falling drops that slow in the air, break into spray and never lose water
@@ -378,7 +378,7 @@ lists them.
 - **Instructions:** `fly` writes only the slots of its own index range and records a fate (fly, land, split, leave); landing, splitting and compaction are serial in index order; the pool is compacted by moving the last particle into each hole: O(dead), no allocation (`hydro_particles.axle:23-27`).
 - **Cost:** O(P) per substep, f32; the pool is allocated once at `capacity` (100 000 default).
 - **Why this and not another:** not documented; the legacy engine uses the same drag law in f64 (S-49).
-- **Where:** `src/sim/fluid/hydro_particles.axle:259` (`fly`), `src/sim/fluid/hydro_air.axle:346` (`split`).
+- **Where:** `src/sim/fluid/shallow/airborne/hydro_particles.axle:259` (`fly`), `src/sim/fluid/shallow/airborne/hydro_air.axle:346` (`split`).
 - **Docs:** `doc/spec/fluid.md` ("Overfall").
 
 ### S-36. I want a falling parcel to land as a splash, a current and foam, with volume conserved
@@ -387,7 +387,7 @@ lists them.
 - **Instructions:** serial, in index order; dye fractions are returned where the parcel lands (`:198-201`).
 - **Cost:** O(landings) per substep; a crown makes O(children) new parcels (bounded by the pool).
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/fluid/hydro_air.axle:163` (`land`), `:293` (`crown`).
+- **Where:** `src/sim/fluid/shallow/airborne/hydro_air.axle:163` (`land`), `:293` (`crown`).
 - **Docs:** `doc/spec/fluid.md` ("Overfall").
 
 ### S-37. I want white froth at the foot of a fall, without losing water
@@ -396,7 +396,7 @@ lists them.
 - **Instructions:** scatter from a stateless hash of the landing number and the parcel (so 1 and N workers agree); `aerationPerStep` 60 000 launches per substep and `aerationCapacity` 150 000 parcels bound the cost; at the cap the landing simply keeps its water.
 - **Cost:** 38 + 4 (life) + 4 per tracer bytes per parcel, pooled once (150 000 parcels about 6 MB, 8 MB with 4 tracers); measured on the 12 m fall (12 m3/s, 8 workers): up to 10 517 aerated parcels, 0.459 ms per substep against 0.359 without the emitter; ledger residual 3.9e-6 m3 of 528 (`doc/spec/fluid.md:250-255`).
 - **Why this and not another:** the 4 % is "the order of the air a plunging jet entrains" (`hydro_params.axle:92-96`, citing Chanson's measurements of plunge pools).
-- **Where:** `src/sim/fluid/hydro_air.axle:210`, `:232` (`aerate`).
+- **Where:** `src/sim/fluid/shallow/airborne/hydro_air.axle:210`, `:232` (`aerate`).
 - **Docs:** `doc/spec/fluid.md` ("Aerated parcels").
 
 ### S-38. I want a jet, geyser or fountain that throws water in a cone and the water comes back
@@ -405,7 +405,7 @@ lists them.
 - **Instructions:** `draw` takes water from the cells around the vent limited by what they hold; `launch` flies each parcel for the time since it left (`hydro_vents.axle:290,322`).
 - **Cost:** at most `maxRate` x flightTime parcels alive per vent (flightTime = 2 speed/g for a vertical jet): about 60 k alive at 0.5 m3/s by default.
 - **Why this and not another:** a vent in the legacy engine builds a dense lattice with a dome (S-52); the doc plans to migrate the old geyser to `addVent` (`doc/spec/fluid.md:8-10,160-163`).
-- **Where:** `src/sim/fluid/hydro_vents.axle:221` (`run`), `:322` (`launch`), `src/sim/fluid/hydro_world.axle:485`.
+- **Where:** `src/sim/fluid/shallow/airborne/hydro_vents.axle:221` (`run`), `:322` (`launch`), `src/sim/fluid/shallow/hydro_world.axle:485`.
 - **Docs:** `doc/spec/fluid.md` ("Jets, edges and the readout").
 
 ### S-39. I want to colour water by origin (dye, pollution, a tributary) and track where it goes
@@ -414,7 +414,7 @@ lists them.
 - **Instructions:** tracers 0 to 8 (`HYDRO_TRACERS_MAX`); infiltration removes water without its dye so dye books are then not exact.
 - **Cost:** 12 bytes a cell and 4 a particle per tracer; "about 20 % more per cell-step with 4 tracers" (`doc/spec/fluid.md:114-115,198`).
 - **Why this and not another:** no limited second-order dye (a stated trade-off).
-- **Where:** `src/sim/fluid/hydro_passes.axle:221,302-325`, `src/sim/fluid/hydro_world.axle:283,943-999`.
+- **Where:** `src/sim/fluid/shallow/grid/hydro_passes.axle:221,302-325`, `src/sim/fluid/shallow/hydro_world.axle:283,943-999`.
 - **Docs:** `doc/spec/fluid.md` ("Dye tracers and compartments").
 
 ### S-40. I want floating objects (leaves, boats, markers) that ride the flow, fall over weirs and show trails
@@ -423,7 +423,7 @@ lists them.
 - **Instructions:** serial in index order on the calling thread; a ring of 128 positions per marker sampled every 0.25 s (`HYDRO_TRAIL_POINTS`).
 - **Cost:** O(drifters) per substep; about 1.6 kB per marker (trail 1536 B + 49 B), 3.3 MB for the default 2048 (`hydro_drifters.axle:25-29`).
 - **Why this and not another:** serial stepping is chosen because drifters are few: the result is trivially the same for any worker count (`:29-31`).
-- **Where:** `src/sim/fluid/hydro_drifters.axle:249` (`step`), `:329` (`normal`), `:337` (`diffusivity`), `src/sim/fluid/hydro_world.axle:863-932`.
+- **Where:** `src/sim/fluid/shallow/airborne/hydro_drifters.axle:249` (`step`), `:329` (`normal`), `:337` (`diffusivity`), `src/sim/fluid/shallow/hydro_world.axle:863-932`.
 - **Docs:** `doc/spec/fluid.md` ("Drifters").
 
 ### S-41. I want turbulence and foam fields to colour rapids and wakes
@@ -432,7 +432,7 @@ lists them.
 - **Instructions:** two stages because foam advects into a second buffer (`foamNext`, then `settleFoam`).
 - **Cost:** O(active cells) per substep, 12 bytes a cell (foam x2 + turbulence).
 - **Why this and not another:** not documented (constants have no derivation).
-- **Where:** `src/sim/fluid/hydro_passes.axle:387` (`surface`), `:436` (`carry`), `:460`.
+- **Where:** `src/sim/fluid/shallow/grid/hydro_passes.axle:387` (`surface`), `:436` (`carry`), `:460`.
 - **Docs:** MISSING (the constants and the shear formula are in no doc; `doc/spec/fluid.md` lists foam only as a feature).
 
 ### S-42. I want to read depth, surface, velocity, foam anywhere between cell centres
@@ -441,10 +441,10 @@ lists them.
 - **Instructions:** no allocation; points outside read the nearest edge cell.
 - **Cost:** O(1) per query.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/fluid/hydro_sample.axle:36,106,158`, `src/sim/fluid/hydro_world.axle:721-780`.
+- **Where:** `src/sim/fluid/shallow/grid/hydro_sample.axle:36,106,158`, `src/sim/fluid/shallow/hydro_world.axle:721-780`.
 - **Docs:** `doc/spec/fluid.md` ("Velocity readout").
 
-## Water in columns with particles: the legacy `FluidWorld` (`src/sim/fluid/fluid_*`)
+## Water in columns with particles: the legacy `FluidWorld` (`src/sim/fluid/column/**/fluid_*`)
 
 Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the engine for new work"; `fluid_*` is to be deleted once the geyser, river and intermittent examples migrate.
 
@@ -454,7 +454,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** two passes over a snapshot ("every velocity is computed from the same levels before any water moves, so the scan order cannot bias the flow"); every transfer subtracts from one column exactly what it adds to the other, so volume is conserved to rounding (`fluid_pipes.axle:1-34`). Levels are f64 "on purpose: conservation here is exact cancellation" (`fluid_field.axle:11-14`).
 - **Cost:** O(awake frontiers) per tick; one tick = `rules.dt` = 0.05 s by default (`fluid_rules.axle:41`). Phase order per tick: particles, vents, sources, pipes accelerate, diffuse, limit, apply, sinks, spills, infiltration, surface analysis (`fluid_world.axle:465-495`). No measured figure in the files read.
 - **Why this and not another:** the audit in `doc/spec/fluid.md:145-150` lists its weaknesses: "linearised ... no hydrostatic reconstruction", "waves in deep water are slowed by the stability cap instead of substepping" (S-28 replaces it).
-- **Where:** `src/sim/fluid/fluid_pipes.axle:56,107,140,170,271`, `src/sim/fluid/fluid_world.axle:483` (`flowColumns`).
+- **Where:** `src/sim/fluid/column/field/fluid_pipes.axle:56,107,140,170,271`, `src/sim/fluid/column/fluid_world.axle:483` (`flowColumns`).
 - **Docs:** `doc/spec/fluid.md` ("Audit of the legacy FluidWorld").
 
 ### S-44. I want a settled column world to cost almost nothing
@@ -463,7 +463,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** frontier ids are array indices (all east frontiers row by row, then all south ones), so a frontier's two columns are arithmetic; awake lists are `Vec<i32>` rebuilt each tick (`doc/spec/fluid.md:147-149`); stamps use `i64` where `i32` would do (same audit).
 - **Cost:** a settled world is "one list walk per tick".
 - **Why this and not another:** the stated trade: "sub-threshold water is left unpriced rather than simulated".
-- **Where:** `src/sim/fluid/fluid_tick.axle`, `src/sim/fluid/fluid_pipes.axle:56-105`.
+- **Where:** `src/sim/fluid/column/field/fluid_tick.axle`, `src/sim/fluid/column/field/fluid_pipes.axle:56-105`.
 - **Docs:** `doc/spec/fluid.md` (audit only).
 
 ### S-45. I want springs, drains, overflows, pistons and soaking ground in a column world
@@ -472,7 +472,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** sources spread over a block "not a point" so the surface is a plateau; spill is a loop until stable.
 - **Cost:** O(block) per source per tick; spill O(columns above the brim) per pass; soak O(width x depth) when on, free when off.
 - **Why this and not another:** "a strong point source builds a hydraulic cone that no pool has" (`fluid_emitters.axle:7-9`).
-- **Where:** `src/sim/fluid/fluid_emitters.axle:28,99,158,210`, `src/sim/fluid/fluid_world.axle:153-163`.
+- **Where:** `src/sim/fluid/column/field/fluid_emitters.axle:28,99,158,210`, `src/sim/fluid/column/fluid_world.axle:153-163`.
 - **Docs:** MISSING.
 
 ### S-46. I want an object that hits water to displace it, shove it and throw spray
@@ -481,7 +481,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** `displace`, `push`, `thin`, `wake` over the block; randomness from a `Pcg32` seeded by the world.
 - **Cost:** O(footprint) per impact.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/fluid/fluid_impact.axle:94`, `src/sim/fluid/fluid_world.axle:344`.
+- **Where:** `src/sim/fluid/column/exchange/fluid_impact.axle:94`, `src/sim/fluid/column/fluid_world.axle:344`.
 - **Docs:** MISSING.
 
 ### S-47. I want splashing, throwing, pouring water as a real fluid of particles that does not compress
@@ -490,7 +490,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** per tick: predict (gravity), spatial sort, neighbour lists (at most 48 per particle), `iterations` (default 3) x [multipliers, deltas, displace], velocities, viscosity and cohesion, fates; all Jacobi (read old positions, write all deltas, then apply) so a particle's update is independent of order and thread (`fluid_liquid.axle:1-30`, `fluid_runner.axle:28-57`).
 - **Cost:** O(iterations x P x 48) neighbour work per tick; pool default capacity 30 000 liquid, 200 000 spray (`fluid_particle_params.axle:28,80`); pool arrays are f64, 68 bytes a particle (six position/velocity, radius, age, fate) before solver scratch (`fluid_pool.axle:41-50`). No measured figure in the files read.
 - **Why this and not another:** SPH needs a time step bounded by the speed of sound ("a geyser throws water at 30 cells per second on a world that ticks at 20 Hz: SPH would need a dozen substeps or a soft, spongy fluid"); FLIP "needs a background grid of the whole volume ... which fights a world of columns"; PBF is "unconditionally stable at any speed, one parameter (the iteration count) trades stiffness for cost" (`fluid_liquid.axle:1-14`).
-- **Where:** `src/sim/fluid/fluid_liquid.axle:253` (`predict`), `:333` (`multipliers`), `:387` (`deltas`), `:437` (`displace`), `:463` (`settle`), `:510` (`soften`), `:584` (`decide`).
+- **Where:** `src/sim/fluid/column/particle/fluid_liquid.axle:253` (`predict`), `:333` (`multipliers`), `:387` (`deltas`), `:437` (`displace`), `:463` (`settle`), `:510` (`soften`), `:584` (`decide`).
 - **Docs:** `doc/spec/fluid.md` (audit mentions it only); formulas MISSING.
 
 ### S-48. I want to find the neighbours of a particle in constant time without a hash map's order dependence
@@ -499,7 +499,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** count, prefix-sum, scatter in index order, shift starts back (`:77-106`); one thread; the order depends on positions alone.
 - **Cost:** O(P + buckets) per build with 131 072 buckets (starts array of that size + 1, i32); a query visits 27 buckets.
 - **Why this and not another:** "A hash map would iterate in an order that depends on its history; this cannot."
-- **Where:** `src/sim/fluid/fluid_grid.axle:66,77`.
+- **Where:** `src/sim/fluid/column/particle/fluid_grid.axle:66,77`.
 - **Docs:** MISSING.
 
 ### S-49. I want fine spray that hangs in the air and big drops that fly far
@@ -508,7 +508,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** no neighbour lookups, so any thread can fly any slice.
 - **Cost:** O(P_spray) per tick; spray capacity 200 000 by default.
 - **Why this and not another:** not documented. The metric engine uses the same law (S-35).
-- **Where:** `src/sim/fluid/fluid_aloft.axle:40` (`flySpray`).
+- **Where:** `src/sim/fluid/column/particle/fluid_aloft.axle:40` (`flySpray`).
 - **Docs:** MISSING.
 
 ### S-50. I want water and particles to exchange volume (landing, splash, breakup, breaking crests) with the books closed
@@ -517,7 +517,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** serial in index order; fates written by the parallel kernels are acted on in `settle`, then pools are compacted preserving order; a spawn into a full pool keeps the water ("costs fidelity and never water") (`fluid_spawn.axle:1-7`).
 - **Cost:** O(P) per tick for `settle`, O(columns) for the surface analysis when on.
 - **Why this and not another:** "A heightfield cannot overturn, jet or foam, so the standard way to fake what it cannot hold is to take the water out of the columns exactly where the real surface would have left them" (`fluid_emit.axle:3-6`).
-- **Where:** `src/sim/fluid/fluid_coupling.axle:106,163,193`, `src/sim/fluid/fluid_emit.axle:50,85,128`.
+- **Where:** `src/sim/fluid/column/exchange/fluid_coupling.axle:106,163,193`, `src/sim/fluid/column/exchange/fluid_emit.axle:50,85,128`.
 - **Docs:** MISSING.
 
 ### S-51. I want to know where a surface is breaking, and draw foam and turbulence on it
@@ -526,7 +526,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** serial sweeps in column order; skipped while nothing moves and nothing is foamy (`fluid_world.axle:519-540`).
 - **Cost:** O(columns) per tick when busy; f32 fields.
 - **Why this and not another:** "stand-ins for physics a heightfield cannot hold".
-- **Where:** `src/sim/fluid/fluid_surface.axle:145,177`, `src/sim/fluid/fluid_foam.axle:90`.
+- **Where:** `src/sim/fluid/column/exchange/fluid_surface.axle:145,177`, `src/sim/fluid/column/exchange/fluid_foam.axle:90`.
 - **Docs:** MISSING.
 
 ### S-52. I want a geyser: a dome of water that bulges, then a dense column that erupts and breaks into a fan
@@ -535,7 +535,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** lattice laid with the population's serial `Pcg32`, in vent order.
 - **Cost:** O(particles born per tick); bounded by the liquid pool.
 - **Why this and not another:** "A geyser is not a faster fountain." The doc plans to replace it by `HydroWorld::addVent` (S-38).
-- **Where:** `src/sim/fluid/fluid_vent.axle:215` (`apply`), `:244` (`dome`).
+- **Where:** `src/sim/fluid/column/exchange/fluid_vent.axle:215` (`apply`), `:244` (`dome`).
 - **Docs:** `doc/spec/fluid.md` ("Jets, edges and the readout" names the planned migration).
 
 ### S-53. I want random numbers in a parallel kernel that do not depend on which thread draws
@@ -544,7 +544,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** pure functions, no state.
 - **Cost:** O(1) per draw.
 - **Why this and not another:** "A parallel kernel cannot share a `Pcg32`: which thread draws first would decide who gets which number."
-- **Where:** `src/sim/fluid/fluid_noise.axle:26,37,50,73`.
+- **Where:** `src/sim/fluid/column/**/fluid_noise.axle:26,37,50,73`.
 - **Docs:** MISSING.
 
 ### S-54. I want to feed a terrain to the water, and read columns between centres
@@ -553,7 +553,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** `FluidStencil` + `blend` / `blendF32`; no allocation.
 - **Cost:** O(1) per read; O(width x depth) to bake a ground.
 - **Why this and not another:** "Bilinear is the cheapest reading that is continuous".
-- **Where:** `src/sim/fluid/fluid_world.axle:110,123`, `src/sim/fluid/fluid_sample.axle:63,105`, `src/sim/fluid/fluid_ground.axle`.
+- **Where:** `src/sim/fluid/column/fluid_world.axle:110,123`, `src/sim/fluid/column/field/fluid_sample.axle:63,105`, `src/sim/fluid/column/field/fluid_ground.axle`.
 - **Docs:** MISSING.
 
 ---
@@ -566,7 +566,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** floats in `malloc` arrays: `times` and `values` (3 per key; cubic keys use in-tangent, value, out-tangent = 9 floats; the track allocates 9 per key whatever the interpolation, `vec3_track.axle:17-21,37`).
 - **Cost:** O(log keys) per query; memory per key 4 + 36 bytes allocated for vectors (the cubic size) and 4 + 48 for rotations (12 floats) (`quat_track.axle:13-18,33`).
 - **Why this and not another:** "a track of thousands of keys costs the same as one of two" (`vec3_track.axle:1-9`).
-- **Where:** `src/sim/animation/vec3_track.axle:114` (`sample`), `src/sim/animation/track_math.axle:75,99`.
+- **Where:** `src/sim/animation/clip/vec3_track.axle:114` (`sample`), `src/sim/animation/clip/track_math.axle:75,99`.
 - **Docs:** MISSING.
 
 ### S-56. I want rotations between keys to take the short way round and stay unit length
@@ -575,7 +575,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** keys are normalised in `setKey`.
 - **Cost:** O(log keys) + one slerp (UNVERIFIED cost of `Quat::slerp`, outside the zone).
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/animation/quat_track.axle:116,142`.
+- **Where:** `src/sim/animation/clip/quat_track.axle:116,142`.
 - **Docs:** MISSING.
 
 ### S-57. I want a clip clock that loops, clamps, and stays exact after hours of play
@@ -584,7 +584,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** none beyond the arithmetic.
 - **Cost:** O(1).
 - **Why this and not another:** "wrapClock ... stays exact after hours of play" (`animation_clip.axle:139`).
-- **Where:** `src/sim/animation/animation_clip.axle:140` (`wrapClock`), `src/sim/animation/track_math.axle:53`.
+- **Where:** `src/sim/animation/clip/animation_clip.axle:140` (`wrapClock`), `src/sim/animation/clip/track_math.axle:53`.
 - **Docs:** MISSING.
 
 ### S-58. I want a clip to write its animation into a pose, leaving the bones it does not animate alone
@@ -593,7 +593,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** `channelOf(bone)` is a linear search (`:125-132`); `addChannel` refuses a second channel for a bone; the clip's length grows to the last key.
 - **Cost:** O(channels x log keys) per sample; `translationAt` and `rotationAt` pay an extra O(channels) search.
 - **Why this and not another:** "start from the bind pose (or from another animation) and the bones the clip does not animate keep their values".
-- **Where:** `src/sim/animation/animation_clip.axle:64,194`.
+- **Where:** `src/sim/animation/clip/animation_clip.axle:64,194`.
 - **Docs:** MISSING.
 
 ### S-59. I want model-space and skinning matrices from local bone transforms
@@ -602,7 +602,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** bones are stored parent before child ("a bone's parent has a smaller index", `skeleton.axle:1-6`); `Pose` keeps `local`, `model`, `skin` arrays of count + 1.
 - **Cost:** O(bones) per `update`, one `Mat4` multiply x2 per bone; memory per bone: a `Transform` plus two `Mat4` (sizes UNVERIFIED). `modelTransform(bone)` is O(depth).
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/animation/pose.axle:89,101`, `src/sim/animation/skeleton.axle`.
+- **Where:** `src/sim/animation/rig/pose.axle:89,101`, `src/sim/animation/rig/skeleton.axle`.
 - **Docs:** MISSING.
 
 ### S-60. I want to skin a mesh on the CPU (tools, picking, tests)
@@ -611,7 +611,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** flat arrays: 3 floats per vertex, 4 joints and 4 weights per vertex; one pass.
 - **Cost:** O(V x 4) matrix-point products.
 - **Why this and not another:** "For skinning on the GPU the same matrices go to the vertex shader; this helper serves tools, tests, picking and CPU-only builds."
-- **Where:** `src/sim/animation/skinning.axle:26,58`.
+- **Where:** `src/sim/animation/rig/skinning.axle:26,58`.
 - **Docs:** MISSING.
 
 ### S-61. I want a character that crossfades between idle, walk and run driven by parameters
@@ -629,7 +629,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** all functions write into `out`, which may be one of the inputs; `BoneMask::subtree` uses `isInSubtree` per bone, O(bones x depth).
 - **Cost:** O(bones) per blend.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/animation/pose_blend.axle:26,34,43,52`, `src/sim/animation/bone_mask.axle:26`.
+- **Where:** `src/sim/animation/rig/pose_blend.axle:26,34,43,52`, `src/sim/animation/rig/bone_mask.axle:26`.
 - **Docs:** MISSING.
 
 ### S-63. I want a footstep or hit event to fire exactly once per pass, also across the loop point
@@ -638,7 +638,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** markers are kept sorted (insertion with shift, O(n) per add, `animation_clip.axle:218-235`); results go to an `EventBuffer` (ids i32, times f64, start room 16 doubling).
 - **Cost:** O(passes x markers) per update (several whole loops in one step make several passes).
 - **Why this and not another:** "Half-open means a marker ... is reported by the next step, never twice and never lost" (`clip_events.axle:6-8`).
-- **Where:** `src/sim/animation/clip_events.axle:20`, `src/sim/animation/event_buffer.axle`.
+- **Where:** `src/sim/animation/clip/clip_events.axle:20`, `src/sim/animation/clip/event_buffer.axle`.
 - **Docs:** MISSING.
 
 ### S-64. I want a walk cycle to move the character, not slide its feet (root motion)
@@ -647,7 +647,7 @@ Cell units, f64. `doc/spec/fluid.md:1-12` marks it frozen: "`HydroWorld` is the 
 - **Instructions:** a loop `while (whole > 0)` adds one cycle per remaining loop (O(loops) in one step).
 - **Cost:** O(log keys) per `span`, two spans per step.
 - **Why this and not another:** "the game moves the character body by that amount, and `lockRoot` removes the same movement from the pose so it is not applied twice".
-- **Where:** `src/sim/animation/root_motion.axle:54,88`.
+- **Where:** `src/sim/animation/clip/root_motion.axle:54,88`.
 - **Docs:** MISSING.
 
 ### S-65. I want an arm or leg to reach a target with a pole vector (two-bone IK)
@@ -837,7 +837,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** every change bumps `revision` (`changes`); cells are row-major `i32` (two arrays: cost, blocks, 8 bytes a cell).
 - **Cost:** O(rect area) per block/unblock; O(1) queries.
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/navigation/grid_map.axle:39,118,158,229`.
+- **Where:** `src/sim/navigation/grid/grid_map.axle:39,118,158,229`.
 - **Docs:** MISSING.
 
 ### S-85. I want a path across a grid without visiting every cell (A*)
@@ -846,7 +846,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** neighbours in fixed order; `g`, `parent`, `seen`, `closed` are `i32[K]` each (16 bytes a cell), stamped with `run` instead of cleared, "so a query costs what it explores, not the size of the map" (`:253-254,313-352`); `find` allocates a `GridPath` and a reversed index array on the trace.
 - **Cost:** O(E log E) with E the cells expanded (`expanded()` counts them); worst case O(K log K); memory 16 bytes a cell + heap.
 - **Why this and not another:** the flow field (S-88) for many agents with one goal; the navmesh (S-89) for open space.
-- **Where:** `src/sim/navigation/grid_pathfinder.axle:304` (`find`), `:393` (`estimate`).
+- **Where:** `src/sim/navigation/grid/grid_pathfinder.axle:304` (`find`), `:393` (`estimate`).
 - **Docs:** MISSING.
 
 ### S-86. I want diagonal moves that never slip between two walls
@@ -855,7 +855,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** two extra `isWalkable` tests per diagonal.
 - **Cost:** O(1).
 - **Why this and not another:** "an agent cannot slip between two diagonal walls or graze a wall's corner" (`grid_map.axle:9-12`).
-- **Where:** `src/sim/navigation/grid_map.axle:166`.
+- **Where:** `src/sim/navigation/grid/grid_map.axle:166`.
 - **Docs:** MISSING.
 
 ### S-87. I want a grid path that is straight, not staircase-shaped
@@ -864,7 +864,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** for each anchor scan all later cells and test each: O(n) tests, each O(line length).
 - **Cost:** O(n^2 L) worst case for n path cells and line length L; cheap for short paths.
 - **Why this and not another:** "giving the corners of an any-angle route over the same cells" (`grid_path.axle:1-5`); theta* and jump point search are not used.
-- **Where:** `src/sim/navigation/grid_path.axle:502,520`, `src/sim/navigation/grid_line.axle:564`.
+- **Where:** `src/sim/navigation/grid/grid_path.axle:502,520`, `src/sim/navigation/grid/grid_line.axle:564`.
 - **Docs:** MISSING.
 
 ### S-88. I want fifty agents to head for the same goal with one computation
@@ -873,7 +873,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** `rebuild(map, goalXs, goalYs, count)` clears two arrays and sweeps; an agent then does a table lookup (`stepX`, `stepY`); `isStale(map)` compares the `revision`.
 - **Cost:** O(K log K) per rebuild; O(1) per agent per step; memory 8 bytes a cell (`dist`, `next`).
 - **Why this and not another:** "A* answers one agent's question; when fifty agents head for the same place, one sweep from the goal answers all of them".
-- **Where:** `src/sim/navigation/flow_field.axle:42` (`rebuild`), `:62` (`sweep`).
+- **Where:** `src/sim/navigation/grid/flow_field.axle:42` (`rebuild`), `:62` (`sweep`).
 - **Docs:** MISSING.
 
 ### S-89. I want a navigation mesh of convex polygons joined by doorways
@@ -882,7 +882,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** polygon data in `Vec`s of f32 and i32 (struct-of-arrays); `build()` links edges, lays out out-lists by counting, then freezes the mesh.
 - **Cost:** O(total edges) to build with a hash map; memory per directed portal: from, to, left xy, right xy, mid xy = 4 + 4 + 24 bytes.
 - **Why this and not another:** "big open rooms are one polygon, and agents move in straight lines inside it".
-- **Where:** `src/sim/navigation/navmesh.axle:131` (`addPolygon`), `:218` (`build`), `:469` (`makePortal`).
+- **Where:** `src/sim/navigation/mesh/navmesh.axle:131` (`addPolygon`), `:218` (`build`), `:469` (`makePortal`).
 - **Docs:** MISSING.
 
 ### S-90. I want a shortest route inside a mesh from point to point
@@ -891,7 +891,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** `locate` scans all polygons for start and goal (first containing, slack 1e-5 x edge length); `NavSearch` allocates three arrays of portals + 1 per query plus a heap (`:43-76,334-377`).
 - **Cost:** O(P log P) with P portals explored, plus O(polygons x vertices) to locate and O(portals) to allocate per query: not "a query costs what it explores" (see Doubts).
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/navigation/navmesh.axle:347` (`findPath`), `:391` (`runSearch`).
+- **Where:** `src/sim/navigation/mesh/navmesh.axle:347` (`findPath`), `:391` (`runSearch`).
 - **Docs:** MISSING.
 
 ### S-91. I want to straighten a corridor of portals into the true shortest path
@@ -900,7 +900,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** portals as `f32[4 x n]`; the goal is a zero-width last portal; points closer than 1e-6 are merged (`nav_path.axle`).
 - **Cost:** O(portals) amortised per pull (restarts re-scan from the corner).
 - **Why this and not another:** not documented.
-- **Where:** `src/sim/navigation/funnel.axle:183` (`Funnel::pull`).
+- **Where:** `src/sim/navigation/mesh/funnel.axle:183` (`Funnel::pull`).
 - **Docs:** MISSING.
 
 ### S-92. I want a mesh made automatically from a walkability grid
@@ -909,7 +909,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** `owner` (i32 per cell) and `open` (bool per cell) arrays; a snapshot of the map: dynamic obstacles count as blocked, traversal costs are ignored.
 - **Cost:** O(K) scan plus O(rect side) per run; produces a handful of polygons for a large room instead of hundreds of cells (the file's claim); the cover is greedy, not minimal.
 - **Why this and not another:** not documented (no optimal rectangle partition).
-- **Where:** `src/sim/navigation/navmesh_grid.axle:38` (`build`), `:75` (`scan`).
+- **Where:** `src/sim/navigation/mesh/navmesh_grid.axle:38` (`build`), `:75` (`scan`).
 - **Docs:** MISSING.
 
 ### S-93. I want the agents near a point without comparing every pair
@@ -918,7 +918,7 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 - **Instructions:** count, prefix sum, scatter (`rebuild`, `:455-481`, allocating a `fill` array of buckets + 1); buckets in row order, agents in index order, so results are reproducible.
 - **Cost:** O(N + buckets) per rebuild; O(buckets overlapped + agents found) per gather.
 - **Why this and not another:** "a game that already keeps its agents in the world's spatial index can hand `Steering::separation` the positions that index returns instead".
-- **Where:** `src/sim/navigation/neighbor_grid.axle:455,492`.
+- **Where:** `src/world/spatial/neighbor_grid.axle:455,492`.
 - **Docs:** MISSING.
 
 ### S-94. I want an agent to head for a point, or to stop on it without overshooting
@@ -1034,22 +1034,22 @@ The engine has no device: it renders blocks of stereo f32 into a buffer; a test,
 
 ## Doubts
 
-- Resolved: `src/sim/fluid/hydro_grid.axle:18-19` said "90 bytes" per cell; the listed items sum to 94, which `doc/spec/fluid.md:98-112` gives. The code comment now says 94.
+- Resolved: `src/sim/fluid/shallow/grid/hydro_grid.axle:18-19` said "90 bytes" per cell; the listed items sum to 94, which `doc/spec/fluid.md:98-112` gives. The code comment now says 94.
 - Resolved: `doc/spec/fluid.md:50` gave the substep without the floor; it now states `max(fastest, 1 m/s)` (`hydro_world.axle:42,533`).
 - Resolved: the `joint_solver.axle:1-6` header said "fed back as a velocity (Baumgarte)"; the bias enters only `iteratePosition` on the pseudo velocities (`:181-204`), never `iterate` (`:153-178`). The header now says split impulse.
 - Resolved: the `physics_query.axle:1-6` header said "after a cheap box test"; `raycast` (`:51-82`) calls `rayShape` for every live body with no box test (only `overlapInto` has one, `:244-260`). The header now says so.
 - `src/sim/kinetic/physics_world.axle:485-503` applies the torque but no gyroscopic term (w x I w); for bodies with unequal principal inertias spin about a non-principal axis is then not angular-momentum conserving (verified by reading only; no test run).
-- `src/sim/kinetic/sleeper.axle:71-72,124,148` and `physics_world.axle:513` allocate several O(N) arrays on every step, and `wakeIsland` scans all slots (`:25`): costs the CLAUDE.md hot-loop rules would flag; not wrong, but not "free": the header now says the per-step island bookkeeping still runs (`sleeper.axle:1-10`), and the allocations are still open (hot-loop rules).
-- `src/sim/animation/quat_track.axle:142-156` (cubic) blends the four-component Hermite without a shortest-arc sign flip between the two keys, unlike the `Linear` path; UNVERIFIED whether importers pre-flip the keys.
+- `src/sim/kinetic/solve/sleeper.axle:71-72,124,148` and `physics_world.axle:513` allocate several O(N) arrays on every step, and `wakeIsland` scans all slots (`:25`): costs the CLAUDE.md hot-loop rules would flag; not wrong, but not "free": the header now says the per-step island bookkeeping still runs (`sleeper.axle:1-10`), and the allocations are still open (hot-loop rules).
+- `src/sim/animation/clip/quat_track.axle:142-156` (cubic) blends the four-component Hermite without a shortest-arc sign flip between the two keys, unlike the `Linear` path; UNVERIFIED whether importers pre-flip the keys.
 - Resolved: `vec3_track.axle:17-18` said switching never needs a reallocation; `interp` is a constructor argument with no setter, so no switch happens and a `Step`/`Linear` track keeps 6 of 9 unused floats per key (layout uses stride 3, `:156-161`). The comment now says so. `quat_track.axle:13-15` does the same with 12 floats per key (not commented; open).
 - `src/sim/audio/audio_voice.axle:360-364` wraps a looping position by subtracting one loop length once; if the step per frame is longer than the loop (very short loop, high pitch) the position stays beyond the loop end: UNVERIFIED consequence (reads are folded by modulo in `fold`, `:287-301`, but `position` itself keeps growing).
 - Resolved: `navmesh.axle:231-252` pairs polygons in order: a third polygon on a shared edge becomes a new "owner" and is linked only when a fourth shares it; the mesh does not reject three. The comment now says so.
-- `src/sim/navigation/navmesh.axle:1-17` and `grid_pathfinder.axle:253-254` differ: the grid finder reuses stamped arrays so "a query costs what it explores", but `NavMesh::findPath` allocates `NavSearch` arrays of size portals + 1 and `locate` scans every polygon on each query (`:334-341,366`).
+- `src/sim/navigation/mesh/navmesh.axle:1-17` and `grid_pathfinder.axle:253-254` differ: the grid finder reuses stamped arrays so "a query costs what it explores", but `NavMesh::findPath` allocates `NavSearch` arrays of size portals + 1 and `locate` scans every polygon on each query (`:334-341,366`).
 - Resolved: `doc/guide/architecture.md:10` lists the six directories and no "gameplay"; `doc/guide/names.md:30` lacked `particles` and now has it.
 - Resolved: the `particles.axle` header wrote the exponential drag; the code (`:320`) and the handbook use the linear form clamped at zero, which zeroes the velocity at k dt >= 1. The header now says linear.
-- `src/sim/fluid/hydro_params.axle:139-141` documents the CFL limit as "positive below one half", while `checked()` replaces any value above 0.45 by 0.25 (`:228-230`).
-- `src/sim/kinetic/body_store.axle:289-298`: `remove` does not call `wakeIsland` on the removed body's island or clear its contacts; whether stale manifolds are harmless relies on the next `collide` rebuilding them: UNVERIFIED (not traced through `Sleeper.update` of a sleeping island that contained the removed body).
+- `src/sim/fluid/shallow/grid/hydro_params.axle:139-141` documents the CFL limit as "positive below one half", while `checked()` replaces any value above 0.45 by 0.25 (`:228-230`).
+- `src/sim/kinetic/body/body_store.axle:289-298`: `remove` does not call `wakeIsland` on the removed body's island or clear its contacts; whether stale manifolds are harmless relies on the next `collide` rebuilding them: UNVERIFIED (not traced through `Sleeper.update` of a sleeping island that contained the removed body).
 
 ## Summary of coverage
 
-All 100 entries come from the source files of `src/sim` that exist today: kinetic (S-01 to S-24: stepping, shapes, broad and narrow phase, contacts, joints, sleeping, queries, hash), `HydroWorld` (S-25 to S-42), the legacy `FluidWorld` (S-43 to S-54), animation (S-55 to S-67), audio (S-68 to S-83), navigation (S-84 to S-96) and particles (S-97 to S-100). Every file in the zone was opened; kinetic (except `debug_draw` and `joint_set`, read as headers and field lists), animation (all but the bodies of `pose`, `skeleton`, `bone_mask`, `event_buffer`, read in part), audio, navigation, particles, `hydro_flux`, `hydro_passes`, `hydro_runner` and `hydro_params` were read line by line, `hydro_grid` in part; for the large `hydro_world`, `hydro_lips`, `hydro_air`, `hydro_vents`, `hydro_drifters`, `hydro_sources`, `hydro_sample` and all `fluid_*` files I read the headers in full and the main kernels (`fluid_pipes`, `fluid_liquid`, `fluid_grid`, the substep and step of `hydro_world`, `fly`/`release`/`land`) but not every function: their constants and formulas are quoted from the places read, and the rest is attributed to the file headers and `doc/spec/fluid.md` (whose measured figures are quoted with their line numbers and were not re-measured; nothing was built or run). Not verified: sizes of `Shape`, `Vec<bool>`, `Transform` and `Mat4`; the internals of `Quat::slerp`, `Transform::lerp` and `hashCombine` (outside the zone); the WAV codec (`src/data/audio/wav.axle`); the `doc/guide` directory list (now matches the six directories, no "gameplay"); and any claim marked `UNVERIFIED` above. No test files were read, so "tested" statements come from `doc/spec/fluid.md`.
+All 100 entries come from the source files of `src/sim` that exist today: kinetic (S-01 to S-24: stepping, shapes, broad and narrow phase, contacts, joints, sleeping, queries, hash), `HydroWorld` (S-25 to S-42), the legacy `FluidWorld` (S-43 to S-54), animation (S-55 to S-67), audio (S-68 to S-83), navigation (S-84 to S-96) and particles (S-97 to S-100). Every file in the zone was opened; kinetic (except `debug_draw` and `joint_set`, read as headers and field lists), animation (all but the bodies of `pose`, `skeleton`, `bone_mask`, `event_buffer`, read in part), audio, navigation, particles, calx's `ShallowFace32`, `hydro_passes`, `hydro_runner` and `hydro_params` were read line by line, `hydro_grid` in part; for the large `hydro_world`, `hydro_lips`, `hydro_air`, `hydro_vents`, `hydro_drifters`, `hydro_sources`, `hydro_sample` and all `fluid_*` files I read the headers in full and the main kernels (`fluid_pipes`, `fluid_liquid`, `fluid_grid`, the substep and step of `hydro_world`, `fly`/`release`/`land`) but not every function: their constants and formulas are quoted from the places read, and the rest is attributed to the file headers and `doc/spec/fluid.md` (whose measured figures are quoted with their line numbers and were not re-measured; nothing was built or run). Not verified: sizes of `Shape`, `Vec<bool>`, `Transform` and `Mat4`; the internals of `Quat::slerp`, `Transform::lerp` and `hashCombine` (outside the zone); the WAV codec (`src/data/audio/wav.axle`); the `doc/guide` directory list (now matches the six directories, no "gameplay"); and any claim marked `UNVERIFIED` above. No test files were read, so "tested" statements come from `doc/spec/fluid.md`.

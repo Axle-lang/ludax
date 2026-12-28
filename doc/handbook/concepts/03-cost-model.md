@@ -88,7 +88,7 @@ The primary ray is half the frame, the display a quarter.
 | Sample shading | `O(1)`, plus one shadow ray `O(k)` outside the baked radius, plus one mirror ray for a smooth surface | none |
 | Fill | `O(1)` a pixel after its ray | 7 floats a sample: `7 P / s^2` |
 | Skyline rebuild | `O(C + B)` a frame, `C` chunks (625), `B` bearings (720) | `B` floats |
-| Skyline test | `O(1)`: two comparisons, or one `atan2Quick` in the horizon band | none |
+| Skyline test | `O(1)`: two comparisons, or one `FastMath32::atan2Coarse` in the horizon band | none |
 | Gap field of a section | `O(4096 * 7)` to build, `O(1)` to read | 1 byte a cell |
 | Temporal | `O(1)` a pixel | 10 floats a pixel, twice |
 | Bloom | `O(P / 4 * 5 * 2)` for the two blurs, `O(P / 16)` for the rest | `P` floats in all levels |

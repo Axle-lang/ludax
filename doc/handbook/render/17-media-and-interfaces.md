@@ -3,7 +3,7 @@
 ## 1. Contract
 
 What light does in and at the boundary of a medium is the engine's, once, for every renderer
-(`src/render/lux/medium`, `src/render/lux/look/lux_thin.axle`). A program traces the rays the library asks for through
+(`src/render/environment/medium`, `src/render/surface/look/lux_thin.axle`). A program traces the rays the library asks for through
 its own world; the library plans and combines. dusk's water, its view from under the surface and its portal run on it.
 
 | Module | Holds |
@@ -13,7 +13,7 @@ its own world; the library plans and combines. dusk's water, its view from under
 | `lux_immersion` | the eye inside a medium: `luxBoundaryDistance`, `luxExit` (Snell's window, the underside's mirror), `luxAcrossBoundary`, `luxDepthSource`; light reaching inside: `luxSunInside` (once a frame), `luxSunPath` |
 | `lux_thin` | a thin perforated surface: `luxFaceAxes`, `luxThinOnward` (the bent continuing ray), `luxThinSeen` (tint and emission) |
 
-The ocean's surface (FFT, cascades, footprint filtering) lives in `src/render/lux/fluid` (formerly `lux/water`).
+The ocean's surface (FFT, cascades, footprint filtering) lives in `src/render/environment/water` (formerly `lux/water`).
 
 ## 2. Why
 

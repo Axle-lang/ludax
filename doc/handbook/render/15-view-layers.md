@@ -8,7 +8,7 @@ an effect by hand:
 | Piece | Where | What it is |
 |---|---|---|
 | **Field** `LuxFieldTape`, `LuxField` | `src/core/field` (layer 1) | a function of a point and the time, built from a closed set of ops, evaluated with its exact gradient and filtered by the pixel's footprint |
-| **Look** `LuxLookBank`, `LuxFx` | `src/render/lux/look` (layer 5) | how a surface responds to fields: colour, glow, tilt, roughness, bend of what is seen through; bound to block ids |
+| **Look** `LuxLookBank`, `LuxFx` | `src/render/surface/look` (layer 5) | how a surface responds to fields: colour, glow, tilt, roughness, bend of what is seen through; bound to block ids |
 | **Particles** `PtcEffect` | `src/sim/particles` (layer 4) | a pool of plain arrays moved by a stack of closed ops, spawned deterministically |
 
 The fields sit in the core so that the simulation (particles, wind, later physics) reads the same functions as the
@@ -46,7 +46,7 @@ mark) and evaluates only those.
 
 A value read at a point turns its own gradient into the hit's through the transpose:
 `∂f/∂u = g_x J₀₀ + g_y J₁₀`, `∂f/∂v = g_x J₀₁ + g_y J₁₁`. `add`, `mul` and `remap` follow the sum, product and
-scale rules. Value noise has an exact gradient (`lux_noise`): with the fade `s(t) = t²(3 - 2t)`,
+scale rules. Value noise has an exact gradient (calx's `LatticeNoise32`): with the fade `s(t) = t²(3 - 2t)`,
 
 ```
 ∂n/∂x = s'(fx) ((b - a) + ((d - c) - (b - a)) s(fy)),   ∂n/∂y = s'(fy) (bottom - top),   s'(t) = 6t(1 - t)
@@ -133,7 +133,7 @@ looks if they changed. Per tick (60 a second): `emit`, then `step`. Per frame: `
 | Date | Change | Measured | Kept? |
 |---|---|---|---|
 | 2026-11-24 | design by three agents: architecture, research with patents, particles and wind | — | yes |
-| 2026-11-24 | fields in `core/field` with forward gradients and footprint fade; looks and bindings in `render/lux/look`; particles in `sim/particles`; 21 checks | portal look 112 ns a hit | yes |
+| 2026-11-24 | fields in `core/field` with forward gradients and footprint fade; looks and bindings in `render/surface/look`; particles in `sim/particles`; 21 checks | portal look 112 ns a hit | yes |
 | 2026-11-24 | dusk: obsidian, the portal on the pier, its look, its lamp, its motes; `--shot 5` | — | yes |
 
 Not built yet (the design's later steps): baking a field into a table each frame (the design's 0.10 ms instead of
@@ -142,6 +142,6 @@ lava as a look, motion vectors from the fields for the history.
 
 ## 8. Source
 
-`src/core/field/lux_noise.axle`, `src/core/field/lux_field.axle`, `src/render/lux/look/lux_look.axle`,
+calx's `LatticeNoise32`, `src/core/field/field.axle`, `src/render/surface/look/lux_look.axle`,
 `src/sim/particles/particles.axle`, `examples/rendering/dusk/src/render/looks.axle`, the worker's `thin`, the frame's
 `splat`, the session's `portalMotes`; checks in `tests/src/lux_field.axle`.

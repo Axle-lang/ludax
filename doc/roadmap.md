@@ -24,7 +24,8 @@ the limits of each part are written next to it, and in the part's own README or 
    a path-tracing reference for shortcuts is not written.
 5. **GPU**: Vulkan backend on smalt, lighting v2, shadow maps. [not started: blocked on offscreen render targets in
    smalt, which are an upstream change. The command stream and the render graph are the interface it will implement.]
-6. **Simulation** (layer 4): [done, with limits]
+6. **Simulation** (layer 4): [done, with limits]. `sim/kinetic` and `sim/fluid` are to move to a repository of their own: both import only
+   `core` and calx, and nothing in the engine may come to import them.
    - `kinetic` physics: sphere, box, capsule, plane; contact manifolds; sequential-impulse solver; ball-socket,
      distance and hinge joints; sleeping; ray and overlap queries; a state hash. Limits: no triangle meshes or
      continuous collision;
@@ -36,11 +37,11 @@ the limits of each part are written next to it, and in the part's own README or 
 7. **Runtime** (layer 6): [done, with limits] a game loop over a fixed step, typed settings with a text format and command
    line overrides, input snapshots with a replayable tape, an action map, a system scheduler. Limit: nothing is
    wired to a window; that is smalt's job.
-8. **Content** (layer 7):
-   - `voxel`: [partial] the lighting library and `voxel/world` (palette-compressed chunks, a seeded generator, a streamer
+8. **Worlds of cells**:
+   - `world/cells` and `render/light`: [partial] the cell lighting and the streamed world (palette-compressed chunks, a seeded generator, a streamer
      with bounded memory, an edit layer saved as region files, a greedy mesher, a light bridge, ray casts). Not yet: a
      game on top (block registry, textures, player physics, inventory), water flow, structures other than trees;
-   - `openworld`: [partial] cell streaming, an arcade vehicle model, missions, day/night and weather. Not yet: coupling
+   - open worlds (`world/streaming`, `sim/{vehicle,mission,environment}`): [partial] cell streaming, an arcade vehicle model, missions, day/night and weather. Not yet: coupling
      of vehicles to `kinetic`, streamed entities that are more than scenery, an actual game.
 9. **Ludax Studio**: scene editor, inspector, lighting debugger. [not started: it lives outside the runtime, on zaffre.
    The scene file format, the inspector text and `LightExplain` are the data it will show.]

@@ -8,12 +8,12 @@ those of the working tree when this file was written. Paths are relative to `src
 ## Zone and existing prose
 
 Files read (lines): `cmd/` cmd_codec 193, cmd_costs 123, cmd_stream 289; `cpu/` cpu_bvh 387, cpu_explain 136, cpu_kernel 379,
-cpu_renderer 450, cpu_shadow 132, cpu_surface 431, cpu_tris 720; `graph/` graph_graph 345, graph_plan 543, graph_record 121,
+cpu_renderer 450, cpu_shadow 132, cpu_surface 431, cpu_tris 720; `graph/` graph_graph 345, graph_plan 543,
 graph_report 153, graph_types 196; `light/` light_brdf 170, light_color 102, light_dfg 207, light_explain 98, light_irradiance 293,
 light_material 120, light_math 165, light_quadrature 87, light_sh 223, light_shade 237, light_sky 449, light_source 196,
 light_units 119, light_vndf 71; `scene/` scene_assets 114, scene_camera 192, scene_extract 240, scene_frame 184, scene_light 153,
-scene_material 92, scene_mesh 170, scene_shapes 267; `texture/` texture 276. Not read (called from the zone): `core/math`
-(Mat3/Mat4, Frustum, Aabb, Quatd, trig `sin`/`cos`/`sqrt`), `data/bytes` (`Crc32`, `ByteBuf`), `core/jobs`, `core/profile`,
+scene_material 92, scene_mesh 170, scene_record 121, scene_shapes 267; `texture/` texture 276. Not read (called from the zone): `core/math`
+(Mat3/Mat4, Frustum, Aabb, Quatd, trig `sin`/`cos`/`sqrt`), `core/bytes/byte_buf` (`Crc32`, `ByteBuf`), `core/jobs`, `core/profile`,
 `data/image`.
 
 Existing prose: `doc/spec/rendering.md` (94 lines: data flow, command stream table, graph rules, backend contract, one paragraph on the
@@ -42,7 +42,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 
 ### R-02. I want to save, send or replay a recorded frame as bytes and refuse a damaged file instead of half-building a stream
 - **Means:** `CmdCodec::encode/decode`: magic "LXCS", version, count n, n records of 8 little-endian words, CRC-32 of everything before it. Decode checks, in order: length >= 16, magic, version, `n in [0, 1e8]` and `len == 12 + 32n + 4`, checksum, then every opcode; on any failure the target stream is left empty and a reason string is returned.
-- **Mathematics:** CRC-32 over the first `len - 4` bytes (polynomial and table are in `data/bytes`, not read: `UNVERIFIED`). Size = 12 + 32 n + 4 bytes.
+- **Mathematics:** CRC-32 over the first `len - 4` bytes (polynomial and table are in `core/bytes/byte_buf`, not read: `UNVERIFIED`). Size = 12 + 32 n + 4 bytes.
 - **Instructions:** `pushLe32` per word; `encode` is a pure function of the stream, so equal streams give equal bytes; the exact-length test happens before the CRC so a bad count cannot size a buffer.
 - **Cost:** O(n) time and 32 n + 16 bytes (the encoder reserves 4 spare bytes: `12 + 32n + 4 + 4`). No measured figure.
 - **Why this and not another:** header: a frame "can be saved, diffed, sent to another process or replayed against a different backend". Alternatives (text, no checksum) not discussed.
@@ -408,7 +408,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 - **Instructions:** one linear scan with `runEnd`; relies on the extractor's sort to make equal state adjacent (R-45).
 - **Cost:** O(I) per Forward pass; draw calls = number of runs, which is the number of distinct (material, mesh) groups plus the splits caused by blended instances (derived).
 - **Why this and not another:** not documented (batching is the stated purpose of the sort in `scene_extract`).
-- **Where:** `graph/graph_record.axle:1-12,38-120`.
+- **Where:** `scene/scene_record.axle:1-12,38-120`.
 - **Docs:** `doc/spec/rendering.md:17-22`.
 
 ### R-41. I want to read a frame plan and its cost as text that compares byte for byte across runs
@@ -493,7 +493,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 
 ---
 
-## Deterministic numerics and quadrature (`light/light_math.axle`, `light/light_quadrature.axle`)
+## Deterministic numerics and quadrature (`light/light_math.axle`, calx's `GaussRule`)
 
 ### R-49. I want exp, log and pow that give the same bits on every machine and can be translated to a shader
 - **Means:** `lightExp2`, `lightLog2`, `lightPow`, `lightExp` (and the f64 `lightExp2D`) computed in f64 from IEEE additions and multiplications only. The shading functions are written in a restricted subset of Axle (free functions on f32/i32/bool/Vec3, no allocation, constant loop bounds, guarded divisions) so a later tool can translate them to GLSL.
@@ -505,17 +505,17 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 - **Docs:** `doc/spec/lighting-math.md:85-91` (one line, no term counts); the subset rules appear only in the file header.
 
 ### R-50. I want integrals over directions done exactly and reproducibly, without a pasted table of nodes
-- **Means:** `LightGauss`: Gauss-Legendre nodes and weights computed by Newton's method on the Legendre polynomial.
+- **Means:** `GaussRule`: Gauss-Legendre nodes and weights computed by Newton's method on the Legendre polynomial.
 - **Mathematics:** nodes are the roots of P_n; the start is x_i = cos(pi (i + 3/4)/(n + 1/2)); P_n by the three-term recurrence k P_k = (2k - 1) x P_{k-1} - (k - 1) P_{k-2}; derivative P_n' = n (x P_n - P_{n-1})/(x^2 - 1); iterate x <- x - P_n/P_n' until |step| < 1e-15 (at most 60 steps, "about four" in practice); weight w = 2 / ((1 - x^2) P_n'^2). A rule of n nodes is exact for polynomials of degree 2n - 1.
 - **Instructions:** f64 throughout, deterministic `cosD` for the start; `at(i, a, b)` and `scaled(i, a, b)` map a node and weight to [a, b].
 - **Cost:** O(n^2) per rule (n roots, a few steps, an O(n) recurrence each; derived). Measured by the suite (header): the weights sum to 2 within 4e-16; x^k integrates exactly up to degree 2n - 1 for n up to 64, error below 1e-14.
 - **Why this and not another:** header: "A node table pasted from a book is a table that can have a typo".
-- **Where:** `light/light_quadrature.axle:1-61`.
+- **Where:** calx's `GaussRule`.
 - **Docs:** `doc/spec/lighting-math.md:88-89` says the nodes are "tabulated" (see Doubts).
 
 ---
 
-## The specular and diffuse surface response (`light/light_brdf.axle`, `light_dfg.axle`, `light_vndf.axle`)
+## The specular and diffuse surface response (`light/light_brdf.axle`, calx's `DfgQuad`, `light_vndf.axle`)
 
 ### R-51. I want a rough-metal / plastic specular highlight that is physically shaped and symmetric in light and view
 - **Means:** Cook-Torrance with GGX distribution, height-correlated Smith visibility and Schlick Fresnel: f_s = D V F, times the multiple-scattering compensation (R-52).
@@ -536,12 +536,12 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 - **Docs:** `doc/spec/lighting-math.md:45-47`; `doc/handbook/render/05-shading.md:36-48`.
 
 ### R-53. I want the directional albedo of the specular lobe as a table, computed exactly instead of sampled
-- **Means:** `LightDfgTable`: a size x size table of (A, B) over (view cosine, roughness), each entry a Gauss-Legendre double integral in f64 over the half-vector domain; lookup is bilinear in sqrt(n.v) and roughness.
+- **Means:** `DfgQuad`: a size x size table of (A, B) over (view cosine, roughness), each entry a Gauss-Legendre double integral in f64 over the half-vector domain; lookup is bilinear in sqrt(n.v) and roughness.
 - **Mathematics:** E(mu, alpha) = integral over l of D V (n.l) dl; A = integral D V (1 - w) n.l dl, B = integral D V w n.l dl, w = (1 - v.h)^5, so albedo(F0) = F0 A + B. Change of domain to the half vector: dl = 4 (v.h) dh and D (n.h) dh = du dphi / (2 pi) with n.h^2 = (1 - u)/(1 + (alpha^2 - 1) u), giving A + B = (1/pi) integral_0^1 du integral_0^phi0 dphi 4 V (n.l)(v.h)/(n.h). The upper limit phi0 = pi where the circle of half-vectors is wholly above the horizon, otherwise phi0 = acos( n.v (1 - 2 n.h^2) / (2 n.h sin theta_v sin theta_h) ) (the lobe is symmetric in phi). The u range is cut at the two values where the horizon starts and stops clipping (theta_h between (pi/2 - theta_v)/2 and (pi/2 + theta_v)/2); inside that band a square-root singularity at the end of the phi range is tamed by u = lo + (hi - lo)(1 - cos(pi t))/2. Column i holds n.v = (i/(n-1))^2 (not below 1e-3), row j roughness j/(n-1).
-- **Instructions:** all f64; per entry two u-segments x `order` u-nodes x `order` phi-nodes; a fresh `LightGauss(order)` is built for every entry; the table is stored as `f32`.
+- **Instructions:** all f64; per entry two u-segments x `order` u-nodes x `order` phi-nodes; a fresh `GaussRule(order)` is built for every entry; the table is stored as `f32`.
 - **Cost:** default size 24, order 48 (`CpuSettings`): at most 2 * 48 * 48 = 4,608 integrand evaluations per entry, 576 entries, so at most 2,654,208 evaluations plus 576 rule builds at construction of every `CpuRenderer` (derived; no timing in the files read). Memory 24 * 24 * 2 * 4 = 4,608 B. Measured by the suite (header): order 32 versus 96 agree to 3e-7 for A and B at every node; the half-vector integral agrees with a brute-force midpoint integral over l to 1e-3 at alpha >= 0.09; bilinear lookup between nodes is within 2e-3 of direct quadrature.
 - **Why this and not another:** header: the half-vector domain "where the GGX lobe is wide for every alpha" gives "no horizon kink, no noise" and geometric convergence; a Monte Carlo estimate is rejected in `doc/spec/lighting-math.md:45-47`.
-- **Where:** `light/light_dfg.axle:1-24,26-207`; `cpu/cpu_renderer.axle:58-64,110-115`.
+- **Where:** calx's `DfgQuad`; `cpu/cpu_renderer.axle:58-64,110-115`.
 - **Docs:** `doc/spec/lighting-math.md:45-47`; `doc/handbook/render/05-shading.md:44`.
 
 ### R-54. I want a diffuse lobe choice between plain Lambert and a retro-reflective one that never gains energy
@@ -694,7 +694,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 ### R-69. I want the optical depth of an atmosphere along any ray, exactly, with no ray march
 - **Means:** the Chapman function by Gauss-Legendre quadrature on panels that follow the decay of its integrand.
 - **Mathematics:** for a species with scale height H and density rho0: tau = beta rho0 H exp(-h/H) Ch(X, chi), X = (R + h)/H, and Ch(X, chi) = integral_0^inf exp(X - sqrt(X^2 + 2 X s cos chi + s^2)) ds (s in scale heights): the optical depth towards space in units of the vertical optical depth at the point; Ch(X, 0) = 1; about 1/cos chi for a small angle; about sqrt(pi X/2) at the horizon (all in the file). The integral is cut where the exponent has fallen by 45 (e^-45 = 3e-20): reach = -X c + sqrt(X^2 c^2 + 90 X + 45^2), c = max(cos chi, 0); five panels with edges 0, reach/64, reach/16, reach/4, reach/2, reach, each 16 Gauss-Legendre nodes. Rayleigh: scale height 8 km, beta = (5.802, 13.558, 33.1) per megametre (about lambda^-4); Mie: 1.2 km, scatter 3.996 and extinction 4.44 per megametre, grey; planet radius 6,371 km, atmosphere top 80 km (coefficients after Hillaire 2020 per the code).
-- **Instructions:** f64 throughout; `lightExp2D` for the exponential; nodes computed once per sky (`LightGauss(16)`).
+- **Instructions:** f64 throughout; `lightExp2D` for the exponential; nodes computed once per sky (`GaussRule(16)`).
 - **Cost:** 5 x 16 = 80 integrand evaluations (an `exp2` series and a square root) per call. Measured elsewhere: the radiance integral over this model costs 0.16 ms a direction, 1.3 s for a 128 x 64 grid on one thread (`doc/handbook/render/06-sky.md:25-27`). Checks (suite, header): Chapman against a million-step trapezoid, secant law at small angles, the right-angle asymptotic series, continuity across the identity of R-70.
 - **Why this and not another:** header: "evaluated by Gauss-Legendre quadrature of that integral on panels that follow its decay, with no march and no noise".
 - **Where:** `light/light_sky.axle:1-26,38-62,152-179`.
@@ -712,7 +712,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 ### R-71. I want the colour of the sky along a view ray, with the right blue, red and extinction
 - **Means:** single scattering integrated along the view ray with a fixed Gauss-Legendre rule and cubic spacing; each sample takes the body's light attenuated on the way in, the scattering at that altitude and the loss on the way to the eye.
 - **Mathematics:** L = integral over s of E_top T(bodyTau + eyeTau - viewTau) (beta_R rho_R P_R + beta_M rho_M P_M) ds, tau per channel = beta_R * (R-depth) + beta_Mext * (M-depth), T = exp(-tau). Rayleigh phase P_R = 3/(16 pi) (1 + cos^2); Cornette-Shanks phase for Mie with g = 0.76: P_M = 3/(8 pi) (1 - g^2)(1 + cos^2) / ((2 + g^2)(1 + g^2 - 2 g cos)^1.5). Sample spacing s = reach t^3, ds = reach 3 t^2 w, t the Gauss node on [0, 1]; the points where the sun is hidden by the ground contribute nothing.
-- **Instructions:** per sample 4 Chapman calls (body and view direction, Rayleigh and Mie), 2 density exponentials; the view-ray rule `LightGauss(samples)` is built on every call.
+- **Instructions:** per sample 4 Chapman calls (body and view direction, Rayleigh and Mie), 2 density exponentials; the view-ray rule `GaussRule(samples)` is built on every call.
 - **Cost:** default 24 samples (`LSKY_VIEW_SAMPLES`), so about 24 x 4 x 80 = 7,680 + 160 integrand evaluations per body, and `skyRadianceWith` integrates the sun and the moon: about 15,700 (derived). Measured: 0.16 ms a direction (`06-sky.md:25-27`). Hence the sky is baked, not evaluated per pixel.
 - **Why this and not another:** the cubic spacing "packs the samples where the air is thick, near the eye" (comment).
 - **Where:** `light/light_sky.axle:1-26,110-150,292-364,371-380`.
@@ -761,8 +761,8 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 | Mip chain: alpha-weighted mean, odd sizes, 21.3 B per texel, trilinear level selection | `texture/texture.axle` | nothing |
 | Extraction sort key layout (20-bit fields, 2^62 blend flag, 1/16-unit depth steps) | `scene/scene_extract.axle` | `doc/spec/rendering.md:30-31` states the order, not the key |
 | Deterministic exp2/log2/pow: series lengths, error bounds, the "shading subset" rules | `light/light_math.axle` | `doc/spec/lighting-math.md:90-91` one line; the 8 subset rules only in the header |
-| DFG derivation (half-vector domain, horizon band, cosine substitution), build cost, accuracy figures | `light/light_dfg.axle` | `doc/spec/lighting-math.md:45-47` gives the idea; figures only in the header |
-| Gauss-Legendre rule computed by Newton | `light/light_quadrature.axle` | `doc/spec/lighting-math.md:88` says tabulated |
+| DFG derivation (half-vector domain, horizon band, cosine substitution), build cost, accuracy figures | calx's `DfgQuad` | `doc/spec/lighting-math.md:45-47` gives the idea; figures only in the header |
+| Gauss-Legendre rule computed by Newton | calx's `GaussRule` | `doc/spec/lighting-math.md:88` says tabulated |
 | Chapman panels and cut, view-ray rule, sun normalisation, ground model | `light/light_sky.axle` | `doc/spec/lighting-math.md:66-68` names the method; `06-sky.md` only quotes cost |
 | VNDF sampling and its checks | `light/light_vndf.axle` | `doc/spec/lighting-math.md:48-49` one line |
 | Specular ambient blend of sky and ground by roughness | `cpu/cpu_kernel.axle` | nothing |
@@ -779,8 +779,8 @@ be decided) and item 13 (the same constants in three files: a code change).
 - `light/light_irradiance.axle:55-71` documents `LightReason` as "Tested in this order" with the enum order None, Range, Mask, Excluded, Backface, Cone, Shadow; the code tests excluded, mask, range (`:224-236`), then cone, then backface (`:278-293`), and the doc of `lightIncidence` (`:245-249`) says "excluded, mask, range, cone, backface". The enum comment is stale (range, mask and excluded are in the wrong order and cone and backface are swapped).
 - `light/light_irradiance.axle:178-182` records that `doc/spec/lighting-math.md:28` ("C1 at the inner edge") is contradicted by the maths; the doc was not corrected.
 - `doc/spec/lighting-math.md:63-65` says SH projection is by "an equal-area grid"; `light/light_sh.axle:5-7` states the shipped rule is Gauss-Legendre x trapezoid because the midpoint rule on that grid measured 3e-4 off.
-- `doc/spec/lighting-math.md:88-89` says Gauss-Legendre "nodes tabulated"; `light/light_quadrature.axle:1-11` computes them by Newton's method and says tabulated nodes are the thing to avoid.
-- `doc/spec/lighting-math.md:45-47` says the albedo table is "stored as an asset"; `cpu/cpu_renderer.axle:114` builds it by quadrature at construction (24 x 24, order 48 by default) and `light/light_dfg.axle:13` says shaders "receive it as a texture".
+- `doc/spec/lighting-math.md:88-89` says Gauss-Legendre "nodes tabulated"; calx's `GaussRule` computes them by Newton's method and says tabulated nodes are the thing to avoid.
+- `doc/spec/lighting-math.md:45-47` says the albedo table is "stored as an asset"; `cpu/cpu_renderer.axle:114` builds it by quadrature at construction (24 x 24, order 48 by default) and calx's `DfgQuad` says shaders "receive it as a texture".
 - `doc/spec/lighting-math.md:12-13` promises a 683 lm/W constant "kept in one constant"; `light/light_units.axle` has none (the scale is pi / 100,000, `:17,38-40`).
 - `doc/spec/lighting-math.md:100-105` gives `exposure = 1/(1.2 * 2^EV100)` and a q = 0.65 derivation; `light/light_units.axle:97-100` computes `(100000/pi) / (1.2 * 2^EV)`, so the documented value differs by the scale factor 31,831; the auto-exposure histogram of the same section is not in this zone.
 - `scene/scene_material.axle:40` says the normal map is "stored linearly in 0..1", but `Texture` decodes every texture as sRGB (`texture/texture.axle:1-8,95-110`) and `cpu/cpu_surface.axle:383-390` re-encodes; the chain of mips is therefore averaged after an sRGB decode, which is not the average of the encoded vectors, and no comment says this is accepted.
