@@ -1,10 +1,11 @@
-# Problems glossary: `src/data` and `src/voxel`
+# Problems glossary: `src/data`, the cell world and its light
 
 "I want X" -> the mathematical or algorithmic means the code uses, and what it costs. Every statement below was read in
 the named file; a figure that could not be confirmed in code or in an existing document is marked `UNVERIFIED`. Costs
 are given in symbols (defined per entry); measured figures are quoted with their source (the test suites print
 `measured:` lines when run, and nothing was run to make this document, so only figures already written in `doc/` or
-in comments appear). Paths are relative to the repository root; `src/data/...` is layer 2, `src/voxel/...` layer 7.
+in comments appear). Paths are relative to the repository root; `src/data/...` is layer 2,
+`src/world/cells/...` layer 3, `src/render/light/...` layer 5.
 
 Existing documents referred to in the `Docs` lines:
 `doc/handbook/history/core-extraction.md` (API table of the extracted generic modules, lines 34-37), `doc/handbook/history/core-review.md` (review of
@@ -12,7 +13,7 @@ those modules with before/after timings, lines 285-308), `doc/handbook/render/02
 the renderer), `doc/handbook/render/09-baked-shadows.md` (the baked shell of the blockland renderer),
 `doc/handbook/render/13-dusk.md` and `doc/handbook/concepts/04-complexity-ledger.md` (memory of the flood),
 `doc/spec/lighting.md` and `doc/spec/lighting-math.md` (the plan of the lighting library). No chapter of the handbook is
-dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unless a document is named.
+dedicated to `src/data` or to `src/render/light/{flood,bake,cells}`; those entries say `MISSING` unless a document is named.
 
 ---------------------------------------------------------------------------------------------------------------
 
@@ -24,7 +25,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `get` tests `0 <= i < used` then `data[i] & 255`; `push` stores `v & 255` and doubles on full; `grow` copies byte by byte in a scalar loop; `pushRange` copies with one `memcpy` (`bytesCopy`); `reserve` + `raw()` + `setLen` let a decoder fill the storage directly.
 - **Cost:** `push` amortised O(1); `get`/`set` O(1) with a bounds test; `grow` O(used); 1 byte per element plus `room - used` slack; minimum room 16.
 - **Why this and not another:** not documented (comment: an index outside the buffer aborts like the core containers, so a decoder checks `len()` before trusting a size read from a file).
-- **Where:** `src/data/bytes.axle:57` (`ByteBuf`), `:41` (`bytesCopy`), `:133` (`pushRange`), `:224` (`grow`).
+- **Where:** `src/core/bytes/byte_buf.axle:57` (`ByteBuf`), `:41` (`bytesCopy`), `:133` (`pushRange`), `:224` (`grow`).
 - **Docs:** MISSING.
 
 ### D-02. I want to copy a run of bytes at memory speed, and to know when it is unsafe
@@ -33,7 +34,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** returns at once for `count <= 0`; aborts with `panicMsg` when either range leaves its array; the ranges must not overlap, so a LZ77 match whose distance is shorter than its length is copied by a forward byte loop instead.
 - **Cost:** O(count) at memcpy speed; no allocation.
 - **Why this and not another:** the comment on `bytesCopy` says overlapping matches must use a forward loop; the same rule is applied in `FastInflater` (D-13) and `Lz4` (D-16).
-- **Where:** `src/data/bytes.axle:41`.
+- **Where:** `src/core/bytes/byte_buf.axle:41`.
 - **Docs:** MISSING.
 
 ### D-03. I want the CRC-32 of a byte range
@@ -42,7 +43,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** 256-entry `i32` table built once per `Crc32` instance (256 x 8 steps); the loop reads each byte through `ByteBuf.get` (a bounds test per byte).
 - **Cost:** O(n) for `n` bytes; 1 KiB per instance. No measured figure.
 - **Why this and not another:** not documented (no slicing-by-4/8 variant exists in the code).
-- **Where:** `src/data/bytes.axle:235` (`Crc32`), `:255` (`sum`).
+- **Where:** `src/core/bytes/byte_buf.axle:235` (`Crc32`), `:255` (`sum`).
 - **Docs:** MISSING.
 
 ### D-04. I want the Adler-32 sum of a byte range (the trailer of a zlib stream)
@@ -51,7 +52,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** per byte one `get`, two additions and two `%` (no deferred reduction): the reduction is not batched.
 - **Cost:** O(n); two integer divisions per byte. No measured figure. `FastInflater` skips it by default (D-11) because "the check would cost as much as the decode" (`inflate_fast.axle:13`).
 - **Why this and not another:** not documented beyond that comment.
-- **Where:** `src/data/bytes.axle:265`.
+- **Where:** `src/core/bytes/byte_buf.axle:265`.
 - **Docs:** MISSING.
 
 ### D-05. I want to read and write text that is guaranteed well-formed UTF-8
@@ -60,7 +61,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `sequenceLength` returns 0 (bad) or 1..4; `isValidUtf8` steps by it; `fromBytes` writes U+FFFD for each bad sequence; `pushCodePoint` writes a code point or U+FFFD if it cannot be encoded.
 - **Cost:** O(n), no allocation in the validator.
 - **Why this and not another:** the strict check is for JSON; "the lenient ones (names inside a model) do not" need it (`text.axle:1-8`).
-- **Where:** `src/data/text.axle:92`, `:144`, `:36`, `:62`.
+- **Where:** `src/core/text/utf8.axle:92`, `:144`, `:36`, `:62`.
 - **Docs:** MISSING.
 
 ### D-06. I want to decode base64 (and `data:` URIs) from text that may contain line breaks
@@ -69,7 +70,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a per-character `digit` branch ladder (no table); `decodeFrom` starts at a byte offset so a `data:...;base64,` prefix is never copied; `dataUriStart` finds the payload.
 - **Cost:** O(n); output 3/4 of the input.
 - **Why this and not another:** not documented.
-- **Where:** `src/data/model/base64.axle:52` (`digit`), `:86` (`decodeFrom`), `:129` (`encode`), `:162` (`dataUriStart`).
+- **Where:** `src/core/text/base64.axle:52` (`digit`), `:86` (`decodeFrom`), `:129` (`encode`), `:162` (`dataUriStart`).
 - **Docs:** MISSING.
 
 ### D-07. I want the f32 value of 32 stored bits (and back) without a reinterpreting cast
@@ -78,7 +79,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `pow2` by square-and-multiply on `f64`; `isFinite` tests the exponent field `== 255`; infinities and NaNs read as 0.
 - **Cost:** `toF32` O(log |e|) (about 5 squarings); `bitsOf` O(|e|) loop iterations each calling `pow2` (near 1.0 it is 0-2 iterations; a value near `2^-17` takes about 17). No measured figure.
 - **Why this and not another:** safe Axle has no reinterpreting cast, as the header says (the NBT reader uses an `unsafe` one; see Doubts 1).
-- **Where:** `src/data/model/ieee.axle:26`, `:45`, `:50`, `:69`.
+- **Where:** `src/core/bytes/ieee.axle:26`, `:45`, `:50`, `:69`.
 - **Docs:** MISSING.
 
 ### D-08. I want to read or write a part of a big file without loading it
@@ -87,7 +88,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a failed open is a value (`isOpen` false, every call answers failure); `read` refuses `at + count > length` before touching the stream; the buffer `into` is caller-owned and reused (`reserve`, `setLen`); `write` extends the cached length when it writes past it.
 - **Cost:** one seek and one read per call, O(count); the cached `bytes` is not refreshed if another process changes the file (no refresh code exists).
 - **Why this and not another:** `DataFiles.read` reads whole files and "is wrong for a 38 MB archive" (`random_file.axle:3`).
-- **Where:** `src/data/archive/random_file.axle:86`, `:103`; whole-file form `src/data/files.axle:19`.
+- **Where:** `src/data/io/random_file.axle:86`, `:103`; whole-file form `src/data/io/files.axle:19`.
 - **Docs:** MISSING.
 
 ---------------------------------------------------------------------------------------------------------------
@@ -99,8 +100,8 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Mathematics:** a canonical code: with `count[l]` codes of length `l`, `first_l = (first_{l-1} + count_{l-1}) << 1`; a code `c` of length `l` is symbol `symbol[index_l + (c - first_l)]` when `c - first_l < count[l]` (`decode`). Over-subscription test `left = (left << 1) - count[l] < 0` (`construct`). Header: method `CMF & 15 == 8`, `(CMF*256 + FLG) % 31 == 0`, no preset dictionary; the trailer Adler-32 is checked.
 - **Instructions:** `bits(1)` per code bit (each a `ByteBuf.get`); every match is copied one byte at a time through `out.push(out.get(...))` (correct for overlapping matches); `zlib()` allocates a private copy of the input and a fresh output buffer; `maxOutput` caps the output.
 - **Cost:** O(n_out + total code bits); up to 15 `bits(1)` calls per symbol; allocation per call. No measured figure in code.
-- **Why this and not another:** the header: "short enough to check against the specification line by line". `doc/handbook/history/core-review.md:285-291` says it is kept only for `src/voxel/world/region.axle`, a game importer and two test checks until they migrate to `FastInflater::zlibVerified`.
-- **Where:** `src/data/image/inflate.axle:159` (`zlib`), `:267` (`construct`), `:304` (`decode`).
+- **Why this and not another:** the header: "short enough to check against the specification line by line". `doc/handbook/history/core-review.md:285-291` says it is kept only for `src/world/cells/chunk/chunk_region.axle`, a game importer and two test checks until they migrate to `FastInflater::zlibVerified`.
+- **Where:** `src/data/codec/inflate.axle:159` (`zlib`), `:267` (`construct`), `:304` (`decode`).
 - **Docs:** `doc/handbook/history/core-review.md:285-291` (status only).
 
 ### D-10. I want to decompress deflate data at hundreds of MB/s with no allocation once warm
@@ -109,7 +110,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** refill loop `while bc <= 56: bb |= byte << bc`; literal: one table load, store, `outLen++`; match: length base + extra bits, distance table load, `dist > outLen` check, then `memcpy` when `len <= dist && len >= 24` else a forward byte loop; a symbol it must give up (long code, little room) is un-read and passed to the careful `step`; three 1024-entry `i32` tables (literal, distance, code-length); the fixed-Huffman tables are kept between blocks (`fixedBuilt`).
 - **Cost:** O(n_out + n_in). Memory: 3 x 4 KiB tables, `input`/`output` work arrays of 64 KiB each at start (output doubles up to `maxOutput`, clamped to 2^30), plus one `memcpy` of input in and one of output out. Measured (`doc/handbook/history/core-review.md:296-297`): 515-530 MB/s on 4 MiB of text-like data (was 440 MB/s), 11 GB/s on long matches; `ZipReader` 2000 entries 312 MB/s (`:307`).
 - **Why this and not another:** `inflate_fast.axle:3-9` ("right for a PNG and wrong for a game that loads thousands of 100 KB chunks"); the `i8[]` of a `ByteBuf` cannot be stored in a field (double free), hence the two copies (`:252-254`).
-- **Where:** `src/data/image/inflate_fast.axle:650` (`codesFast`), `:499` (`decode`), `:389` (`construct`), `:435` (`fillTables`), `:284` (`refill`), `:312` (`room`).
+- **Where:** `src/data/codec/inflate_fast.axle:650` (`codesFast`), `:499` (`decode`), `:389` (`construct`), `:435` (`fillTables`), `:284` (`refill`), `:312` (`room`).
 - **Docs:** `doc/handbook/history/core-review.md:285-308` (figures), `doc/handbook/history/core-extraction.md:45-46`; the algorithm itself MISSING.
 
 ### D-11. I want raw deflate, zlib and gzip streams decoded by one core, with the checksum optional
@@ -118,7 +119,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** header checks inline; the gzip header is parsed by `gzipBodyStart` before `begin` (a bad header never reads a negative offset).
 - **Cost:** wrapper cost O(header); the verify adds one `adler32` pass (D-04).
 - **Why this and not another:** checksums are skipped by default "because a container with its own length framing already bounds the data" (`inflate_fast.axle:11-14`); PNG uses `zlibVerified` (`png.axle:185`).
-- **Where:** `src/data/image/inflate_fast.axle:163` (`raw`), `:170` (`zlib`), `:189` (`zlibVerified`), `:205` (`gzip`), `:218` (`gzipBodyStart`).
+- **Where:** `src/data/codec/inflate_fast.axle:163` (`raw`), `:170` (`zlib`), `:189` (`zlibVerified`), `:205` (`gzip`), `:218` (`gzipBodyStart`).
 - **Docs:** MISSING.
 
 ### D-12. I want a damaged or hostile compressed stream to fail instead of exhausting memory or aborting
@@ -127,7 +128,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a stored-block length is checked against its complement `len == inv ^ 0xFFFF`; distance checked `dist <= outLen`; dynamic header counts `<= 286` / `<= 30`; the end-of-block code must have a length.
 - **Cost:** a few compares per symbol or block.
 - **Why this and not another:** comments only.
-- **Where:** `src/data/image/inflate_fast.axle:96`, `:312`, `:356`; `src/data/image/inflate.axle:159`; `src/data/codec/lz4.axle:97` (`blockFits`).
+- **Where:** `src/data/codec/inflate_fast.axle:96`, `:312`, `:356`; `src/data/codec/inflate.axle:159`; `src/data/codec/lz4.axle:97` (`blockFits`).
 - **Docs:** MISSING.
 
 ### D-13. I want an LZ77 match that overlaps its own output to copy correctly and quickly
@@ -136,7 +137,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the threshold `len >= 24` (`FAST_INFLATER_BLOCK_COPY`; `LZ4_BLOCK_COPY = 16` for LZ4) decides when the call overhead pays.
 - **Cost:** O(len); the compiler already vectorises the byte loop on long runs (`doc/handbook/history/core-review.md:297`: 11 GB/s on long matches).
 - **Why this and not another:** comments at `inflate_fast.axle:729`, `lz4.axle:143`, `:180`.
-- **Where:** `src/data/image/inflate_fast.axle:729-737`; `src/data/codec/lz4.axle:180-188`.
+- **Where:** `src/data/codec/inflate_fast.axle:729-737`; `src/data/codec/lz4.axle:180-188`.
 - **Docs:** `doc/handbook/history/core-review.md:296-299` (figures only).
 
 ### D-14. I want to compress bytes into a valid zlib stream without a table to transmit
@@ -145,7 +146,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** bits are accumulated one at a time (`bit`/`put`/`code`); each byte a match covers is inserted in the chains; end-of-block symbol 256; the output is compared with the stored size and replaced when larger; Adler-32 appended.
 - **Cost:** O(n * chain * L) worst case (`matchLength` compares byte by byte with `get`); `head` 65536 `i32` + `prev` 32768 `i32` = 384 KiB per call. Deterministic: the same input gives the same bytes.
 - **Why this and not another:** header: "no table to transmit, and on the flat or repeating runs of pixel data it gets most of what dynamic coding would". No lazy matching and no dynamic Huffman exist.
-- **Where:** `src/data/image/deflate.axle:155` (`zlib`), `:274` (`compress`), `:93` (`longest`), `:130` (`insert`), `:257` (`emitMatch`).
+- **Where:** `src/data/codec/deflate.axle:155` (`zlib`), `:274` (`compress`), `:93` (`longest`), `:130` (`insert`), `:257` (`emitMatch`).
 - **Docs:** MISSING.
 
 ### D-15. I want the length and distance code tables of deflate without typing 59 constants
@@ -154,7 +155,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** two loops in the constructor filling four `i32[]` (29 + 29 + 30 + 30 entries); `Deflater` searches the base downward from the last code, decoders index directly.
 - **Cost:** O(60) once per codec instance.
 - **Why this and not another:** header: "shorter than 59 literals and cannot be mistyped".
-- **Where:** `src/data/image/deflate_tables.axle:49`.
+- **Where:** `src/data/codec/deflate_tables.axle:49`.
 - **Docs:** MISSING.
 
 ### D-16. I want to decompress an LZ4 block stream fast
@@ -463,7 +464,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `.bbmodel` selects the `.bbmodel` importer, any other model goes to glTF; one `DataSlots` per kind.
 - **Cost:** O(1) per access; doubling growth.
 - **Why this and not another:** `slots.axle` header: "A `Vec` cannot hold a class in Axle".
-- **Where:** `src/data/assets/asset_kind.axle:41`; `src/data/slots.axle:29`, `:49`.
+- **Where:** `src/data/assets/asset_kind.axle:41`; `src/core/collections/slots.axle:29`, `:49`.
 - **Docs:** MISSING.
 
 ---------------------------------------------------------------------------------------------------------------
@@ -476,7 +477,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a violation is an error with a reason (`error()`), never an out-of-range read; URIs are unescaped (`%XX`) and checked against escaping the model's directory.
 - **Cost:** O(file + buffers).
 - **Why this and not another:** header lines 1-13.
-- **Where:** `src/data/model/gltf_file.axle:240` (`open`), `:276` (`splitGlb`), `:355` (`unescape`).
+- **Where:** `src/data/model/importers/gltf_file.axle:240` (`open`), `:276` (`splitGlb`), `:355` (`unescape`).
 - **Docs:** MISSING.
 
 ### D-50. I want the numbers of a glTF accessor decoded and validated (strides, integer widths, normalised)
@@ -485,7 +486,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** floats are checked finite via their bits (`Ieee::isFinite`); each component is stored both as `f32` and as `i32`; sparse accessors, accessors without a view and integer matrices are refused with a message.
 - **Cost:** O(count * components) with a bounds-checked read per component; memory 8 bytes per component (one `f32[]` and one `i32[]` are allocated for every accessor).
 - **Why this and not another:** header lines 7-13.
-- **Where:** `src/data/model/gltf_file.axle:506` (`readAccessor`), `:558` (`layoutOf`), `:657` (`normalize`).
+- **Where:** `src/data/model/importers/gltf_file.axle:506` (`readAccessor`), `:558` (`layoutOf`), `:657` (`normalize`).
 - **Docs:** MISSING.
 
 ### D-51. I want triangle strips and fans turned into triangles with a constant winding
@@ -494,7 +495,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** every index checked `0 <= i < vertexCount`.
 - **Cost:** O(indices).
 - **Why this and not another:** comment "every second triangle of a strip is flipped so that all of them keep the same winding".
-- **Where:** `src/data/model/gltf_import.axle:404` (`readIndices`), `:439` (`addTriangles`).
+- **Where:** `src/data/model/importers/gltf_import.axle:404` (`readIndices`), `:439` (`addTriangles`).
 - **Docs:** MISSING.
 
 ### D-52. I want a glTF node tree guaranteed to be a forest (no node with two parents, no loop)
@@ -503,7 +504,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `linkChildren` rejects an index out of range, equal to the node itself, or already having a parent; `hasNoLoop` walks `at = parent(at)` up to `n + 1` steps per node.
 - **Cost:** O(n) to link; O(n * depth), worst case O(n^2), for the loop check.
 - **Why this and not another:** header: "the tree must be a forest for everything downstream to walk it".
-- **Where:** `src/data/model/gltf_scene.axle:118`, `:144`.
+- **Where:** `src/data/model/importers/gltf_scene.axle:118`, `:144`.
 - **Docs:** MISSING.
 
 ### D-53. I want a node given as a matrix split into translation, rotation and scale
@@ -512,7 +513,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `normalizedOr` per column with a unit-axis fallback.
 - **Cost:** O(1).
 - **Why this and not another:** comment: "a mirrored matrix gets a negative x scale".
-- **Where:** `src/data/model/gltf_scene.axle:161`.
+- **Where:** `src/data/model/importers/gltf_scene.axle:161`.
 - **Docs:** MISSING.
 
 ### D-54. I want the value of an animation channel at any time (linear, step, cubic spline)
@@ -530,7 +531,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** an error message on a violation.
 - **Cost:** O(keys).
 - **Why this and not another:** header.
-- **Where:** `src/data/model/gltf_scene.axle:304` (`animations`), `:397` (`readSampler`).
+- **Where:** `src/data/model/importers/gltf_scene.axle:304` (`animations`), `:397` (`readSampler`).
 - **Docs:** MISSING.
 
 ### D-56. I want a model's node placement in model space
@@ -548,7 +549,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** uv rectangles in texture pixels divided by the texture's size; embedded PNGs decoded from base64 (D-06, D-19); non-cube elements skipped with a warning.
 - **Cost:** O(elements * 6 faces); 4 vertices + 2 triangles per face; no merging.
 - **Why this and not another:** header lines 1-16.
-- **Where:** `src/data/model/bbmodel_import.axle:331` (`rotationAbout`), `:340` (`walk`), `:377` (`cube`), `:428` (`quadOf`), `:539` (`addQuad`).
+- **Where:** `src/data/model/importers/bbmodel_import.axle:331` (`rotationAbout`), `:340` (`walk`), `:377` (`cube`), `:428` (`quadOf`), `:539` (`addQuad`).
 - **Docs:** MISSING.
 
 ### D-58. I want smooth vertex normals from a mesh that has none
@@ -597,7 +598,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `set` finds the id in the palette (linear scan), appends it when missing (after widening the packing if full: `makeRoomForEntry` -> `repack(bitsFor(palLen + 1))`), writes the index; a uniform chunk gets an array only when a different block arrives.
 - **Cost:** `get` O(1); `set` O(palette) for the lookup and O(4096) when it repacks; memory `96 + 4 * palRoom + dataLen` bytes (`bytesUsed`): a uniform chunk is about 112 bytes (palette room starts at 4) versus 16 KiB dense (`denseBytes`, `store.axle:184`, counts 4 bytes per cell).
 - **Why this and not another:** header lines 1-13; the cell order `y*256 + z*16 + x` is "the light module's", so a chunk copies into a grid slot with no permutation.
-- **Where:** `src/voxel/world/chunk.axle:274` (`set`), `:144` (`readIndex`), `:239` (`makeRoomForEntry`), `:255` (`repack`).
+- **Where:** `src/world/cells/chunk/chunk.axle:274` (`set`), `:144` (`readIndex`), `:239` (`makeRoomForEntry`), `:255` (`repack`).
 - **Docs:** MISSING.
 
 ### D-63. I want a chunk's palette shrunk back to what it really holds
@@ -606,7 +607,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the palette only grows during edits (an overwritten block stays in it); saving compacts first.
 - **Cost:** O(4096 * palette) worst case, O(4096) with the previous-cell shortcut; 16 KiB temporary.
 - **Why this and not another:** header lines 5-8.
-- **Where:** `src/voxel/world/chunk.axle:315` (`fromCells`), `:359` (`compact`).
+- **Where:** `src/world/cells/chunk/chunk.axle:315` (`fromCells`), `:359` (`compact`).
 - **Docs:** MISSING.
 
 ### D-64. I want a chunk as bytes, validated when read back
@@ -615,7 +616,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `encode` compacts first; `decode` validates then `restore`s (the chunk is left as it was on failure).
 - **Cost:** O(4096) to validate; a uniform chunk is 9 bytes by this formula (the header comment says five: see Doubts), a typical terrain chunk "a few hundred" before deflate (comment).
 - **Why this and not another:** header: "the stored form is the chunk's own palette form".
-- **Where:** `src/voxel/world/codec.axle:20`, `:36`; `src/voxel/world/chunk.axle:400` (`restore`).
+- **Where:** `src/world/cells/chunk/chunk_codec.axle:20`, `:36`; `src/world/cells/chunk/chunk.axle:400` (`restore`).
 - **Docs:** MISSING.
 
 ### D-65. I want the loaded chunks found by integer coordinate with deterministic iteration and bounded memory
@@ -624,7 +625,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `remove` puts the slot on `spare` and a fresh placeholder chunk in it; `blockAt` is one map lookup plus a palette read; an unloaded chunk reads as air.
 - **Cost:** O(1) expected per lookup; memory `8 B/slot + 24 B/map entry + chunk.bytesUsed` as `bytesUsed` accounts it.
 - **Why this and not another:** header: "the map iterates in insertion order, so walking the store ... is the same on every run".
-- **Where:** `src/voxel/world/store.axle:41`, `:89`, `:116`, `:154`, `:173`.
+- **Where:** `src/world/cells/chunk/chunk_store.axle:41`, `:89`, `:116`, `:154`, `:173`.
 - **Docs:** MISSING.
 
 ### D-66. I want an infinite world that stores only what players changed
@@ -633,7 +634,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `loadBatch` makes a job per chunk that the edit layer lacks, runs them (parallel or serial), then inserts all in the listed order (restoring from the edit layer where it has them); `unloadChunk` encodes an edited chunk into the edit layer first; `setBlock` loads the chunk, marks it edited and dirty and appends to the journal.
 - **Cost:** a save is "three chunks long" for three edited chunks (`persist.axle:3-6`); edit-layer memory is the sum of encoded chunks (`editBytes`).
 - **Why this and not another:** header lines 1-11.
-- **Where:** `src/voxel/world/world.axle:99` (`loadBatch`), `:196` (`unloadChunk`), `:212` (`setBlock`), `:252` (`commitEdits`).
+- **Where:** `src/world/cells/world/cell_world.axle:99` (`loadBatch`), `:196` (`unloadChunk`), `:212` (`setBlock`), `:252` (`commitEdits`).
 - **Docs:** `doc/roadmap.md:40-41` (one-line status); the mechanism MISSING.
 
 ### D-67. I want the world's edits saved in one checksummed file and loaded all or nothing
@@ -642,7 +643,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `add` deflates with `Deflater` (D-14); `read` inflates with the bit-at-a-time `Inflater` (D-09); a damaged region is rejected whole.
 - **Cost:** load O(file) for the CRCs; read O(chunk).
 - **Why this and not another:** header lines 1-17; the choice of `Inflater` over `FastInflater` here is not explained (see Doubts and `doc/handbook/history/core-review.md:285-291`).
-- **Where:** `src/voxel/world/region.axle:105` (`add`), `:132` (`read`), `:150` (`toBytes`), `:193` (`load`); `src/voxel/world/persist.axle:16-37`.
+- **Where:** `src/world/cells/chunk/chunk_region.axle:105` (`add`), `:132` (`read`), `:150` (`toBytes`), `:193` (`load`); `src/world/cells/world/world_files.axle:16-37`.
 - **Docs:** MISSING.
 
 ### D-68. I want a log of edits that several consumers read at their own pace
@@ -651,7 +652,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `record` returns the sequence number; nobody registers as a listener.
 - **Cost:** `record` O(1); `trim` O(remaining); 20 bytes per edit (5 `i32`).
 - **Why this and not another:** header lines 1-9.
-- **Where:** `src/voxel/world/journal.axle:70` (`record`), `:115` (`trim`).
+- **Where:** `src/world/cells/chunk/edit_journal.axle:70` (`record`), `:115` (`trim`).
 - **Docs:** MISSING.
 
 ### D-69. I want to know which chunk meshes an edit can change
@@ -660,7 +661,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `collectAround` loops `dz, dy, dx` over `reachLow..reachHigh`.
 - **Cost:** O(edits * up to 8).
 - **Why this and not another:** comment at `journal.axle:167-171`.
-- **Where:** `src/voxel/world/journal.axle:146`, `:172`.
+- **Where:** `src/world/cells/chunk/edit_journal.axle:146`, `:172`.
 - **Docs:** MISSING.
 
 ### D-70. I want the set of loaded chunks to follow a moving focus with bounded memory and per-frame budgets
@@ -669,7 +670,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** an update returns at once when the centre chunk is unchanged and the previous update settled; `unloadFar` collects victims into an array first, then unloads; `queueMissing` scans the offsets and the 8 chunks of each column.
 - **Cost:** per update O(loaded chunks + wanted columns * 8); the order is a pure function of geometry (no clock, no hash order).
 - **Why this and not another:** header lines 1-14.
-- **Where:** `src/voxel/world/streamer.axle:110` (`buildOffsets`), `:167` (`update`), `:195` (`unloadFar`), `:228` (`queueMissing`).
+- **Where:** `src/world/cells/world/chunk_streamer.axle:110` (`buildOffsets`), `:167` (`update`), `:195` (`unloadFar`), `:228` (`queueMissing`).
 - **Docs:** MISSING.
 
 ### D-71. I want to generate chunks on a pool of threads and get the same bytes with 0, 1 or 8 workers
@@ -678,7 +679,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `JobPool.run(count, grain)` with the serial reference `runSerial` as the fallback.
 - **Cost:** parallel speed-up bounded by the pool; no figure in these files.
 - **Why this and not another:** header: jobs "share nothing: each writes its own chunk and reads only the immutable terrain".
-- **Where:** `src/voxel/world/loader.axle:70`, `:107`; `src/voxel/world/world.axle:99-134`.
+- **Where:** `src/world/cells/world/chunk_loader.axle:70`, `:107`; `src/world/cells/world/cell_world.axle:99-134`.
 - **Docs:** `doc/handbook/engine/01-job-pool.md` (the pool in general).
 
 ### D-72. I want a lattice hash and smooth value noise that are identical on every machine
@@ -687,7 +688,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** only `+` and `*` on `f32` (exact IEEE), so no libm enters; `value2` 4 hashes, `value3` 8 hashes.
 - **Cost:** `fbm2` with `o` octaves = `4 o` hashes.
 - **Why this and not another:** header: "so no libm call enters the result".
-- **Where:** `src/voxel/world/noise.axle:33` (`hash`), `:59`, `:74`, `:102`.
+- **Where:** `src/core/noise/value_noise.axle` (`lnHash`, `lnValue2`, `lnFbm2`, `lnValue3`).
 - **Docs:** MISSING.
 
 ### D-73. I want terrain whose height, rivers and biomes come from noise, and each chunk generated alone
@@ -696,7 +697,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `column(x, z)` is a pure function of the column; `columnsOf` computes the 256 columns of a chunk.
 - **Cost:** `column` = 14 `value2` evaluations for the height (octaves 4+4+3+3) + 6 for climate = 20 `value2` = 80 hashes (derived from the octave constants `terrain.axle:51-55`); a chunk recomputes its 256 columns, so the 8 chunks of a column recompute the same columns 8 times; `biomeFor` computes the climate noise before the early returns for Ocean/Mountain/Beach.
 - **Why this and not another:** header lines 1-16.
-- **Where:** `src/voxel/world/terrain.axle:244` (`column`), `:253` (`groundHeight`), `:299` (`biomeFor`), `:569` (`columnsOf`).
+- **Where:** `src/world/terrain/stock_terrain.axle:244` (`column`), `:253` (`groundHeight`), `:299` (`biomeFor`), `:569` (`columnsOf`).
 - **Docs:** MISSING.
 
 ### D-74. I want caves and caverns carved without any dependence on neighbouring chunks
@@ -705,7 +706,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `hollow` is called per solid cell in the carvable range.
 - **Cost:** per cell 1 `value3` (8 hashes) for the tunnel test, + 8 below y = 44 for the cavern, + 8 more when the first test passes.
 - **Why this and not another:** header lines 5-6.
-- **Where:** `src/voxel/world/terrain.axle:344` (`hollow`), `:546` (`fillColumn`).
+- **Where:** `src/world/terrain/stock_terrain.axle:344` (`hollow`), `:546` (`fillColumn`).
 - **Docs:** MISSING.
 
 ### D-75. I want trees that cross chunk borders without any chunk depending on a neighbour
@@ -714,7 +715,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `treesAround` filters by height reach; `plant` writes into the chunk's cell array.
 - **Cost:** about 3 x 3 to 4 x 4 tree cells examined per chunk (derived from the range above).
 - **Why this and not another:** header lines 7-14.
-- **Where:** `src/voxel/world/terrain.axle:442` (`treeOf`), `:466` (`plant`), `:589` (`treesAround`).
+- **Where:** `src/world/terrain/stock_terrain.axle:442` (`treeOf`), `:466` (`plant`), `:589` (`treesAround`).
 - **Docs:** MISSING.
 
 ### D-76. I want a chunk's visible faces as a mesh, looking into the neighbouring chunks
@@ -723,7 +724,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `gather` copies the chunk by `copyCells`, then 5832 - 4096 = 1736 shell cells by `store.blockAt` (one map lookup each); for each of 3 axes x 2 signs x 16 layers a 16 x 16 mask of shown faces is built.
 - **Cost:** O(5832 + faces); scratch 5832 + 3 x 256 + 4096 `i32` per mesher (about 41 KiB, derived).
 - **Why this and not another:** header lines 1-13.
-- **Where:** `src/voxel/world/mesher.axle:100` (`gather`), `:217` (`build`), `:253` (`fillMask`); `src/voxel/world/blocks.axle:75` (`faceShows`).
+- **Where:** `src/render/scene/cells/voxel_mesher.axle:100` (`gather`), `:217` (`build`), `:253` (`fillMask`); `src/world/terrain/stock_blocks.axle:75` (`faceShows`).
 - **Docs:** MISSING.
 
 ### D-77. I want fewer triangles without smearing the shading across a merged face
@@ -732,7 +733,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a `taken` mask marks consumed cells; the quad's triangle diagonal is flipped when `ao0 + ao2 > ao1 + ao3`.
 - **Cost:** O(256) per layer plus rectangle growth; the result "is identical in light to the tile-by-tile mesh, with fewer triangles". Mesh memory 40 bytes per vertex (10 four-byte elements) + 24 bytes of indices per quad = 184 bytes per quad (derived from the element counts, `mesh.axle:13-20`, `:160-195`).
 - **Why this and not another:** header lines 7-13.
-- **Where:** `src/voxel/world/mesher.axle:284` (`mergeSlice`), `:328` (`growHeight`), `:192` (`emit`); `src/voxel/world/mesh.axle:160`, `:174`.
+- **Where:** `src/render/scene/cells/voxel_mesher.axle:284` (`mergeSlice`), `:328` (`growHeight`), `:192` (`emit`); `src/render/scene/cells/voxel_mesh.axle:160`, `:174`.
 - **Docs:** MISSING.
 
 ### D-78. I want to point at the first block along a ray and place or break against it
@@ -741,7 +742,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `world.blockAt` per cell; `breakBlock` and `placeBlock` are plain `VoxWorld::setBlock` so they land in the journal.
 - **Cost:** O(cells crossed) with one hash lookup per cell.
 - **Why this and not another:** header.
-- **Where:** `src/voxel/world/interact.axle:65`, `:108`, `:116`.
+- **Where:** `src/world/cells/world/cell_interact.axle:65`, `:108`, `:116`.
 - **Docs:** MISSING.
 
 ### D-79. I want the light of a sliding window of the world, updated incrementally from the journal
@@ -750,7 +751,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `rebuild` creates a fresh light world, copies the loaded chunks cell by cell (a pure-air chunk leaves the fresh slot), floods everything, moves the cursor to the journal end.
 - **Cost:** `rebuild` O(cells of the window + flood); `sync` O(edits * incremental edit, D-85); "the library has no way to drop chunks from a grid, so a slide starts a new one".
 - **Why this and not another:** header lines 1-14.
-- **Where:** `src/voxel/world/bridge.axle:135` (`rebuild`), `:165` (`sync`), `:195` (`recentre`).
+- **Where:** `src/render/light/cells/light_bridge.axle:135` (`rebuild`), `:165` (`sync`), `:195` (`recentre`).
 - **Docs:** MISSING.
 
 ---------------------------------------------------------------------------------------------------------------
@@ -763,7 +764,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `ensureChunk` doubles the arrays when full, zeroes the new slot, links the six neighbours both ways, widens the bounding box.
 - **Cost:** `neighbour` O(1) without a map lookup; 4141 bytes per chunk (4096 blocks + 1 filled + 8 brick flags + 24 neighbour + 12 coordinates, derived from the array declarations); the cell id is an `i32`, so at most `2^31 / 4096 = 524 288` slots (no guard: see Doubts).
 - **Why this and not another:** header lines 1-16; one byte a cell because "a word a cell would quadruple it for nothing".
-- **Where:** `src/voxel/light/grid.axle:170` (`ensureChunk`), `:278` (`neighbour`), `:93` (`voxChunkKey`), `:147` (`trim`).
+- **Where:** `src/world/cells/grid/voxel_grid.axle:170` (`ensureChunk`), `:278` (`neighbour`), `:93` (`voxChunkKey`), `:147` (`trim`).
 - **Docs:** MISSING.
 
 ### D-81. I want to know that a chunk or an 8-cell brick has never held a block, so a ray can cross it without reading cells
@@ -772,7 +773,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `setBlockOfId` sets `filled[slot]` and `bricksFilled[slot * 8 + brick]`.
 - **Cost:** O(1); 9 bytes per chunk.
 - **Why this and not another:** header lines 9-12 (never lowering means "the skip then merely does not happen").
-- **Where:** `src/voxel/light/grid.axle:85` (`voxBrickOf`), `:238` (`setBlockOfId`), `:211`, `:219`.
+- **Where:** `src/world/cells/grid/voxel_grid.axle:85` (`voxBrickOf`), `:238` (`setBlockOfId`), `:211`, `:219`.
 - **Docs:** `doc/handbook/render/02-visibility.md` (the renderer's own skips; this structure MISSING).
 
 ### D-82. I want a table of how every block id treats light, per colour channel, readable in one load
@@ -781,7 +782,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** values clamped to 0..255; an id outside the table is air (transmit 255, emission 0, albedo 128).
 - **Cost:** O(1) per query; 9 `i32` per id plus a flag and a class.
 - **Why this and not another:** header lines 1-8 ("8 bit ... leaves room for a real falloff curve" versus 4-bit levels).
-- **Where:** `src/voxel/light/block.axle:113`, `:147` (`define`), `:211` (`transmit`), `:219` (`transmitWhite`).
+- **Where:** `src/render/light/flood/block_light.axle:113`, `:147` (`define`), `:211` (`transmit`), `:219` (`transmitWhite`).
 - **Docs:** MISSING.
 
 ### D-83. I want light to fall off physically (inverse square) and to reach exactly zero at a finite range
@@ -790,7 +791,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the table is computed in `f64` with divisions only (no libm), so bit-identical everywhere; one table shared by the channels.
 - **Cost:** 256 `i32` (1 KiB); `level` is one multiply-add-shift.
 - **Why this and not another:** header lines 1-12 (the earlier straight line of 16 levels is replaced). `doc/spec/lighting-math.md:30` describes a different window `sat(1 - (d/R)^4)^2`, "off by default for voxel flood calibration".
-- **Where:** `src/voxel/light/curve.axle:49` (constructor), `:77` (`ideal`), `:98` (`level`).
+- **Where:** `src/render/light/flood/light_curve.axle:49` (constructor), `:77` (`ideal`), `:98` (`level`).
 - **Docs:** `doc/spec/lighting-math.md:30`, `:69-70` (one line each); the formula itself is only in the code header.
 
 ### D-84. I want the light of every cell from every lamp, as a plain sum that an edit can undo exactly
@@ -799,7 +800,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `spread` pops from a FIFO ring (`VoxLightQueue`, doubles when full), 6 neighbours per cell; a stamp plane with an epoch avoids clearing; the path state (length low byte, multiplier above) is packed in one plane; `floodLamp` adds (`+1`) or subtracts (`-1`) the touched cells' levels into the red/green/blue planes.
 - **Cost:** per lamp per channel O(cells within path length < R) x 6 neighbour tests (in open air about `4 R^3 / 3` cells: derived, the L1 ball); 8 `i32` planes = 32 bytes per cell for the whole flood (315 MB for 9.8 M cells, `world.axle:190-191`).
 - **Why this and not another:** header lines 3-34: a per-cell "brightest wins" flood (the first design) is wrong with an inverse-square curve because "which of two states is better depends on how far the light still has to go", so incremental removal could not restore what a rebuild gives; superposition and integer addition are exactly invertible.
-- **Where:** `src/voxel/light/flood.axle:435` (`spread`), `:412` (`floodLamp`), `:219` (`rebuild`).
+- **Where:** `src/render/light/flood/light_flood.axle:435` (`spread`), `:412` (`floodLamp`), `:219` (`rebuild`).
 - **Docs:** MISSING (the reasoning is only in the file header; `doc/spec/lighting.md` section 5 names the idea).
 
 ### D-85. I want to place or remove a block or lamp without re-flooding the world
@@ -808,7 +809,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the `near` list is scanned from the lamp registry (linear), `floodLamp(l, -1)` for each, the block is changed, the cell's own lamp registration updated, `floodLamp(l, +1)` for each (and for the cell's own lamp).
 - **Cost:** O(L) to find the near lamps (`L` registered lamps) + `2 k` floods of the `k` lamps in reach; `forgetLamp` is linear. Sky light of the same edit: D-93, D-94.
 - **Why this and not another:** header lines 12-19.
-- **Where:** `src/voxel/light/flood.axle:317` (`beginEdit`), `:341` (`endEdit`), `:271` (`setBlock`).
+- **Where:** `src/render/light/flood/light_flood.axle:317` (`beginEdit`), `:341` (`endEdit`), `:271` (`setBlock`).
 - **Docs:** MISSING.
 
 ### D-86. I want one lantern a different colour or strength from its block, or a lamp that ignores leaves
@@ -817,7 +818,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `emissionAt` reads the override first, else the block table; the override survives a rebuild and is dropped by `setBlock` on that cell.
 - **Cost:** two extra `i32` planes (`emitters`, `passMasks`): 8 bytes per cell.
 - **Why this and not another:** header lines 27-34.
-- **Where:** `src/voxel/light/flood.axle:286` (`setEmitter`), `:307` (`applyEmitter`), `:381` (`emissionAt`), `:479` (`lampTransmit`).
+- **Where:** `src/render/light/flood/light_flood.axle:286` (`setEmitter`), `:307` (`applyEmitter`), `:381` (`emissionAt`), `:479` (`lampTransmit`).
 - **Docs:** MISSING.
 
 ### D-87. I want the cells a ray crosses, in order, with the face it entered through
@@ -826,7 +827,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a compare tree and three updates per step; `entryT`, `exitT`, `entryFace` available.
 - **Cost:** O(k) steps for `k` cells crossed; `f64` because "an `f32` would drift a cell off after a few hundred steps". `doc/handbook/concepts/04-complexity-ledger.md:32` lists the renderer's equivalent at 2 to 3 ns a cell.
 - **Why this and not another:** header lines 1-12.
-- **Where:** `src/voxel/light/dda.axle:51` (`start`), `:103` (`advance`), `:156` (`voxDdaFirst`), `:22` (`voxFloor`).
+- **Where:** `src/world/spatial/voxel_dda.axle:51` (`start`), `:103` (`advance`), `:156` (`voxDdaFirst`), `:22` (`voxFloor`).
 - **Docs:** `doc/handbook/render/02-visibility.md:18-40` (the same walk, derived for the renderer's own code).
 
 ### D-88. I want the first solid cell along a ray crossing empty chunks without reading each cell
@@ -835,7 +836,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the chunk slot is looked up once and kept until the ray leaves it (a chunk that does not exist is void); a cell read is one add to a hoisted base id; the counter `walked` is a local joined to the field once; the grid and table are passed as borrowed parameters (a `Shared` copied into a field races the reference count on a worker).
 - **Cost:** O(k) steps, but each skipped step costs no block load; ends at the grid's bounding box, at `reach`, or when under 0.01 % of the ray is left.
 - **Why this and not another:** header lines 16-19 and 21-25.
-- **Where:** `src/voxel/light/trace.axle:132` (`trace`), `:220` (`skipRegion`).
+- **Where:** `src/render/light/bake/ray_tracer.axle:132` (`trace`), `:220` (`skipRegion`).
 - **Docs:** MISSING (`doc/handbook/render/02-visibility.md` documents the renderer's four skips, not this).
 
 ### D-89. I want the share of light that survives a ray through glass, leaves and stone, and the colour it picked up
@@ -844,7 +845,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a block whose class shares a bit with the pass mask transmits fully; air is block 0 and costs one byte load.
 - **Cost:** O(k); no allocation.
 - **Why this and not another:** header lines 1-9 (the earlier design kept only the first blocker's colour).
-- **Where:** `src/voxel/light/trace.axle:244` (`absorb`), `:211` (`finish`).
+- **Where:** `src/render/light/bake/ray_tracer.axle:244` (`absorb`), `:211` (`finish`).
 - **Docs:** MISSING.
 
 ### D-90. I want an even, repeatable fan of directions over a disc (the sun) or a hemisphere (the sky)
@@ -853,7 +854,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** all `16 n` rays precomputed in an `f64[]` (3 per ray); copy 0 is the unturned fan used by analytic tests.
 - **Cost:** `384 n` bytes (`n = 64` gives 24 576 bytes per fan); lookup O(1).
 - **Why this and not another:** header: "a fan of n rays on a plain spiral gives n+1 visible shades of penumbra and bands"; a hash of position (never of time) means a cell's answer never flickers while neighbours do not share their bands.
-- **Where:** `src/voxel/light/pattern.axle:33` (`disc`), `:50` (`hemisphere`), `:102` (`copyFor`).
+- **Where:** `src/render/light/bake/ray_pattern.axle:33` (`disc`), `:50` (`hemisphere`), `:102` (`copyFor`).
 - **Docs:** `doc/spec/lighting-math.md:71` (names the hemisphere method only).
 
 ### D-91. I want soft sun shadows from a fan of rays over the sun's disc
@@ -862,7 +863,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the frame is built by components, not a cross product, so the zeros of the helper axis stay exact; the helper axis is y when the sun is within 0.9 of the x axis.
 - **Cost:** `n * k` cells per baked cell (`k` cells walked per ray, up to `reach`).
 - **Why this and not another:** header: "a shadow edge is as wide as the disc says"; no shadow map.
-- **Where:** `src/voxel/light/bake.axle:247` (`sunAt`), `:182` (`buildSunFrame`), `:154` (`configure`).
+- **Where:** `src/render/light/bake/light_baker.axle:247` (`sunAt`), `:182` (`buildSunFrame`), `:154` (`configure`).
 - **Docs:** `doc/spec/lighting-math.md:25-27` (the penumbra rule, not this code).
 
 ### D-92. I want the share of the sky a cell sees and the colour the sky rays met (bounce tint)
@@ -871,7 +872,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the hemisphere is always around +Y (not oriented to a surface normal).
 - **Cost:** `n * k` per baked cell, default `n = 64`.
 - **Why this and not another:** not documented.
-- **Where:** `src/voxel/light/bake.axle:271` (`skyAt`), `:299` (`voxByte`).
+- **Where:** `src/render/light/bake/light_baker.axle:271` (`skyAt`), `:299` (`voxByte`).
 - **Docs:** `doc/spec/lighting-math.md:71-72`.
 
 ### D-93. I want sky light that is 255 under open sky, dims through leaves and glass, and spreads sideways into overhangs
@@ -880,7 +881,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** seed and level packed into one plane (low byte seed, next byte level); `propagateSky` pops a FIFO queue, 6 neighbours.
 - **Cost:** rebuild O(columns * height) for seeds + O(cells lit) for the spread; 4 bytes per cell.
 - **Why this and not another:** header lines 21-25.
-- **Where:** `src/voxel/light/flood.axle:610` (`scanColumn`), `:496` (`propagateSky`), `:487` (`skyStepped`), `:247` (`floodAllSky`).
+- **Where:** `src/render/light/flood/light_flood.axle:610` (`scanColumn`), `:496` (`propagateSky`), `:487` (`skyStepped`), `:247` (`floodAllSky`).
 - **Docs:** MISSING.
 
 ### D-94. I want to remove sky light correctly when a roof is placed or broken
@@ -889,7 +890,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `updateColumn` rescans the column, handles seeds that fell first, then those that rose, then `propagateSky`.
 - **Cost:** O(cells whose level depended on the edit).
 - **Why this and not another:** comment at `flood.axle:544-554`.
-- **Where:** `src/voxel/light/flood.axle:555` (`removeSky`), `:584` (`updateColumn`), `:524` (`refloodSky`).
+- **Where:** `src/render/light/flood/light_flood.axle:555` (`removeSky`), `:584` (`updateColumn`), `:524` (`refloodSky`).
 - **Docs:** MISSING.
 
 ### D-95. I want the baked sun and sky terms only where they can be seen, with a small index
@@ -898,7 +899,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `markShell` marks the 26 cells around each blocker (interior fast path by index arithmetic, border cells via `cellId`); `rebuild` keeps the baked bytes of cells that stay and starts newcomers open (255) and stale.
 - **Cost:** about one cell in eighty is in the shell for a landscape (`surface.axle:9-10`); the index costs 8/64 + 4/64 = 0.19 bytes per grid cell, plus 10 bytes per shell cell accounted by `bytes()`; the header measures 1.8 MB against 39 MB for a dense `i32` per cell on a 320 x 96 x 320 world ("21 times"); rebuild O(grid cells + 26 * blockers).
 - **Why this and not another:** header lines 9-13; a dense table was 21 times larger.
-- **Where:** `src/voxel/light/surface.axle:109` (`ordinalOf`), `:175` (`rebuild`), `:226` (`markShell`), `:241` (`markAround`).
+- **Where:** `src/render/light/bake/light_surface.axle:109` (`ordinalOf`), `:175` (`rebuild`), `:226` (`markShell`), `:241` (`markAround`).
 - **Docs:** `doc/handbook/render/09-baked-shadows.md:6-30` (the renderer's own shell of the same idea; this class MISSING).
 
 ### D-96. I want a bake to give the same bytes on 0, 1 or 8 workers
@@ -907,7 +908,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `VoxBakeKernel` as a `RangeKernel` with a grain of 32 entries; each range makes its own `VoxRayTracer`; `runSerial` is the reference the tests compare to; `JobPool.run` falls back to serial when it cannot run.
 - **Cost:** O(S * n * k) for `S` shell cells; `raysCast` counts `count * rays`. No measured figure in these files.
 - **Why this and not another:** header lines 1-6.
-- **Where:** `src/voxel/light/bake.axle:206` (`runRange`), `:305` (`VoxLightBaker`), `:354` (`run`).
+- **Where:** `src/render/light/bake/light_baker.axle:206` (`runRange`), `:305` (`VoxLightBaker`), `:354` (`run`).
 - **Docs:** MISSING (`doc/handbook/engine/01-job-pool.md` covers the pool).
 
 ### D-97. I want to bake only the cells that joined the shell, or refresh the sun term round-robin so shadows glide
@@ -916,7 +917,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `bakeStale` lists the entries whose sun flag, then whose sky flag, is set; `setSun`/`setSky` clear their flag.
 - **Cost:** O(entries listed * n * k).
 - **Why this and not another:** header of `world.axle`, `surface.axle:20-21`.
-- **Where:** `src/voxel/light/world.axle:224` (`bakeStale`), `:251` (`bakeSunSlice`).
+- **Where:** `src/render/light/cells/cell_light.axle:224` (`bakeStale`), `:251` (`bakeSunSlice`).
 - **Docs:** `doc/handbook/render/09-baked-shadows.md` (the renderer's generations and glide; this API MISSING).
 
 ### D-98. I want smooth per-corner lighting that does not leak around creases
@@ -925,7 +926,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** tangent axes `(axis + 1) % 3` and `(axis + 2) % 3`; the corner number's bits pick the sign of each side.
 - **Cost:** up to four `cellSample`s (each possibly a live bake: D-100) per corner.
 - **Why this and not another:** comments at `world.axle:343-347`.
-- **Where:** `src/voxel/light/world.axle:328` (`cornerCells`), `:348` (`cornerSample`), `:371` (`aoCorner`); `src/voxel/light/sample.axle:48` (`voxAo`).
+- **Where:** `src/render/light/cells/cell_light.axle:328` (`cornerCells`), `:348` (`cornerSample`), `:371` (`aoCorner`); `src/render/light/cells/cell_sample.axle:48` (`voxAo`).
 - **Docs:** MISSING.
 
 ### D-99. I want the light at any world point, not only at a cell
@@ -934,7 +935,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** one `VoxSampleMean` accumulating in `f64`; weights `<= 0` skipped.
 - **Cost:** up to 8 `cellSample`s.
 - **Why this and not another:** doc comment of `pointSample`.
-- **Where:** `src/voxel/light/world.axle:381`.
+- **Where:** `src/render/light/cells/cell_light.axle:381`.
 - **Docs:** `doc/handbook/render/09-baked-shadows.md` (trilinear sample of the renderer's bake).
 
 ### D-100. I want a read to be right even for a cell the shell does not store
@@ -943,7 +944,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** a solid cell returns zero light with the block's albedo as bounce tint; `setLiveFallback(false)` makes unstored cells read as open (full sun, full sky) for a mesher that prefers speed; a missing chunk reads as open air.
 - **Cost:** a live read costs a whole fan (`n * k` cells walked).
 - **Why this and not another:** header lines 10-13.
-- **Where:** `src/voxel/light/world.axle:267` (`cellSample`), `:171` (`setLiveFallback`).
+- **Where:** `src/render/light/cells/cell_light.axle:267` (`cellSample`), `:171` (`setLiveFallback`).
 - **Docs:** MISSING.
 
 ### D-101. I want to give the flood's memory back once a renderer has copied the light into its own volumes
@@ -952,7 +953,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** the bakes do not use the flood and work as before; block and sky light read as zero and edits are not flooded until `rebuildLight`.
 - **Cost:** frees about `32 N` bytes; measured in the handbook: 741 MB -> 307 MB while rendering (`doc/handbook/concepts/04-complexity-ledger.md:100-102`, `doc/handbook/render/13-dusk.md:149`, `:306`).
 - **Why this and not another:** the ledger records "keep the flood's 8 planes for the session's life: no: nothing reads them after the copy".
-- **Where:** `src/voxel/light/world.axle:196`.
+- **Where:** `src/render/light/cells/cell_light.axle:196`.
 - **Docs:** `doc/handbook/render/13-dusk.md:149`, `doc/handbook/concepts/04-complexity-ledger.md:100-102`.
 
 ### D-102. I want a per-cell value array that grows with the grid and starts at "no light"
@@ -961,7 +962,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** `get` of a cell it does not cover answers 0, `set` ignores it.
 - **Cost:** 4 bytes per cell; `ensure` copies the old cells.
 - **Why this and not another:** header.
-- **Where:** `src/voxel/light/plane.axle:22`.
+- **Where:** `src/render/light/flood/light_plane.axle:22`.
 - **Docs:** MISSING.
 
 ### D-103. I want a work queue for a flood that cannot know its size, without allocating in steady state
@@ -970,7 +971,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** growth pops all entries into the bigger ring.
 - **Cost:** push/pop O(1), growth O(len) and rare.
 - **Why this and not another:** header lines 1-6 ("the engine's `Ring` has a fixed capacity on purpose").
-- **Where:** `src/voxel/light/queue.axle:34`, `:42`, `:66`.
+- **Where:** `src/render/light/flood/light_queue.axle:34`, `:42`, `:66`.
 - **Docs:** MISSING.
 
 ### D-104. I want to turn a light level into 0..1 and average samples without mixing direct and ambient light
@@ -979,7 +980,7 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 - **Instructions:** direct (sun, block) and ambient (sky, bounce) are never summed here "because the shading that follows needs to dim one without the other".
 - **Cost:** O(1) per add; ten `f64` accumulators.
 - **Why this and not another:** header lines 1-13.
-- **Where:** `src/voxel/light/sample.axle:66` (`VoxSampleMean`), `:120` (`voxUnit`).
+- **Where:** `src/render/light/cells/cell_sample.axle:66` (`VoxSampleMean`), `:120` (`voxUnit`).
 - **Docs:** MISSING.
 
 ---------------------------------------------------------------------------------------------------------------
@@ -988,27 +989,27 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 
 | Mechanism | File | What is not written down anywhere in `doc/` |
 |---|---|---|
-| Light as a sum of per-lamp fields, the order "shorter then brighter" and why a per-cell maximum fails | `src/voxel/light/flood.axle:1-38` | Only in the file header: no handbook chapter (`doc/spec/lighting.md` section 5 names the idea without the reasoning); the cost per lamp, the lamp-reach test, the 32 bytes per cell |
-| Windowed inverse-square table `S(d)`, the 16.16 level formula, the standard `r = 2`, `R = 32` | `src/voxel/light/curve.axle` | Formula only in the header; `doc/spec/lighting-math.md:30` shows a different window |
-| Sky light seeds, two-pass removal and its supportedness invariant | `src/voxel/light/flood.axle:544-606` | Invariant only in a code comment |
-| Brick/chunk "ever filled" flags and the region skip in `VoxRayTracer` | `src/voxel/light/grid.axle`, `trace.axle` | `doc/handbook/render/02-visibility.md` documents the renderer's skips, not these |
-| Sunflower fans, the 16 turned copies, the penumbra rule as implemented | `src/voxel/light/pattern.axle`, `bake.axle` | Only comments; `doc/spec/lighting-math.md:25-27` gives the rule for the plan |
-| Surface shell with a popcount rank and stale flags | `src/voxel/light/surface.axle` | Only the renderer's shell is documented (`render/09-baked-shadows.md`); the 1.8 MB versus 39 MB figure lives only in a comment |
-| Light bridge: window, journal feed, rebuild-on-slide | `src/voxel/world/bridge.axle` | Header only |
-| Palette-packed chunk storage (0/4/8/16 bits), widening and compaction | `src/voxel/world/chunk.axle` | Header only; no bytes-per-cell table |
-| Greedy mesher with the flat-shade rule and the padded 18^3 array | `src/voxel/world/mesher.axle` | Header only |
-| Streamer: counting-sorted disc, hysteresis, budgets | `src/voxel/world/streamer.axle` | Header only |
-| Terrain constants (heights, thresholds, tree cell 6, reach 2) | `src/voxel/world/terrain.axle:26-130` | Nothing in `doc/` for this generator |
-| Edit-layer region file "VXRG" layout | `src/voxel/world/region.axle:1-17` | Header only |
-| Fast inflate: table construction, bit budget of the hot loop, copy thresholds | `src/data/image/inflate_fast.axle` | Figures in `doc/handbook/history/core-review.md:296-308`; the algorithm only in comments |
-| Greedy deflate encoder (chain 24, window 32 KiB, fixed codes, stored fallback) | `src/data/image/deflate.axle` | Header only |
+| Light as a sum of per-lamp fields, the order "shorter then brighter" and why a per-cell maximum fails | `src/render/light/flood/light_flood.axle:1-38` | Only in the file header: no handbook chapter (`doc/spec/lighting.md` section 5 names the idea without the reasoning); the cost per lamp, the lamp-reach test, the 32 bytes per cell |
+| Windowed inverse-square table `S(d)`, the 16.16 level formula, the standard `r = 2`, `R = 32` | `src/render/light/flood/light_curve.axle` | Formula only in the header; `doc/spec/lighting-math.md:30` shows a different window |
+| Sky light seeds, two-pass removal and its supportedness invariant | `src/render/light/flood/light_flood.axle:544-606` | Invariant only in a code comment |
+| Brick/chunk "ever filled" flags and the region skip in `VoxRayTracer` | `src/world/cells/grid/voxel_grid.axle`, `trace.axle` | `doc/handbook/render/02-visibility.md` documents the renderer's skips, not these |
+| Sunflower fans, the 16 turned copies, the penumbra rule as implemented | `src/render/light/bake/ray_pattern.axle`, `bake.axle` | Only comments; `doc/spec/lighting-math.md:25-27` gives the rule for the plan |
+| Surface shell with a popcount rank and stale flags | `src/render/light/bake/light_surface.axle` | Only the renderer's shell is documented (`render/09-baked-shadows.md`); the 1.8 MB versus 39 MB figure lives only in a comment |
+| Light bridge: window, journal feed, rebuild-on-slide | `src/render/light/cells/light_bridge.axle` | Header only |
+| Palette-packed chunk storage (0/4/8/16 bits), widening and compaction | `src/world/cells/chunk/chunk.axle` | Header only; no bytes-per-cell table |
+| Greedy mesher with the flat-shade rule and the padded 18^3 array | `src/render/scene/cells/voxel_mesher.axle` | Header only |
+| Streamer: counting-sorted disc, hysteresis, budgets | `src/world/cells/world/chunk_streamer.axle` | Header only |
+| Terrain constants (heights, thresholds, tree cell 6, reach 2) | `src/world/terrain/stock_terrain.axle:26-130` | Nothing in `doc/` for this generator |
+| Edit-layer region file "VXRG" layout | `src/world/cells/chunk/chunk_region.axle:1-17` | Header only |
+| Fast inflate: table construction, bit budget of the hot loop, copy thresholds | `src/data/codec/inflate_fast.axle` | Figures in `doc/handbook/history/core-review.md:296-308`; the algorithm only in comments |
+| Greedy deflate encoder (chain 24, window 32 KiB, fixed codes, stored fallback) | `src/data/codec/deflate.axle` | Header only |
 | LZ4 framing and encoder choices (4096-entry table, no skip acceleration, raw fallback) | `src/data/codec/lz4.axle` | Only API rows in `doc/handbook/history/core-extraction.md:36` |
 | Region file sector allocation, crash-safe move, external chunks | `src/data/archive/region_file.axle` | `doc/handbook/history/core-extraction.md:37` (API); `doc/handbook/history/core-review.md:37` (a finding already acted on) |
 | NBT pull parser protocol and hostile-count rules | `src/data/serial/nbt_reader.axle` | `doc/handbook/history/core-extraction.md:34`; the protocol only in a header |
 | `NameTable` hash, load factor and thread-safety argument | `src/data/serial/name_table.axle` | Header only; 40 Mlookups/s in `doc/handbook/history/core-review.md:305` |
-| glTF accessor validation chain and normalised-integer rule | `src/data/model/gltf_file.axle` | Header only |
+| glTF accessor validation chain and normalised-integer rule | `src/data/model/importers/gltf_file.axle` | Header only |
 | Animation sampling (Hermite, slerp, key search) | `src/data/model/model_anim.axle` | Header only |
-| `.bbmodel` rotation baking and uv corner rotation | `src/data/model/bbmodel_import.axle` | Header only |
+| `.bbmodel` rotation baking and uv corner rotation | `src/data/model/importers/bbmodel_import.axle` | Header only |
 | VFS mounts, path normalisation, the "LDXA" container, asset ids, dependency order, hot reload | `src/data/vfs/*`, `src/data/assets/*` | No chapter; headers only |
 | PNG reader/writer, filters, limits | `src/data/image/png.axle` | Header only |
 | WAV codec scaling and the EXTENSIBLE rule | `src/data/audio/wav.axle` | Header only |
@@ -1016,21 +1017,21 @@ dedicated to `src/data` or to `src/voxel/light`; those entries say `MISSING` unl
 
 ## Doubts
 
-1. Resolved in the comment: `src/data/model/ieee.axle:3-5` now says safe Axle has no reinterpreting cast and that the NBT reader's `unsafe` pointer cast (`src/data/serial/nbt_reader.axle:425-440`, `readFloat`, `readDouble`) is the exception. `Ieee::bitsOf` also costs a loop of `pow2` calls per value (`ieee.axle:69-94`) where a cast would be O(1).
-2. Resolved in the comment: `src/voxel/light/flood.axle:431-433` named `reached` and `through`, which do not exist; it now says the cells are left in `touched` and each cell's length and share are in the packed `path` plane (`pathLen`, `pathMult`).
-3. `src/voxel/world/region.axle:71` and `:141` use the bit-at-a-time `Inflater` (D-09) for every chunk read, although `FastInflater` exists and `doc/handbook/history/core-review.md:285-291` already names this site as pending migration.
-4. `src/voxel/light/grid.axle:170-198`: a cell id is `slot * 4096 + local` in an `i32` (so at most 524 288 slots) while the chunk key allows 21 bits per axis; `ensureChunk` does not guard the slot count, so a grid past 2^31 cells would wrap silently.
-5. A code bug, reported in the final report (not a comment): `src/voxel/world/world.axle:281-308` (`applyRegion`) re-decodes loaded chunks from a region and marks them edited, but records no journal entry, so `VoxLightBridge::sync` (`bridge.axle:165-188`) does not see those changes unless a rebuild happens for another reason (the mesh is marked dirty by `restore`, `chunk.axle:439`).
-6. Resolved in the comment: `src/voxel/world/region.axle:135-150` (`VoxRegion::read`) appends to `out` (`pushRange`) and does not clear it; the doc comment now says so. Callers must pass an empty buffer (`world.axle:287` does).
-7. `src/data/image/inflate_fast.axle:389-433`: `construct` rejects only an over-subscribed code; an incomplete code (which `Inflater` refuses unless it has a single symbol, `inflate.axle:438-449`) is accepted and fails only when an unassigned bit pattern is met. The two inflaters therefore disagree on some invalid streams.
+1. Resolved in the comment: `src/core/bytes/ieee.axle:3-5` now says safe Axle has no reinterpreting cast and that the NBT reader's `unsafe` pointer cast (`src/data/serial/nbt_reader.axle:425-440`, `readFloat`, `readDouble`) is the exception. `Ieee::bitsOf` also costs a loop of `pow2` calls per value (`ieee.axle:69-94`) where a cast would be O(1).
+2. Resolved in the comment: `src/render/light/flood/light_flood.axle:431-433` named `reached` and `through`, which do not exist; it now says the cells are left in `touched` and each cell's length and share are in the packed `path` plane (`pathLen`, `pathMult`).
+3. `src/world/cells/chunk/chunk_region.axle:71` and `:141` use the bit-at-a-time `Inflater` (D-09) for every chunk read, although `FastInflater` exists and `doc/handbook/history/core-review.md:285-291` already names this site as pending migration.
+4. `src/world/cells/grid/voxel_grid.axle:170-198`: a cell id is `slot * 4096 + local` in an `i32` (so at most 524 288 slots) while the chunk key allows 21 bits per axis; `ensureChunk` does not guard the slot count, so a grid past 2^31 cells would wrap silently.
+5. A code bug, reported in the final report (not a comment): `src/world/cells/world/cell_world.axle:281-308` (`applyRegion`) re-decodes loaded chunks from a region and marks them edited, but records no journal entry, so `VoxLightBridge::sync` (`bridge.axle:165-188`) does not see those changes unless a rebuild happens for another reason (the mesh is marked dirty by `restore`, `chunk.axle:439`).
+6. Resolved in the comment: `src/world/cells/chunk/chunk_region.axle:135-150` (`VoxRegion::read`) appends to `out` (`pushRange`) and does not clear it; the doc comment now says so. Callers must pass an empty buffer (`world.axle:287` does).
+7. `src/data/codec/inflate_fast.axle:389-433`: `construct` rejects only an over-subscribed code; an incomplete code (which `Inflater` refuses unless it has a single symbol, `inflate.axle:438-449`) is accepted and fails only when an unassigned bit pattern is met. The two inflaters therefore disagree on some invalid streams.
 8. `src/data/archive/zip_reader.axle:128` refuses an archive whose directory says 65 535 entries as zip64, although 65 535 is a legal non-zip64 count; conservative, but a valid archive of exactly that size is refused.
 9. `src/data/vfs/vfs_archive.axle:177-179`: `remove` drops only the index entry; the bytes stay in `files` (and `put` always appends), so an archive that is written and removed repeatedly grows until it is freed.
 10. `src/data/vfs/vfs_listing.axle:85-99`: an insertion sort over the names of a directory is O(m^2); only a problem for very large directories.
-11. `src/voxel/world/terrain.axle:299-330` computes the temperature and humidity noises before the early returns for Ocean, Mountain and Beach, and `columnsOf` is recomputed by each of the 8 vertical chunks of a column (D-73): redundant work, not a wrong result.
-12. `src/data/bytes.axle:224-231` (`grow`) copies byte by byte in a scalar loop although `bytesCopy` exists in the same file; `adler32` (`:265`) takes two `%` per byte without deferring the reduction. Both are unmeasured and could matter for large buffers (UNVERIFIED).
+11. `src/world/terrain/stock_terrain.axle:299-330` computes the temperature and humidity noises before the early returns for Ocean, Mountain and Beach, and `columnsOf` is recomputed by each of the 8 vertical chunks of a column (D-73): redundant work, not a wrong result.
+12. `src/core/bytes/byte_buf.axle:224-231` (`grow`) copies byte by byte in a scalar loop although `bytesCopy` exists in the same file; `adler32` (`:265`) takes two `%` per byte without deferring the reduction. Both are unmeasured and could matter for large buffers (UNVERIFIED).
 13. `doc/spec/lighting-math.md:30` documents a finite-range window `sat(1 - (d/R)^4)^2` "off by default for voxel flood calibration"; the voxel curve uses a different window (`curve.axle:8-9`). The document does not say which window the flood uses.
-14. Resolved in the comment: `src/voxel/world/codec.axle:3-4` said a uniform chunk is five bytes; by the layout and by `decode` (`:46`, `5 + 4 * count + packedLen`) it is 9 bytes (5-byte head + one 4-byte entry). The comment now says nine.
-15. The memory comment `src/voxel/light/world.axle:190-191` ("eight planes ... 315 MB for 9.8 million cells") equals `32 * 9.8e6 = 313.6 MB`, so it is consistent within rounding; the eight planes are red, green, blue, skySeed, path, stamp, emitters, passMasks (`flood.axle:150-155`), not the grid (1 further byte per cell).
+14. Resolved in the comment: `src/world/cells/chunk/chunk_codec.axle:3-4` said a uniform chunk is five bytes; by the layout and by `decode` (`:46`, `5 + 4 * count + packedLen`) it is 9 bytes (5-byte head + one 4-byte entry). The comment now says nine.
+15. The memory comment `src/render/light/cells/cell_light.axle:190-191` ("eight planes ... 315 MB for 9.8 million cells") equals `32 * 9.8e6 = 313.6 MB`, so it is consistent within rounding; the eight planes are red, green, blue, skySeed, path, stamp, emitters, passMasks (`flood.axle:150-155`), not the grid (1 further byte per cell).
 
 ## Summary
 

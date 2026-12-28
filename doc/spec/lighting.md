@@ -101,7 +101,7 @@ contact edge, no acne on a flat plane at grazing angle), penumbra width = analyt
 *Proved by:* each layer renders alone in a debug view; flood invariants (monotone decay, remove-then-add is the
 identity, no light through opaque cells); probe irradiance at a point equals a brute-force hemisphere integral.
 
-*Status:* layers 1 (the SH9 sky, `light_sh.axle`) and 2 (the voxel flood, `src/voxel/light/flood.axle`) have code;
+*Status:* layers 1 (the SH9 sky, `light_sh.axle`) and 2 (the voxel flood, `src/render/light/flood/light_flood.axle`) have code;
 probes (4), lightmaps (5), screen-space (6) and reflection probes (7) have none in `src/render`.
 
 ## 6. How voxel drives the lighting (the integration contract)
@@ -115,8 +115,8 @@ trait LightField     { blockLight(cell) : Vec3;  skyAccess(cell) : f32;  sunVisi
 ```
 
 - *Status:* planned. Neither trait exists in the code; the shading takes concrete values (`light_shade.axle`).
-- The **voxel module implements them** over its chunk ring; Ludax's `render/light` calls them. Nothing in
-  `src/render` imports `src/voxel` (the layer lint enforces it); the voxel module registers its providers.
+- `render/light/cells` would implement them over the chunks of `world/cells`; Ludax's `render/light` calls them. `world/cells` imports
+  nothing from `src/render`.
 - Lamps/torches are **ECS entities** with a `LightSource` component: the same component feeds the flood (static,
   voxel-aligned) *and* a dynamic point light with a shadow (when it moves or is held).
 - Chunk meshes carry packed corner light as today; the shading goes through the shared function with the

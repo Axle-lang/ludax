@@ -145,7 +145,7 @@ The memory of a session is fixed by the world's cell count `N = 320 · 96 · 320
 
 The flood is needed to compute the lamp and sky light; `LumenLight` copies that light into its own volumes at
 start-up, and the bay is never edited. After the copy nothing reads the flood: the bakes (`bakeSunSlice` and
-`bakeAll`) read the grid, the block table and the shell only (`src/voxel/light/bake.axle`, `surface.axle`).
+`bakeAll`) read the grid, the block table and the shell only (`src/render/light/bake/light_baker.axle`, `surface.axle`).
 `VoxLightWorld.releaseFlood` therefore gives the eight planes back. Proof that the picture cannot change: the render
 reads `LumenLight`, never the flood; the golden fingerprints and the pixel comparison are unchanged.
 
@@ -193,7 +193,7 @@ picture   = round16(base · share)          both sides
   converged still picture draws nothing and would otherwise pull the share up. It steps down after 3 frames in a row
   above 95 % of 16.7 ms, and up after a patience of 30 frames in a row whose cost, scaled to the next step's pixels, would
   stay under 85 % of 16.7 ms (the patience doubles, to 480, after each step down that follows a step up). Falling fast
-  and rising slowly is what keeps resizes rare (`src/render/lux/graph/lux_budget.axle`). It
+  and rising slowly is what keeps resizes rare (`src/render/light/layers/lux_budget.axle`). It
   starts at the share where the picture has about 640 × 360 pixels, the size known to hold 60 a second here, so a
   1080p screen does not begin at four times the work.
 
@@ -321,12 +321,12 @@ Memory (headless 1280 x 720, Windows working set):
 
 - `examples/rendering/dusk/src/world/scene.axle`: `tops`, `ceil`, `ceilingOf`, `canJump`, `columnJump`, `SceneRay`,
   `SceneJump`, `sceneLeave`, `sceneNext`; the walks `trace` and `visibility`.
-- `src/render/pathlight/pathlight_shaft.axle`: `LumenShaft.window`, `LumenShaft.air`.
+- `src/render/image/post/pathlight_shaft.axle`: `LumenShaft.window`, `LumenShaft.air`.
 - `examples/rendering/dusk/src/render/frame.axle`: `blendPixel`, `historyAsRadiance`, `frameAsRadiance`,
   `frameTameEdge` (moving camera only).
 - `examples/rendering/dusk/src/app/measure.axle`: `golden`, `settle`, `benchWalk`, the ray counts of `bench`.
 - `examples/rendering/dusk/src/render/worker.axle`: the ray counts per kind.
-- `src/voxel/light/world.axle`: `VoxLightWorld.releaseFlood`; `examples/rendering/dusk/src/app/session.axle` calls it.
+- `src/render/light/cells/cell_light.axle`: `VoxLightWorld.releaseFlood`; `examples/rendering/dusk/src/app/session.axle` calls it.
 - `examples/rendering/dusk/src/light/lightvol.axle`: `LumenLight` (bricks, pool, triplets, `cellAt`), `LvBlock`,
   `lvLightWord`, `lvCoverWord`, `lvSkyWord`.
 - `examples/rendering/dusk/src/world/scene.axle`: `ceilWide`, `jumpShift`, the `shift` of `ceilingOf`, `canJump`,

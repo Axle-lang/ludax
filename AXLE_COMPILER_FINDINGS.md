@@ -240,7 +240,7 @@ loop over 921 600 pixels (exposure, a 3×3 matrix, `x / (1 + x)`), planar `f32[]
 The SIMD page says the `fma` of the dispatched shapes (`f32x4`, `f32x8`, `f64x2`, `f64x4`) calls a kernel chosen at
 start-up. That call is not inlined into the loop, so every lane group pays a call and loses the registers of the
 loop. Plain `*` and `+` are left to LLVM, which contracts them into `vfmadd` anyway under F2's `contract` flag.
-**Rule in ludax until fixed:** never call `.fma()` in a loop; write `a * b + c` (`src/render/lux/simd`).
+**Rule in ludax until fixed:** never call `.fma()` in a loop; write `a * b + c` (`src/core/simd`).
 
 ### F12 — a vector `store` through a parameter does not count as writing it (E0281 asks to drop the `mut`)
 

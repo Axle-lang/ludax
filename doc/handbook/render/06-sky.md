@@ -4,7 +4,7 @@
 
 ## 1. Contract
 
-`LumenSky` (`src/render/pathlight/pathlight_sky.axle`) is the sky of one moment of the day.
+`LumenSky` (`src/render/light/sky/pathlight_sky.axle`) is the sky of one moment of the day.
 
 | Call | Returns | Cost | Smooth? |
 |---|---|---|---|
@@ -24,7 +24,7 @@ Identity: `view(d) = veil(d).colour + bodies(d) * veil(d).clear` ([1.1](../conce
 
 A latitude-longitude picture of the sky's radiance without sun disc, moon, stars or clouds: 128 cells round the
 azimuth (it wraps), 64 from nadir to zenith (it is clamped), three `f32` a cell. Each cell is a single-scattering
-integral through the atmosphere (`src/render/light/light_sky.axle`), 0.16 ms a direction, 1.3 s for the grid on one
+integral through the atmosphere (`src/render/light/sky/light_sky.axle`), 0.16 ms a direction, 1.3 s for the grid on one
 thread: it is **baked**, not evaluated per pixel. Two blurred copies (32 x 16, 8 x 4) serve rough reflections.
 
 ### 2.2 Where a direction falls
@@ -178,5 +178,5 @@ Before, the grid was recomputed on the tick: 365 ms, every 0.85 s.
 
 ## 10. Source
 
-`src/render/pathlight/pathlight_sky.axle`, `pathlight_skygrid.axle`, `pathlight_cloud.axle`,
-`pathlight_celestial.axle`, `pathlight_noise.axle`; `src/core/math/trig.axle`; `src/render/light/light_sky.axle`.
+`src/render/light/sky/pathlight_sky.axle`, `pathlight_skygrid.axle`, `pathlight_cloud.axle`,
+`pathlight_celestial.axle`, `value_noise.axle`; `src/core/math/trig.axle`; `src/render/light/sky/light_sky.axle`.

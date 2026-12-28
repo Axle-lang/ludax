@@ -4,7 +4,7 @@
 
 ## 1. Contract
 
-`LuxOcean` (`src/render/lux/fluid/lux_ocean.axle`) gives the slope of a water surface raised by a wind, at any world
+`LuxOcean` (`src/render/environment/water/lux_ocean.axle`) gives the slope of a water surface raised by a wind, at any world
 point and time, as a pixel of a given footprint can see it.
 
 - **In**: a `LuxWind` (speed m/s, direction, spreading, energy kept against the wind, shelter, fetch m) and a seed;
@@ -176,7 +176,7 @@ where it looks, so turning the camera does not move the filter. Cost: four sampl
 ### 3.8 Light through the water
 
 What the eye sees through the surface (`belowSurface` in `examples/rendering/dusk/src/render/worker.axle`), with the
-functions of `src/render/lux/medium/lux_medium.axle`:
+functions of `src/render/environment/medium/lux_medium.axle`:
 
 ```
 t        = refract(d, n, 1, 1.333)                                Snell; Fresnel F with the incident cosine
@@ -297,8 +297,8 @@ shaded by the slope towards the sun), and only to the eye: nothing reflects it.
 
 ## 8. Source
 
-- `src/render/lux/fluid/lux_fft.axle`: `LuxFft`.
-- `src/render/lux/fluid/lux_ocean.axle`: `LuxWind`, `LuxWaterSample`, `LuxOcean`, the cascades, JONSWAP, the gust table.
+- `src/render/environment/water/lux_fft.axle`: `LuxFft`.
+- `src/render/environment/water/lux_ocean.axle`: `LuxWind`, `LuxWaterSample`, `LuxOcean`, the cascades, JONSWAP, the gust table.
 - `examples/rendering/dusk/src/render/env.axle` (`ocean`, `setWind`, `setTime`),
   `examples/rendering/dusk/src/render/worker.axle` (`fluidSurface`, the footprint), `--wind` and `--wind-dir` in
   `examples/rendering/dusk/src/app/options.axle`.

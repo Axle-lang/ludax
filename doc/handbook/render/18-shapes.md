@@ -2,7 +2,7 @@
 
 ## 1. Contract
 
-`ShapeBank` (`src/world/shape/shape_bank.axle`, layer 3) gives a block a shape made of a few axis-aligned boxes in
+`ShapeBank` (`src/world/cells/grid/shape_bank.axle`, layer 3) gives a block a shape made of a few axis-aligned boxes in
 sixteenths of its cell, as block models do: a torch, a flower, a button, a lever, a fence, a lantern on a chain. A
 program marks such blocks with its own kind (dusk: `LumenKind::Shape`) and calls `intersect` when its walk enters one.
 

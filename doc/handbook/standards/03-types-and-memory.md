@@ -81,5 +81,5 @@ M1 and M3 are the safe ones.
 
 ## 7. Source
 
-`games/blockland/src/app/mc_frame.axle` (constructor of `McFrame`), `src/render/pathlight/pathlight_post.axle`
+`games/blockland/src/app/mc_frame.axle` (constructor of `McFrame`), `src/render/image/post/pathlight_post.axle`
 (constructor of `LumenPost`), `games/blockland/src/render/render_view.axle`, `render_bake.axle`.

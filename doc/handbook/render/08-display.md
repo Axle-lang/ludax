@@ -4,7 +4,7 @@
 
 ## 1. Contract
 
-`LumenPost` (`src/render/pathlight/pathlight_post.axle`) turns a picture of linear radiance into display words.
+`LumenPost` (`src/render/image/post/pathlight_post.axle`) turns a picture of linear radiance into display words.
 
 - **In**: `hdr` (`f32 x 3`, `W x H`), the settings (bloom strength, automatic or fixed exposure), the time since the
   last frame.
@@ -183,6 +183,6 @@ in the raw view), `out` (3.7 MB).
 
 ## 8. Source
 
-`src/render/pathlight/pathlight_post.axle` (`adapt`, `bright`, `coarse`, `composeWords`, `compose`, `pack`),
+`src/render/image/post/pathlight_post.axle` (`adapt`, `bright`, `coarse`, `composeWords`, `compose`, `pack`),
 `pathlight_bloom.axle` (the pyramid's arithmetic: `pkShrink`, `pkBlurAcross`, `pkBlurDown`, `pkFoldRows`, `pkBilinear`),
 `src/render/light/light_color.axle` (`lightToneCurve`, `lightSrgbEncode`).

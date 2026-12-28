@@ -78,7 +78,7 @@ With `α = roughness²`, `h = normalize(l+v)`:
 - **Analytic sky:** single scattering, Rayleigh `β_R(λ) ∝ λ⁻⁴` + Mie (Cornette–Shanks phase, `g≈0.76`) with exact
   optical depth via the **Chapman function** (no ray-march noise), the sun's colour from transmittance. Checks:
   zenith/horizon limits, sunset reddening monotone, energy of the horizon colour bounded.
-- **Voxel flood** attenuation law is *calibrated to the physical inverse-square* — see `voxel/light`; the
+- **Voxel flood** attenuation law is *calibrated to the physical inverse-square* — see `render/light/flood`; the
   calibration error is measured and reported, not asserted.
 - **Hemisphere AO / sky access:** cosine-weighted hemisphere sampling (Malley); estimator checked against the
   analytic occlusion of a known configuration (infinite wall at distance `a`, tilted plane).
@@ -119,7 +119,7 @@ A scene unit is `LIGHT_SUN_LUX / π` ≈ 31 831 cd/m², so the multiplier on sce
 at EV100 ≈ 14.7 (`ev100ForSunlitWhite`).
 
 Auto-exposure is not a histogram. The reflected-light meter `LightUnits::ev100ForAverage` exposes an average radiance
-the way a meter would; the post (`src/render/pathlight/pathlight_post.axle`) takes the geometric mean of luminance
+the way a meter would; the post (`src/render/image/post/pathlight_post.axle`) takes the geometric mean of luminance
 (`POST_KEY` 0.17, follow 0.78, the floor 2·10⁻⁵) and moves the exposure toward it with `blend = saturate(9 · dt)`: linear
 in `dt`, not the exponential `1 − exp(−dt/τ)` of an earlier plan, and so not exactly frame-rate independent.
 

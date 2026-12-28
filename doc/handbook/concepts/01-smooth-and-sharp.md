@@ -94,4 +94,4 @@ blurred by the water itself, is taken from the nearest sample.
 ## 7. Source
 
 `games/blockland/src/app/mc_frame.axle` (`trace`, `fill`, `sharedLight`),
-`src/render/pathlight/pathlight_sky.axle` (`veil`, `bodies`, `view`).
+`src/render/light/sky/pathlight_sky.axle` (`veil`, `bodies`, `view`).

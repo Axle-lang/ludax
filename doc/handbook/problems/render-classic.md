@@ -8,12 +8,12 @@ those of the working tree when this file was written. Paths are relative to `src
 ## Zone and existing prose
 
 Files read (lines): `cmd/` cmd_codec 193, cmd_costs 123, cmd_stream 289; `cpu/` cpu_bvh 387, cpu_explain 136, cpu_kernel 379,
-cpu_renderer 450, cpu_shadow 132, cpu_surface 431, cpu_tris 720; `graph/` graph_graph 345, graph_plan 543, graph_record 121,
+cpu_renderer 450, cpu_shadow 132, cpu_surface 431, cpu_tris 720; `graph/` graph_graph 345, graph_plan 543,
 graph_report 153, graph_types 196; `light/` light_brdf 170, light_color 102, light_dfg 207, light_explain 98, light_irradiance 293,
 light_material 120, light_math 165, light_quadrature 87, light_sh 223, light_shade 237, light_sky 449, light_source 196,
 light_units 119, light_vndf 71; `scene/` scene_assets 114, scene_camera 192, scene_extract 240, scene_frame 184, scene_light 153,
-scene_material 92, scene_mesh 170, scene_shapes 267; `texture/` texture 276. Not read (called from the zone): `core/math`
-(Mat3/Mat4, Frustum, Aabb, Quatd, trig `sin`/`cos`/`sqrt`), `data/bytes` (`Crc32`, `ByteBuf`), `core/jobs`, `core/profile`,
+scene_material 92, scene_mesh 170, scene_record 121, scene_shapes 267; `texture/` texture 276. Not read (called from the zone): `core/math`
+(Mat3/Mat4, Frustum, Aabb, Quatd, trig `sin`/`cos`/`sqrt`), `core/bytes/byte_buf` (`Crc32`, `ByteBuf`), `core/jobs`, `core/profile`,
 `data/image`.
 
 Existing prose: `doc/spec/rendering.md` (94 lines: data flow, command stream table, graph rules, backend contract, one paragraph on the
@@ -42,7 +42,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 
 ### R-02. I want to save, send or replay a recorded frame as bytes and refuse a damaged file instead of half-building a stream
 - **Means:** `CmdCodec::encode/decode`: magic "LXCS", version, count n, n records of 8 little-endian words, CRC-32 of everything before it. Decode checks, in order: length >= 16, magic, version, `n in [0, 1e8]` and `len == 12 + 32n + 4`, checksum, then every opcode; on any failure the target stream is left empty and a reason string is returned.
-- **Mathematics:** CRC-32 over the first `len - 4` bytes (polynomial and table are in `data/bytes`, not read: `UNVERIFIED`). Size = 12 + 32 n + 4 bytes.
+- **Mathematics:** CRC-32 over the first `len - 4` bytes (polynomial and table are in `core/bytes/byte_buf`, not read: `UNVERIFIED`). Size = 12 + 32 n + 4 bytes.
 - **Instructions:** `pushLe32` per word; `encode` is a pure function of the stream, so equal streams give equal bytes; the exact-length test happens before the CRC so a bad count cannot size a buffer.
 - **Cost:** O(n) time and 32 n + 16 bytes (the encoder reserves 4 spare bytes: `12 + 32n + 4 + 4`). No measured figure.
 - **Why this and not another:** header: a frame "can be saved, diffed, sent to another process or replayed against a different backend". Alternatives (text, no checksum) not discussed.
@@ -408,7 +408,7 @@ nr resources, E read/write declarations, B total (triangle, tile) overlaps.
 - **Instructions:** one linear scan with `runEnd`; relies on the extractor's sort to make equal state adjacent (R-45).
 - **Cost:** O(I) per Forward pass; draw calls = number of runs, which is the number of distinct (material, mesh) groups plus the splits caused by blended instances (derived).
 - **Why this and not another:** not documented (batching is the stated purpose of the sort in `scene_extract`).
-- **Where:** `graph/graph_record.axle:1-12,38-120`.
+- **Where:** `scene/scene_record.axle:1-12,38-120`.
 - **Docs:** `doc/spec/rendering.md:17-22`.
 
 ### R-41. I want to read a frame plan and its cost as text that compares byte for byte across runs

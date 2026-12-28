@@ -10,7 +10,7 @@
 - **Out**: linear radiance; for a primary ray also `gAlb`, `gPos`, `gSid`, `gBelow`, `gOpenSky`.
 - **Guarantee**: no random number. The result is a function of the ray, the world and the time.
 
-The surface formula is the engine's `lumenShadeCore` (`src/render/pathlight/pathlight_shade.axle`), shared with
+The surface formula is the engine's `lumenShadeCore` (`src/render/light/shading/pathlight_shade.axle`), shared with
 `examples/rendering/lumen`; the game supplies the point and its light sample.
 
 ## 2. The light sample of a point
@@ -168,5 +168,5 @@ All `O(1)` a sample except the rays.
 
 `games/blockland/src/app/mc_worker.axle` (`radiance`, `radianceOf`, `surface`, `water`, `fromBelow`, `fogUnder`),
 `mc_shade.axle`, `games/blockland/src/render/render_bake.axle`, `render_light.axle`;
-`src/render/pathlight/pathlight_shade.axle`, `src/render/light/light_brdf.axle`, `light_sh.axle`, `light_dfg.axle`.
+`src/render/light/shading/pathlight_shade.axle`, `src/render/light/brdf/light_brdf.axle`, `light_sh.axle`, `light_dfg.axle`.
 See also `doc/spec/lighting.md` and `doc/spec/lighting-math.md`.

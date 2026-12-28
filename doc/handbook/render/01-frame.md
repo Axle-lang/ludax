@@ -57,7 +57,7 @@ Light and albedo are accumulated apart so that a filter, when one runs, never to
 ## 5. Light shafts
 
 A screen-space estimate of the sun's light scattered by the air between the eye and what a pixel sees
-(`src/render/pathlight/pathlight_shaft.axle`).
+(`src/render/image/post/pathlight_shaft.axle`).
 
 ### 5.1 The march
 
@@ -137,4 +137,4 @@ See [1.3](../concepts/03-cost-model.md) §2 for the measured table.
 ## 9. Source
 
 `games/blockland/src/app/mc_session.axle` (`pass`, `accumulate`, `stream`, `show`),
-`mc_frame.axle` (`runRange` and every stage), `src/render/pathlight/pathlight_shaft.axle`.
+`mc_frame.axle` (`runRange` and every stage), `src/render/image/post/pathlight_shaft.axle`.

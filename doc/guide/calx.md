@@ -20,7 +20,7 @@ alone where it loses.
 | `java.util.Random` (blockland) | `JavaRandom` | call-for-call; the game's 1 614 Minecraft vectors pass |
 | Fourier transform of the ocean's grids | `Fft32` / `FftPlan` (`LuxFft` keeps its interface and owns the plan and scratch) | planar `f32`, blocked transposition for the columns; the one-stage form, which wins at `x86-64-v2` |
 | the ocean's time step (`h0 e^{iwt} + conj(h0(-k)) e^{-iwt}`) | `OceanRows32::heightRowsSinCos` on `SinCosPure::sincosX8` | `LuxOcean::update` 286 to about 145 µs for the three 64x64 cascades with the transform; the slopes moved by one ulp at most, three pinned hashes of `regress_water` refreshed |
-| CRC-32 of PNG chunks, regions, the command stream | `Crc32::crcSlice8` behind `data/bytes` `Crc32` (`ByteBuf` stores `u8[]`, the type calx takes) | 1.19 µs a KiB before, 0.35 after on 4 MiB, same sums; a range not starting at 0 is copied out (calx takes a prefix) |
+| CRC-32 of PNG chunks, regions, the command stream | `Crc32::crcSlice8` behind `core/bytes/byte_buf` `Crc32` (`ByteBuf` stores `u8[]`, the type calx takes) | 1.19 µs a KiB before, 0.35 after on 4 MiB, same sums; a range not starting at 0 is copied out (calx takes a prefix) |
 | FNV-1a of an asset's bytes | `Hash64::fnv1a64` through `ByteBuf::hash` | same function, same values |
 
 What stays in `core/math/trig.axle`, and why: `sqrt` / `sqrtD` (zero for a negative or not-a-number input: the shading takes the root of
@@ -35,8 +35,8 @@ They stay in ludax because they are written in the restricted subset the GLSL tr
 
 ## Left alone
 
-- `Fft32`: loses to the scalar transform at the default target.
-- `Adler32`: its batching is what `data/bytes` does, over `i32` sums in blocks of 2048 bytes; calx's takes a `u8[]` prefix, so the range copy of a non-zero start would be paid for nothing. The plain two-modulo loop it replaced cost 1.6 ns a byte, the batched one 0.18.
+- `Fft32`'s fused form: loses to the scalar transform at the default target; `LuxFft` uses the one-stage form (see above).
+- `Adler32`: its batching is what `core/bytes/byte_buf` does, over `i32` sums in blocks of 2048 bytes; calx's takes a `u8[]` prefix, so the range copy of a non-zero start would be paid for nothing. The plain two-modulo loop it replaced cost 1.6 ns a byte, the batched one 0.18.
 - `VoxelWalker32`: 2.2 to 2.6 times slower than the hand-written walk; the renderer's walk is the hot loop.
 - The scalar `Fast` functions: slower than the hardware on the target the engine builds for.
 - ludax's `atan2Quick` / `asinQuick`: a coarser, cheaper point than calx's `atan2Fast` (1.2e-5 rad, for table lookups by direction).
@@ -61,7 +61,8 @@ helper that calx lacks lives in `core/math/scalar` and is exported by `lib.axle`
 | `Quat::fromEuler(yaw, pitch, roll)`, `Ry * Rx * Rz` | `Quatf::fromEulerYxz` (`fromEulerXyz` is another order) | |
 | `Quat::toMat3`, `toMat4` | `Mat3f::fromQuat(q)`, `Mat4f::fromQuat(q)`; a `Transformf` keeps `toMat4()` | |
 | `Aabb::halfSize`, `expandedToPoint`, `merged`, `inflated`, `containsBox`, `fromCenterHalfSize` | `extents`, `expandedToInclude`, `unionWith`, `expandedBy`, `containsAabb`, `fromCenterExtents` | an empty box counts as contained by `containsAabb` |
-| `Ray::at`, `Ray::between`, `Sphere::bounds`, `enclosing`, `Plane::fromTriangle`, `fromEquation`, `Mat4::isInvertible`, in-place `set`, `mulAddIn`, `negateIn`, `crossIn`, `normalizeIn` | none | written out at the few call sites; tests of them were calx's to keep |
+| `Ray::at`, `Ray::between`, `Sphere::bounds`, `Plane::fromTriangle`, `Mat4::isInvertible` | `pointAt`, `fromPoints`, `boundingAabb`, `fromThreePointsChecked` (`null` when the points are in line), `inverseChecked` (`null` when singular) | |
+| `Sphere::enclosing` two spheres, in-place `set`, `mulAddIn`, `negateIn`, `crossIn`, `normalizeIn` | none | written out at the few call sites |
 | `Frustum {}`, `Plane {}`, `Ray {}`, `Aabb {}`, `Transform {}` default | no field defaults for these (a `Mat4f`, `Mat3f`, `Quatf` default is the identity) | give the fields, or hold a `Frustumf | null` |
 
 ## Speed
@@ -72,3 +73,5 @@ ray walk alone 63 to 68 ns a pixel before and 44 ns after on a loaded machine, b
 walk is noise-bound. Not shown to be faster; the hot loops use scalar fields, not the vector methods. The 8-bit pictures (a surface
 view and the view from under the water) are bit for bit the same; the HDR hashes of the pinned pictures moved in the last bit and
 were refreshed.
+
+What calx does not have yet, and what ludax still duplicates: `doc/design/calx-requests.md`.

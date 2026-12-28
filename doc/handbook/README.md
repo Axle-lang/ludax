@@ -48,7 +48,7 @@ Every chapter follows the same plan, so a reader knows where to look:
 | 5 | `history/` | [5.2 The data, simulation and tooling pass](history/data-and-sim-pass.md) | What the December 2026 pass changed, by area, what it measured and which check pins it |
 | 5 | `history/` | [5.3 What blockland handed to the core](history/blockland-core-pass.md) | Which of the game's pieces became engine or calx code, what was measured, and which were refused and why |
 
-Chapters 3.x describe the path-lit voxel picture: the engine's `src/render/pathlight` (sky, shading, display) and the
+Chapters 3.x describe the path-lit voxel picture: the engine's `src/render/{environment,surface,image}` (sky, shading, display) and the
 frame of `games/blockland` that drives it. `examples/rendering/lumen` uses the same sky, shading and display.
 
 ## Problems glossary
@@ -60,8 +60,8 @@ mechanisms nothing in `doc/` explains and with the places where a comment or a d
 
 | File | Zone | Entries |
 |---|---|---|
-| [core-world-runtime](problems/core-world-runtime.md) | `src/core`, `src/world`, `src/runtime`, `src/openworld`: maths, collections, ids, random, jobs, time, ECS, the main loop | C-01 to C-93 |
-| [data-voxel](problems/data-voxel.md) | `src/data`, `src/voxel`: codecs, archives, formats, the voxel world, the light flood, the rays and the bakes | D-01 to D-104 |
+| [core-world-runtime](problems/core-world-runtime.md) | `src/core`, `src/world`, `src/runtime`, and vehicles, missions and weather in `src/sim`: maths, collections, ids, random, jobs, time, ECS, the main loop | C-01 to C-93 |
+| [data-voxel](problems/data-voxel.md) | `src/data`, `src/world/cells`, `src/render/light`: codecs, archives, formats, the voxel world, the light flood, the rays and the bakes | D-01 to D-104 |
 | [simulation](problems/simulation.md) | `src/sim`: kinetic physics, water, animation, audio, navigation, particles | S-01 to S-100 |
 | [render-classic](problems/render-classic.md) | `src/render/{cmd,cpu,graph,light,scene,texture}`: rasteriser, BVH, render graph, BRDF, sky, tone | R-01 to R-74 |
 | [render-light](problems/render-light.md) | `src/render/{pathlight,lux}`: display, sky grids, sparse light, ocean, media, temporal upscale | L-01 to L-89 |

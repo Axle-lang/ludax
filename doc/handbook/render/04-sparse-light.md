@@ -13,7 +13,7 @@
 
 ### 1.0 Where it lives (2026-11-11)
 
-The mechanism is the engine's, in `src/render/pathlight/pathlight_sparse.axle`; a renderer supplies only what it
+The mechanism is the engine's, in `src/render/light/reuse/pathlight_sparse.axle`; a renderer supplies only what it
 alone knows.
 
 | Piece | Owner | What it does |
