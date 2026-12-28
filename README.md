@@ -187,7 +187,7 @@ ludax is early: names and formats still change.
 | | |
 |---|---|
 | **Works today** | everything under [What's inside](#whats-inside), on Windows, with tests |
-| **Linux** | a declared target with its own port; not verified for this version |
+| **Linux** | the engine tests pass in CI; the examples have not been run there, and listing a folder is not written yet |
 | **GPU** | not started: pictures are computed on the CPU |
 | **Audio output** | sound is rendered to a buffer or a WAV file; nothing drives a sound card yet |
 | **Editor** | not started |
@@ -203,7 +203,7 @@ tools/examples.sh                                # builds the examples and runs 
 tools/fmt.sh --check                             # formatting
 ```
 
-On 2026-12-28, with Axle 0.25.0 on Windows: 5,770 checks, 2 failures. Both are about files whose name is not ASCII.
+CI runs the engine suites on Windows and on Linux.
 
 ## Documentation
 
