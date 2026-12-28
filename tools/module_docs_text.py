@@ -29,6 +29,8 @@ SUBAREAS = {
     "data/image": "Pictures as RGBA pixels, and PNG.",
     "data/io": "Whole files and positional reads and writes on disk.",
     "data/io/dirs": "Listing the files of a folder.",
+    "data/io/posix": "The Linux side of opening a file by name.",
+    "data/io/win32": "The Windows side of opening a file by name: UTF-16 names.",
     "data/io/dirs/posix": "The Linux side of the folder seam.",
     "data/io/dirs/win32": "The Windows side of the folder seam.",
     "data/json": "A JSON parser, writer and document model.",

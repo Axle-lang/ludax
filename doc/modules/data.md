@@ -2,7 +2,7 @@
 
 Layer 2. Whole-file reads and writes and folder listings (`io`), codecs (LZ4, inflate/deflate), sector region files and zip archives, images, audio, models and their importers (glTF, `.bbmodel`), serialisation (NBT, name tables, typed-array blobs), virtual file system and packs, asset database.
 
-41 files in 14 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
+44 files in 16 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
 
 Read more: [problems: data and voxel](../handbook/problems/data-voxel.md).
 
@@ -88,6 +88,23 @@ The Windows side of the folder seam.
 |---|---|
 | `sys_files.axle` | the platform seam that lists the files of a directory, on Windows. |
 | `win32_find.axle` | listing the files of a directory with `FindFirstFileA`, Windows only. |
+
+## `src/data/io/posix`
+
+The Linux side of opening a file by name.
+
+| File | What it does |
+|---|---|
+| `sys_stream.axle` | the platform seam that opens a C stream by name, on Linux. |
+
+## `src/data/io/win32`
+
+The Windows side of opening a file by name: UTF-16 names.
+
+| File | What it does |
+|---|---|
+| `sys_stream.axle` | the platform seam that opens a C stream by name, on Windows. |
+| `win32_stream.axle` | opening a C stream by its Unicode name with `_wfopen`, Windows only. |
 
 ## `src/data/json`
 

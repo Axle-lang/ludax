@@ -7,7 +7,7 @@ The rules for where code goes are in [the architecture](../guide/architecture.md
 | Layer | Area | Responsibility | Files |
 |---|---|---|---|
 | 1 | [`src/core`](core.md) | maths, the lane exponential, fields, memory, containers (packed and paletted ones, the pinned LRU pool), byte buffers and text, hashes (MD5, SHA-256), ids, time, log, jobs, profiler, process, test harness | 49 |
-| 2 | [`src/data`](data.md) | whole-file reads and writes and folder listings (`io`), codecs (LZ4, inflate/deflate), sector region files and zip archives, images, audio, models and their importers (glTF, `.bbmodel`), serialisation (NBT, name tables, typed-array blobs), virtual file system and packs, asset database | 41 |
+| 2 | [`src/data`](data.md) | whole-file reads and writes and folder listings (`io`), codecs (LZ4, inflate/deflate), sector region files and zip archives, images, audio, models and their importers (glTF, `.bbmodel`), serialisation (NBT, name tables, typed-array blobs), virtual file system and packs, asset database | 44 |
 | 3 | [`src/world`](world.md) | sparse-set ECS, scenes and their transform hierarchy, spatial queries (box grid, neighbours, cell walk, ground height), cell partition and streaming, worlds made of cells (`cells`: chunks and their files, the dense grid, the streamed and edited world) and a small stock terrain to fill one | 29 |
 | 4 | [`src/sim`](sim.md) | `kinetic` physics, `fluid` water, animation, audio, navigation, particles, vehicles, missions, time of day and weather | 103 |
 | 5 | [`src/render`](render.md) | scene extraction, command stream, render graph, everything about light (`light`), the environment (water, media), surfaces, the finished image, the CPU backend, the 2D interface | 101 |
