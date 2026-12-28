@@ -7,7 +7,7 @@ formula, constant and complexity below was read in the file named in **Where**; 
 Zone: `src/render/{environment,surface,image}/*.axle` (bloom, a-trous filter, sky grid, sky, clouds, celestial bodies, face cache, sparse light,
 shading, shafts, post, noise, camera), `src/render/{layers,environment,surface,image}/**` (graph, cache, key, scheduler, budget, tiles, view, simd, ocean, fft,
 look, thin, medium, interface, immersion, sprites, clip, upscale) and the two files of `src/core/field` that the lux looks read
-(`field.axle`, `value_noise_gradient.axle`), plus `atan2Quick`/`asinQuick` of `src/core/math/trig.axle` which the sky uses.
+(`field.axle`, calx's `LatticeNoise32`), plus calx's `FastMath32::atan2Coarse`, which the sky uses.
 
 Symbols used throughout: `P` pixels of the picture (921 600 at 1280 x 720), `W x H` its sides, `s` stride between samples, `L` layers
 of a lux graph, `E` edges (reads and writes) of that graph, `N` the side of an FFT grid, `n` samples. Costs marked "measured" are
@@ -158,7 +158,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 
 ### L-10. I want 8-bit gradients without banding and without shimmer on a still picture
 - **Means:** a fixed 64 x 64 tile of hashed noise added before rounding, the same on every frame, read with two masks.
-- **Mathematics:** `dither(tx, ty) = lnUnit(tx, ty, 0, 977) - 0.5` in `[-0.5, 0.5)`; index `((y & 63) * 64) + (x & 63)`; the amplitude is one display
+- **Mathematics:** `dither(tx, ty) = LatticeNoise32::corner(tx, ty, 0, 977) - 0.5` in `[-0.5, 0.5)`; index `((y & 63) * 64) + (x & 63)`; the amplitude is one display
   code (`pkCode`: `v*255 + n + 0.5`).
 - **Instructions:** two bit masks instead of a hash per output pixel; the integer twin `grain = floor(256 dither)` is built once from the tile.
 - **Cost:** 4096 `f32` + 4096 `i32` = 32 768 bytes; `O(1)` a pixel. 
@@ -227,7 +227,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   grid.
 - **Mathematics:** grid of `128 x 64` cells, azimuth around (wraps) and elevation from nadir to zenith (clamped); cell centres at
   `elev = ((row + 1/2)/64 - 1/2) pi`, `az = ((col + 1/2)/128) 2 pi`; each cell is the single-scattering integral of `LightSky` plus the moon's lifted
-  share (`moonShare = 2.5e-6 * (26000 - 1)`). Direction -> cell: `u = atan2Quick(x, z)/2 pi` (wrapped), `v = asinQuick(y)/pi + 1/2`.
+  share (`moonShare = 2.5e-6 * (26000 - 1)`). Direction -> cell: `u = FastMath32::atan2Coarse(x, z)/2 pi` (wrapped), `v = asinCoarse(y)/pi + 1/2`.
 - **Instructions:** the bake is 2 rows a job on the pool (`SKY_ROWS_PER_JOB = 2`, 32 jobs); each row is written by one job only.
 - **Cost:** bake `128 * 64 = 8192` integrals; memory 98 304 B + 6 144 B (32 x 16) + 384 B (8 x 4), all `f32` x 3. Measured: 0.16 ms an integral, 1.3 s
   one thread (`doc/handbook/render/06-sky.md` §2.1, §7); the source comment says "some two and a half seconds of work" for the baker
@@ -253,16 +253,16 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Docs:** `doc/handbook/render/06-sky.md` §2.3.
 
 ### L-17. I want the angle of a direction for a table lookup at a fraction of the price of `atan2`
-- **Means:** `atan2Quick` and `asinQuick`, a degree-9 odd polynomial with argument folding.
+- **Means:** `FastMath32::atan2Coarse` and `asinCoarse`, a degree-9 odd polynomial with argument folding.
 - **Mathematics:** Abramowitz and Stegun 4.4.47: `atan(q) = q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)` on `[0, 1]` with `a1 = 0.9998660, a3 = -0.3302995,
   a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351`; `q = min(|x|,|y|)/max(|x|,|y|)`; fold: `a = pi/2 - a` if `|y| > |x|`, `a = pi - a` if `x < 0`, sign of `y`.
-  `asinQuick(s) = atan2Quick(s, sqrt(1 - s^2))`, input clamped to `[-1, 1]`. Error below `1.2e-5` rad (trig.axle:298; the sky's comment says `1e-5`, handbook 06 says
+  `asinCoarse(s) = FastMath32::atan2Coarse(s, sqrt(1 - s^2))`, input clamped to `[-1, 1]`. Error below `1.2e-5` rad (the sky's comment says `1e-5`, handbook 06 says
   `2e-5`: Doubts).
 - **Instructions:** one division, four multiply-adds in Horner form on `q^2`, a few compares and a sqrt for asin; purely IEEE `+ - * /` so deterministic.
-- **Cost:** `O(1)`; "about fifteen times cheaper than the exact one" (`trig.axle:309-311`). Measured: 68 ns -> 58 ns a lookup (ledger §3 rows 5-6).
+- **Cost:** `O(1)`; "about fifteen times cheaper than the exact one". Measured: 68 ns -> 58 ns a lookup (ledger §3 rows 5-6).
 - **Why this and not another:** the exact `atan2` (f64 minimax, 1.3e-7) rejected for a lookup that "needs an angle good to a small fraction of a table
   cell": 1e-5 rad is 1/5000 of a cell of 0.05 rad (`pathlight_sky.axle:529-531`). Hot-loop rule R2.
-- **Where:** `src/core/math/trig.axle:294-361`; used at `src/render/light/sky/pathlight_sky.axle:531-538`.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`; used at `src/render/light/sky/pathlight_sky.axle:531-538`.
 - **Docs:** `doc/handbook/render/06-sky.md` §4; `standards/01-hot-loop-rules.md` R2, R8.
 
 ### L-18. I want a rough surface to reflect a blurred sky and a mirror a sharp one, reading only the levels the answer needs
@@ -309,7 +309,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Cost:** `O(octaves kept)` (at most 5 lookups of value noise), fewer far away: overhead all five; 17 degrees two; 11.5 degrees one; under 7.9 degrees none (doc 06 §3.1). Measured: two
   consecutive frames of a slow turn, mean difference 0.65 -> 0.19 levels (doc 06 §3.1; ledger §3 row 8).
 - **Why this and not another:** ledger §3 row 7: "5 octaves of noise a lookup: aliasing at the horizon: replaced by 8".
-- **Where:** `src/core/noise/value_noise.axle:60-84` (`lnFbm2Soft`), `src/render/light/sky/pathlight_cloud.axle:108-117,150-184`.
+- **Where:** calx's `LatticeNoise32` (`LatticeNoise32::fbm2XzFiltered`), `src/render/light/sky/pathlight_cloud.axle:108-117,150-184`.
 - **Docs:** `doc/handbook/render/06-sky.md` §3.1.
 
 ### L-22. I want a cloud deck that does not come closer when I fly up, lit from the sun's side with a silver lining
@@ -346,9 +346,9 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 
 ### L-25. I want fixed stars that twinkle, and a moon with seas and craters, with no texture
 - **Means:** a star is one cell of a direction grid selected by a hash; the moon's face is two octaves of value noise on the disc.
-- **Mathematics:** cell `floor(260 d)` (componentwise), `h = lnUnit(cell, 331)`; a star where `h >= 0.9975` (a quarter of a percent of cells); brightness `k^2 * (0.9 + 0.1 sin(3 t + 40 warm))`,
+- **Mathematics:** cell `floor(260 d)` (componentwise), `h = LatticeNoise32::corner(cell, 331)`; a star where `h >= 0.9975` (a quarter of a percent of cells); brightness `k^2 * (0.9 + 0.1 sin(3 t + 40 warm))`,
   `k = (h - 0.9975)/0.0025`; colour `lerp(cold, warm, warm)`. Moon: `dim = 1 - 0.55 smoothstep(0.45, 0.7, sea) - 0.18 crater`; radiance `moonIrr dim / (pi sin^2 r)`, `r = 0.017`.
-- **Instructions:** pure hash, no table; the moon uses `anyPerpendicular` and `cross` to make the disc's frame, two `lnValue2` lookups.
+- **Instructions:** pure hash, no table; the moon uses `anyPerpendicular` and `cross` to make the disc's frame, two `LatticeNoise32::value2Xz` lookups.
 - **Cost:** a star test is three floors, one hash, one compare a pixel (cheaper still when `night = 0`: the test is skipped); the moon disc only inside `cos(r)`. No memory.
 - **Why this and not another:** doc 06 §5: "A star is one direction cell, so it is one or two pixels: it must be evaluated per pixel and must not be averaged with a reprojected history".
 - **Where:** `src/render/light/sky/pathlight_celestial.axle:15-19,40-57,73-107`; `src/render/light/sky/pathlight_sky.axle:639-657`.
@@ -490,7 +490,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 
 ### L-38. I want a per-pixel jittered shaft march whose pattern does not alias into columns
 - **Means:** each frame jitters the start of the march and the offset of its steps from a hash of the pixel and the frame; the frame averages frames.
-- **Mathematics:** `(jx, jy, offset) = lnUnit(x, y, frame, 1..3)`, start `p = pixel + 1/2 + (j - 1/2) 2 * 3` pixels, step fraction `(k + offset)/24`; the same weights as L-37; frames are blended with `keep(fresh, sameCam)`: 0 on a fresh frame,
+- **Mathematics:** `(jx, jy, offset) = LatticeNoise32::corner(x, y, frame, 1..3)`, start `p = pixel + 1/2 + (j - 1/2) 2 * 3` pixels, step fraction `(k + offset)/24`; the same weights as L-37; frames are blended with `keep(fresh, sameCam)`: 0 on a fresh frame,
   0.88 with a still camera, 0.65 otherwise.
 - **Instructions:** three hashes a pixel; the window/air shortcuts of L-37.
 - **Cost:** `O(24)` a marched pixel; the history keeps an extra plane (not in this file).
@@ -511,20 +511,20 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 
 ### L-40. I want integer noise that is the same on every run and every thread
 - **Means:** a SplitMix64-finalised hash of integer lattice coordinates; no libm, no wall clock, no iteration order.
-- **Mathematics:** `h = x*73856093 xor y*19349663 xor z*83492791 xor seed*2654435761` (as `i64`), `lnHash = hashMix(h) >>> 40` (24 bits), `lnUnit = lnHash * 2^-24` in `[0, 1)`. The constants are the classic spatial-hash primes; the quality of the mix is the finaliser's.
+- **Mathematics:** `h = x*73856093 xor y*19349663 xor z*83492791 xor seed*2654435761` (as `i64`), `HashX4::lattice24Gamma = hashMix(h) >>> 40` (24 bits), `LatticeNoise32::corner = HashX4::lattice24Gamma * 2^-24` in `[0, 1)`. The constants are the classic spatial-hash primes; the quality of the mix is the finaliser's.
 - **Instructions:** three multiplies, three xors, the finaliser, a shift and a convert; no table; `lnFloor` is a convert and a compare.
 - **Cost:** `O(1)`, a few ns a hash (UNVERIFIED: no number in the files); no memory.
 - **Why this and not another:** `doc/handbook/concepts/02-determinism.md` §2.1 describes the policy (hash not generator state); the comparison of hashes is `not documented`.
-- **Where:** `src/core/noise/value_noise.axle:10-33`, `src/core/noise/value_noise_gradient.axle:20-29`.
+- **Where:** calx's `LatticeNoise32`, calx's `LatticeNoise32`.
 - **Docs:** `doc/handbook/concepts/02-determinism.md` §2.1.
 
 ### L-41. I want smooth noise on the ground plane, and an `fbm` with its octaves cut off beyond what a reader can see
 - **Means:** value noise with a cubic fade, summed over octaves; the soft variant replaces octaves finer than the reader's footprint by their mean.
-- **Mathematics:** `lnFade(t) = t^2 (3 - 2t)`; value `lerp(lerp(a, b, fx), lerp(c, d, fx), fz)`; fbm `sum 0.5^o v(x 2.03^o)/sum 0.5^o` (lacunarity `2.03`, not 2, so lattices never line up); `lnFbm2Soft` keep weight `saturate(wave/finest - 1)`.
+- **Mathematics:** `lnFade(t) = t^2 (3 - 2t)`; value `lerp(lerp(a, b, fx), lerp(c, d, fx), fz)`; fbm `sum 0.5^o v(x 2.03^o)/sum 0.5^o` (lacunarity `2.03`, not 2, so lattices never line up); `LatticeNoise32::fbm2XzFiltered` keep weight `saturate(wave/finest - 1)`.
 - **Instructions:** one hash per corner (4 a lookup per octave); the soft variant skips the lookup when `keep <= 0`.
 - **Cost:** `O(octaves)` lookups of 4 hashes each; no memory.
 - **Why this and not another:** `not documented` for value noise over Perlin/simplex; the 2.03 lacunarity is explained in `lux_field.axle:38`.
-- **Where:** `src/core/noise/value_noise.axle:35-101`.
+- **Where:** calx's `LatticeNoise32`.
 - **Docs:** `doc/handbook/render/06-sky.md` §3.1 (the soft variant).
 
 ### L-42. I want a camera ray per pixel with no trigonometry in the loop
@@ -649,7 +649,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 
 ### L-54. I want eight pixels at a time, with the compiler doing the easy parts and my lanes doing the rest
 - **Means:** planar (one plane per channel) `f32[]` buffers, so a plain loop is vectorised by the compiler; hand-written `f32x8` lanes only where it will not: a call (`exp`), a branch-free select, a long body.
-- **Mathematics:** none: plain arithmetic. `luxMin8/Max8` are `select(a < b, a, b)`; `luxClamp8` clamps with two selects, and a NaN lane comes out as `hi`, never NaN.
+- **Mathematics:** none: plain arithmetic. `LaneMath32::minFast/Max8` are `select(a < b, a, b)`; `LaneMath32::clampNanHigh` clamps with two selects, and a NaN lane comes out as `hi`, never NaN.
 - **Instructions:** never `.fma()` on a dispatched shape (a call through a start-up trampoline; 9 times slower: F11); write `a * b + c`, which LLVM contracts to `vfmadd`. A literal splat needs an `f32` binding first (`luxSplat`).
 - **Cost:** measured on 2026-11-23 (Ryzen 9 9900X, one thread, 921 600 pixels): exposure + 3 x 3 matrix + `x/(1+x)` over planar buffers 0.32 ns/px, scalar-and-vectorised equal to the lane code; interleaved RGB stays scalar at 1.31 ns/px
   (`lux_simd.axle:1-9`; handbook 12 §5 says 0.29: Doubts).
@@ -746,7 +746,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
 - **Mathematics:** `g(x, z, t) = 1 + 1.1 (fbm(x', z') - 0.5)`, 3 octaves at 0.018 cycles a metre, `(x', z') = (x, z) - w_hat 0.35 U t`; range about `0.45..1.55`. Seamless by the classic blend `T(x, z) = f(x, z)(1-a)(1-b) + f(x-P, z) a (1-b) + f(x, z-P)(1-a) b + f(x-P, z-P) a b`,
   `a = x/P`, `b = z/P`, `P = 1024 m`; the values on opposite edges agree.
 - **Instructions:** the table is read with an `& (n-1)` wrap; the bilinear is a `lerp` of a `lerp`.
-- **Cost:** one bilinear read replaces a 3-octave noise evaluation (59 -> 46 ns a sample, handbook 14 §3.5, §6); table `128 x 128 x 4 B = 65 536 B`; the bake is 65 536 `lnFbm2` evaluations of 3 octaves (4 a cell, `lux_ocean.axle:529-532`; handbook 14 §5 says 16 384: Doubts).
+- **Cost:** one bilinear read replaces a 3-octave noise evaluation (59 -> 46 ns a sample, handbook 14 §3.5, §6); table `128 x 128 x 4 B = 65 536 B`; the bake is 65 536 `LatticeNoise32::fbm2Xz` evaluations of 3 octaves (4 a cell, `lux_ocean.axle:529-532`; handbook 14 §5 says 16 384: Doubts).
 - **Why this and not another:** the measured saving above; period 1 024 m is "three times the world" (`lux_ocean.axle:33`; the world's size is not in the file: UNVERIFIED).
 - **Where:** `src/render/environment/water/lux_ocean.axle:94-101,433-440,515-558`.
 - **Docs:** `doc/handbook/render/14-water-surface.md` §3.5.
@@ -794,7 +794,7 @@ Existing prose: handbook chapters `doc/handbook/render/01..18`, `concepts/01..04
   is computed once per node at `pack`, not per point.
 - **Cost:** "the value plus a few multiplies"; a noise octave 4 hashes (handbook 15 §5); memory `LUX_FIELD_SLOT` floats a node a worker (a tape of 30 nodes is 960 bytes).
 - **Why this and not another:** `lux_noise.axle:11`: "a gradient costs a few multiplies more than the value, not two more evaluations" (against finite differences). A node can only name earlier nodes, so evaluation in build order is always right and a shared node is evaluated once.
-- **Where:** `src/core/noise/value_noise_gradient.axle:1-66`, `src/core/field/field.axle:1-25,343-408,497-623`.
+- **Where:** calx's `LatticeNoise32`, `src/core/field/field.axle:1-25,343-408,497-623`.
 - **Docs:** `doc/handbook/render/15-view-layers.md` §3.1-3.2.
 
 ### L-68. I want a composition of noises and warps never to alias, however far or oblique the view
@@ -1045,13 +1045,13 @@ Mechanisms with a formula or a rule in the code and no, or only a passing, sente
 | Cost meter of the governor (L-52) | `src/render/light/layers/lux_budget.axle:33,61-69` | the running mean of weight 1/8 and what it feeds |
 | Compile complexity of the lux graph (L-49) | `src/render/light/layers/lux_graph.axle:225-313` | an honest bound (the file and handbook 12 now both say `O(L^3 E^2)` worst case, from the fixed point `findLive` -> `feedsLiveLayer` -> `layerReads`) |
 | YCoCg history clip (L-82) | `src/render/image/reuse/lux_clip.axle:1-124` | its law (reach along the line to the mean), and that the upscaler does not call it (only handbook 13 §3.6 mentions the withdrawn use) |
-| Hash primes and quality (L-40) | `src/core/noise/value_noise.axle:10-33`, `src/core/noise/value_noise_gradient.axle:20-29` | why these constants and the statistical quality of the 24 bits; handbook 02 §2.1 gives the policy only |
+| Hash primes and quality (L-40) | calx's `LatticeNoise32`, calx's `LatticeNoise32` | why these constants and the statistical quality of the 24 bits; handbook 02 §2.1 gives the policy only |
 | Face cache slot hash and eviction (L-33) | `src/render/light/reuse/pathlight_facecache.axle:63-67` | the slot function (`(h * 40503) & mask`) and the expected collision rate; handbook 11 §4 was not read for it (`UNVERIFIED`) |
 | Light memo's collision rule (L-32) | `src/render/light/reuse/pathlight_sparse.axle:356-411` | handbook 04 §1.0 lists the class; the slot hash and the "a second key takes its place" rule are not described |
 | Camera basis and `project` (L-42) | `src/render/scene/pathlight_camera.axle:58-117` | the yaw/pitch convention beyond the file's own header, the 0.01 rad pole margin |
 | Sprite style and texel (L-81) | `src/render/image/post/lux_sprites.axle:69-82,149-163` | fade distances 0.4 / 2.0 m, the 0.025 share, the 0.45 rim; handbook 15 §3.6 was read only by its heading (`UNVERIFIED`) |
 | Shading constants (L-39) | `src/render/light/shading/pathlight_shade.axle:31-47` | the access floor 0.35, flood 0.3, cloud removal 0.78, horizon -0.04; handbook 05 §3 was not read line by line (`UNVERIFIED`) |
-| Planar layout and lane helpers (L-54) | `src/core/simd/lanes.axle:44-67` | `luxMin8/Max8/Clamp8` semantics (the NaN rule) are in the code only |
+| Planar layout and lane helpers (L-54) | `src/core/simd/lanes.axle:44-67` | `LaneMath32::minFast/Max8/Clamp8` semantics (the NaN rule) are in the code only |
 
 ## Doubts
 
@@ -1064,7 +1064,7 @@ and item 21 (the world size is not in the code read; unverified).
 1. `doc/handbook/render/08-display.md` §3.1: "The game caps it at 4 so that night stays dark"; `pathlight_post.axle:48-49` bounds the exposure at `0.04..90` and the cap, if any, is in a program outside this zone (`UNVERIFIED`).
 2. `doc/handbook/render/08-display.md` §5 table ("Display 44 ms", compose and pack 39 ms with 3 `sqrt`) against ledger §5 row 4 (21 ms, no `sqrt`) and the code (`pathlight_post.axle:506-658`): the chapter's table describes an older step.
 3. `src/render/light/sky/pathlight_sky.axle:228-229`: "some two and a half seconds of work" for one bake; `doc/handbook/render/06-sky.md` §2.1 and §7: 0.16 ms an integral, 1.3 s on one thread.
-4. Accuracy of the quick angles: `src/render/light/sky/pathlight_sky.axle:529-530` says 1e-5 radian, `src/core/math/trig.axle:298,310,349` says 1.2e-5, `doc/handbook/render/06-sky.md` §4 table says 2e-5.
+4. Accuracy of the quick angles: `src/render/light/sky/pathlight_sky.axle:529-530` says 1e-5 radian, calx's `F32`, `PureTrig32`, `FastMath32` says 1.2e-5, `doc/handbook/render/06-sky.md` §4 table says 2e-5.
 5. `doc/handbook/render/06-sky.md` §5: a star's brightness `k^2 (0.75 + 0.25 sin(...))`; `src/render/light/sky/pathlight_celestial.axle:51-52` has `0.9 + 0.1 sin(...)`.
 6. `src/render/image/post/pathlight_shaft.axle:1-13`: the header describes only the jittered per-pixel march and the frame average; `skyShare`/`marchShare` (138-215), which draw no random number, are what the pictures use (`doc/handbook/render/01-frame.md` §5.1).
 7. `src/render/environment/medium/lux_interface.axle:11` (header: "Fresnel Schlick's") against `luxViewFresnel` at 149-166 (exact equations, "Schlick's approximation, which this replaced"); `doc/handbook/render/17-media-and-interfaces.md` §3 (`fresnel F = f0 + (1 - f0)(1 - max(-n.d, 0.001))^5`) also shows the old form.
@@ -1085,7 +1085,7 @@ and item 21 (the world size is not in the code read; unverified).
 
 ## Summary
 
-Read in full: every file of `src/render/{environment,surface,image}` except `pathlight_settings.axle` (only its constants and field list were listed), every file of `src/render/{layers,environment,surface,image}` (graph, fluid, look, medium, simd, sprite, temporal), `src/core/field/field.axle`, `src/core/noise/value_noise_gradient.axle`, and the quick-trigonometry block of `src/core/math/trig.axle`;
+Read in full: every file of `src/render/{environment,surface,image}` except `pathlight_settings.axle` (only its constants and field list were listed), every file of `src/render/{layers,environment,surface,image}` (graph, fluid, look, medium, simd, sprite, temporal), `src/core/field/field.axle`, calx's `LatticeNoise32`, and the quick-trigonometry block of calx's `F32`, `PureTrig32`, `FastMath32`;
 and, in the handbook, the complexity ledger, `render/01` §5, `04` §2, `06`, `07` §3-5, `08` §3-5, `10` §2.3, `11` §3 and §6, `12`, `14`, `15` §3-5, `16` §2-6, `17`, `18`, and the rule table of `standards/01`. Chapters `02`, `03`, `05`, `09`, `13` (apart from §3.6 and §3.9), `concepts/01-03` and `standards/02-03` were only skimmed by heading or grepped
 for names, so entries whose **Docs** line cites them for more than a title are marked "not read in detail". The 89 entries (L-01 to L-89) group into display, sky and clouds, sparse light and the face cache, the lux graph and governor, the ocean, looks and fields, media, sprites and the temporal stages. Not verified: any timing (nothing was built or run; every
 "measured" figure is quoted with its file), the cost of the hash in L-40, the cache-fit claim of L-50, the `LuxGraph.compile` bound of L-49 (counted from the loops only), the Axle compiler reasons behind L-14 and L-20 (they are quoted from comments), the cap on exposure of Doubt 1, and the world size of Doubt 21. This file was the only one created in the repository; no other repository file was edited.

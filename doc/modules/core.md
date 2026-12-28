@@ -1,19 +1,18 @@
 # `src/core`
 
-Layer 1. Maths, SIMD lanes, noise and fields, memory, containers (packed and paletted ones, the pinned LRU pool), byte buffers and text, hashes (MD5, SHA-256), ids, random numbers, time, log, jobs, profiler, process, test harness.
+Layer 1. Maths, the lane exponential, fields, memory, containers (packed and paletted ones, the pinned LRU pool), byte buffers and text, hashes (MD5, SHA-256), ids, time, log, jobs, profiler, process, test harness.
 
-54 files in 20 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
+49 files in 18 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
 
 Read more: [the determinism chapter](../handbook/concepts/02-determinism.md); [hot-loop rules](../handbook/standards/01-hot-loop-rules.md); [problems: core, world, runtime](../handbook/problems/core-world-runtime.md).
 
 ## `src/core/bytes`
 
-The growable byte buffer with its checksums, and IEEE 754 bits.
+The growable byte buffer with its checksums.
 
 | File | What it does |
 |---|---|
-| `byte_buf.axle` | a growable run of bytes, and the checksums file formats put on them. |
-| `ieee.axle` | IEEE 754 single-precision numbers to and from their 32 bits. |
+| `byte_buf.axle` | a growable run of bytes. |
 
 ## `src/core/collections`
 
@@ -37,7 +36,7 @@ Bit-packed and paletted cell stores.
 
 | File | What it does |
 |---|---|
-| `packed_cells.axle` | fixed-width entries packed into 64-bit words, never spanning two words. |
+| `packed_cells.axle` | whole runs of 16-bit cell values in and out of calx's packed words. |
 | `paletted_pool.axle` | many paletted containers of equal size, stored side by side in two pools. |
 
 ## `src/core/field`
@@ -98,15 +97,14 @@ Levelled logging to sinks, with records and an in-memory sink for tests.
 
 ## `src/core/math`
 
-Scalar helpers, ray and shape intersection tests, the guarded square root and arc functions, and the narrowing between f64 world and f32 renderer. The vectors, matrices, quaternions, transforms and shapes are calx's (`doc/guide/calx.md`).
+Scalar helpers, ray and shape intersection tests, and the narrowing of rotations. The vectors, matrices, quaternions, transforms and shapes, the noise, the random numbers and the guarded roots and arcs are calx's (`doc/guide/calx.md`).
 
 | File | What it does |
 |---|---|
-| `convert.axle` | between the f64 world and the f32 renderer. |
+| `convert.axle` | a rotation between the f64 world and the f32 renderer. |
 | `dintersect.axle` | rays and shapes against each other. |
 | `intersect.axle` | rays and shapes against each other. |
 | `scalar.axle` | constants and one-number helpers, in f32 and f64. |
-| `trig.axle` | what calx's trigonometry does not do: the guarded square root, the clamped inverse functions and the quick pair. |
 
 ## `src/core/mem`
 
@@ -115,15 +113,6 @@ A bump arena for scratch memory freed all at once.
 | File | What it does |
 |---|---|
 | `arena.axle` | a bump allocator over one block of raw memory, freed all at once. |
-
-## `src/core/noise`
-
-Value noise from integer hashes, plain and with its exact gradient.
-
-| File | What it does |
-|---|---|
-| `value_noise.axle` | integer hashes and smooth value noise: the only source of variety in the worlds and textures built on it. |
-| `value_noise_gradient.axle` | value noise with its exact gradient, in the core so that rendering and simulation share one noise. |
 
 ## `src/core/process`
 
@@ -160,21 +149,13 @@ Named scoped timers collected per frame.
 | `names.axle` | interned profiler scope names. |
 | `profiler.axle` | scoped CPU timing, recorded into a preallocated ring of frames. |
 
-## `src/core/rng`
-
-The Pcg32 generator: explicit, seedable, deterministic random numbers.
-
-| File | What it does |
-|---|---|
-| `pcg32.axle` | a small, fast, explicitly seeded random number generator. |
-
 ## `src/core/simd`
 
-Eight-lane helpers for per-pixel loops.
+The eight-lane exponential of fog and absorption.
 
 | File | What it does |
 |---|---|
-| `lanes.axle` | eight pixels at a time: the lane helpers the light layers are written with. |
+| `lanes.axle` | the exponential of a decay, eight lanes at a time: `e^-tau` for fog and absorption. |
 
 ## `src/core/test`
 

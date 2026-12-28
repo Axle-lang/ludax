@@ -4,7 +4,7 @@
 """
 
 SUBAREAS = {
-    "core/bytes": "The growable byte buffer with its checksums, and IEEE 754 bits.",
+    "core/bytes": "The growable byte buffer with its checksums.",
     "core/collections": "Containers whose growth, cost and aborts are stated: dynamic vectors, hash maps, rings, sparse sets, heaps, bit sets, class sets, numbered slots and the pinned LRU pool.",
     "core/collections/packed": "Bit-packed and paletted cell stores.",
     "core/field": "Fields: functions of a point and the time with exact gradients, as tapes of operations, read by looks and effects.",
@@ -12,15 +12,13 @@ SUBAREAS = {
     "core/id": "Entity ids with generations and their allocator, interned strings, and the containers keyed by them (slab, string map).",
     "core/jobs": "The fixed worker pool and the range kernels it runs: loops cut into chunks over all cores, with a result that does not depend on the number of threads.",
     "core/log": "Levelled logging to sinks, with records and an in-memory sink for tests.",
-    "core/math": "Scalar helpers, ray and shape intersection tests, the guarded square root and arc functions, and the narrowing between f64 world and f32 renderer. The vectors, matrices, quaternions, transforms and shapes are calx's (`doc/guide/calx.md`).",
+    "core/math": "Scalar helpers, ray and shape intersection tests, and the narrowing of rotations. The vectors, matrices, quaternions, transforms and shapes, the noise, the random numbers and the guarded roots and arcs are calx's (`doc/guide/calx.md`).",
     "core/mem": "A bump arena for scratch memory freed all at once.",
-    "core/noise": "Value noise from integer hashes, plain and with its exact gradient.",
     "core/process": "What the operating system says of this process: its memory.",
     "core/process/posix": "The Linux side of the process seam.",
     "core/process/win32": "The Windows side of the process seam.",
     "core/profile": "Named scoped timers collected per frame.",
-    "core/rng": "The Pcg32 generator: explicit, seedable, deterministic random numbers.",
-    "core/simd": "Eight-lane helpers for per-pixel loops.",
+    "core/simd": "The eight-lane exponential of fog and absorption.",
     "core/test": "The check harness every test suite uses.",
     "core/text": "UTF-8, base64, and the line, word and number scanner of the text formats.",
     "core/time": "The monotonic clock, the fixed-step accumulator and timers.",

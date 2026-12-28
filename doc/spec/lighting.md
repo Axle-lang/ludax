@@ -73,7 +73,7 @@ diffuse/specular. Extensions added behind flags: clearcoat, transmission/glass t
 so a voxel block next to a glTF prop is lit by the same sun with the same colour.
 
 *Proved by:* **white-furnace** (albedo 1, any roughness, uniform environment ⇒ pixel = environment, within ε);
-BRDF energy ≤ 1 by deterministic quadrature (`light_dfg.axle`, not Monte Carlo); reciprocity; Fresnel → 1 at grazing.
+BRDF energy ≤ 1 by deterministic quadrature (calx's `DfgQuad`, not Monte Carlo); reciprocity; Fresnel → 1 at grazing.
 
 ## 4. Shadows
 

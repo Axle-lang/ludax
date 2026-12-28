@@ -2,7 +2,7 @@
 
 Layer 5. Scene extraction, command stream, render graph, everything about light (`light`), the environment (water, media), surfaces, the finished image, the CPU backend, the 2D interface.
 
-103 files in 24 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
+101 files in 24 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
 
 Read more: [the frame](../handbook/render/01-frame.md); [problems: classic rendering](../handbook/problems/render-classic.md); [problems: light and display](../handbook/problems/render-light.md).
 
@@ -163,9 +163,7 @@ Read more: [the lighting contract](../spec/lighting.md); [the lighting mathemati
 | File | What it does |
 |---|---|
 | `light_brdf.axle` | GGX, Smith, Schlick, multiple scattering and diffuse (doc/spec/lighting-math.md §3), f32 with f64 twins. |
-| `light_dfg.axle` | the directional albedo of the specular lobe, tabulated by quadrature (not Monte Carlo). |
 | `light_material.axle` | a glTF metallic-roughness material and the surface point it is shaded at. |
-| `light_quadrature.axle` | Gauss-Legendre nodes and weights, computed, never typed in. |
 | `light_vndf.axle` | sampling the distribution of VISIBLE GGX normals (Heitz 2018, doc/spec/lighting-math.md §3). |
 
 ## `src/render/light/cells`

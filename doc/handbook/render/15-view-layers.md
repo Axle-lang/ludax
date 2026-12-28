@@ -46,7 +46,7 @@ mark) and evaluates only those.
 
 A value read at a point turns its own gradient into the hit's through the transpose:
 `∂f/∂u = g_x J₀₀ + g_y J₁₀`, `∂f/∂v = g_x J₀₁ + g_y J₁₁`. `add`, `mul` and `remap` follow the sum, product and
-scale rules. Value noise has an exact gradient (`value_noise_gradient`): with the fade `s(t) = t²(3 - 2t)`,
+scale rules. Value noise has an exact gradient (calx's `LatticeNoise32`): with the fade `s(t) = t²(3 - 2t)`,
 
 ```
 ∂n/∂x = s'(fx) ((b - a) + ((d - c) - (b - a)) s(fy)),   ∂n/∂y = s'(fy) (bottom - top),   s'(t) = 6t(1 - t)
@@ -142,6 +142,6 @@ lava as a look, motion vectors from the fields for the history.
 
 ## 8. Source
 
-`src/core/noise/value_noise_gradient.axle`, `src/core/field/field.axle`, `src/render/surface/look/lux_look.axle`,
+calx's `LatticeNoise32`, `src/core/field/field.axle`, `src/render/surface/look/lux_look.axle`,
 `src/sim/particles/particles.axle`, `examples/rendering/dusk/src/render/looks.axle`, the worker's `thin`, the frame's
 `splat`, the session's `portalMotes`; checks in `tests/src/lux_field.axle`.

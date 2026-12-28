@@ -22,7 +22,7 @@ Layers, bottom to top. A module imports from its own layer or below: never above
 
 | Layer | Directory | Holds |
 |---|---|---|
-| 1 | `src/core` | maths, SIMD lanes, noise and fields, memory, containers, bytes and text, hashes, ids, random, time, log, jobs, profiler, process, the test harness |
+| 1 | `src/core` | maths, the lane exponential, fields, memory, containers, bytes and text, hashes, ids, time, log, jobs, profiler, process, the test harness |
 | 2 | `src/data` | files and folders, codecs, archives, images, audio, models, serialisation, the virtual file system and packs, the asset database |
 | 3 | `src/world` | ECS, scenes, spatial queries (grid, neighbours, cell walk, ground height), cell streaming, worlds made of cells (`cells`: chunks, grid, streamed world) and a stock terrain |
 | 4 | `src/sim` | physics (`kinetic`), water (`fluid`), animation, audio, navigation, particles, vehicles, missions, time of day and weather (`environment`) |
@@ -36,7 +36,7 @@ and no game is named in its code, comments, tests or guides: a format is describ
 Platform seams are ports: `src/<area>/<feature>/<port>/sys_*.axle` holds one platform's side (`win32`, `posix`), declared in
 `axle.toml`; the face a program sees sits one folder up and is the only importer.
 
-## The language, Axle 0.24
+## The language, Axle 0.25
 
 **Declarations**
 - Visibility is part of the design: private until something outside the file needs it, then `pub(crate)`, `pub` only for what a game may
@@ -55,9 +55,9 @@ Platform seams are ports: `src/<area>/<feature>/<port>/sys_*.axle` holds one pla
 **Numbers**
 - Nothing converts implicitly when it loses something: `i64`→`i32`, `f64`→`f32`, integer→float all need `as`. A bare `let x = 0.5`
   is `f64`; a literal beside an `f32` takes its width. Float division by zero traps: guard every divide.
-- `f32` on hot paths, `f64` for positions in the world. No libm `sin`/`cos` where results must be deterministic (`Trig32`, `Pure64`).
+- `f32` on hot paths, `f64` for positions in the world. No libm `sin`/`cos` where results must be deterministic (calx's `Trig32`, `Pure64`).
 - Determinism is a feature: no wall clock in a simulation, no order that depends on a hash or a thread, random numbers from an
-  explicit `Pcg32`.
+  explicit `Pcg32` (calx's).
 
 **Ownership and mutability**
 - `var` only where the body reassigns the binding (`x = …`, `x += …`, `x[i] = …`, `x.field = …`); anything else is `let`.
@@ -93,8 +93,8 @@ Projections are the `Zo` forms (`perspectiveZoFlipY`, `Frustumf::fromViewProject
 
 - **Never commit**, nor let an agent, unless asked. No `Co-Authored-By` trailer. At most three agents at once, each in its own folder.
 - **Never a bare `axle fmt`**: it rewrites `vendor/smalt`. Use `tools/fmt.sh` (or `axle fmt` on explicit, non-empty paths).
-- **Build with `-O 3`**; a package sets `[profile.dev] opt-level = 3` so a plain `axle build` is the fast one. The code needs Axle 0.24.0
-  or newer (`axle = ">=0.24"` in each manifest). Run builds through `tools/lowprio.sh`.
+- **Build with `-O 3`**; a package sets `[profile.dev] opt-level = 3` so a plain `axle build` is the fast one. The code needs Axle 0.25.0
+  or newer (`axle = ">=0.25"` in each manifest). Run builds through `tools/lowprio.sh`.
 - **Stop only processes you started**, and never write to the user's own data folders or saves.
 - **A bug fixed gets the check that failed before it.** Test against the specification, not against what the code happens to give.
 - **A number that gates the build moves only on purpose**, and is said aloud. A change meant to be invisible leaves pictures equal byte

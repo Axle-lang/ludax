@@ -2,7 +2,7 @@
 
 Layer 3. Sparse-set ECS, scenes and their transform hierarchy, spatial queries (box grid, neighbours, cell walk, ground height), cell partition and streaming, worlds made of cells (`cells`: chunks and their files, the dense grid, the streamed and edited world) and a small stock terrain to fill one.
 
-30 files in 8 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
+29 files in 8 sub-areas. Generated from the file headers by `tools/gen_module_docs.py`: edit the header, not this page.
 
 Read more: [problems: core, world, runtime](../handbook/problems/core-world-runtime.md).
 
@@ -77,7 +77,6 @@ Questions about space: boxes near a box, agents near a point, the cells a ray cr
 | `ground.axle` | the one question vehicles, props and missions ask of the ground: how high is it here? |
 | `neighbor_grid.axle` | find the agents near a point without comparing every pair. |
 | `spatial_grid.axle` | a uniform grid that answers "what is near this box". |
-| `voxel_dda.axle` | walking a ray through the voxel cells it crosses, in order (Amanatides & Woo). |
 
 ## `src/world/streaming`
 

@@ -4,7 +4,7 @@ Ludax is one crate organised in layers. A module imports from its own layer or b
 
 | Layer | Directory | Responsibility |
 |---|---|---|
-| 1 | `src/core` | maths, SIMD lanes, noise and fields, memory, containers (packed and paletted ones, the pinned LRU pool), byte buffers and text, hashes (MD5, SHA-256), ids, random numbers, time, log, jobs, profiler, process, test harness |
+| 1 | `src/core` | maths, the lane exponential, fields, memory, containers (packed and paletted ones, the pinned LRU pool), byte buffers and text, hashes (MD5, SHA-256), ids, time, log, jobs, profiler, process, test harness |
 | 2 | `src/data` | whole-file reads and writes and folder listings (`io`), codecs (LZ4, inflate/deflate), sector region files and zip archives, images, audio, models and their importers (glTF, `.bbmodel`), serialisation (NBT, name tables, typed-array blobs), virtual file system and packs, asset database |
 | 3 | `src/world` | sparse-set ECS, scenes and their transform hierarchy, spatial queries (box grid, neighbours, cell walk, ground height), cell partition and streaming, worlds made of cells (`cells`: chunks and their files, the dense grid, the streamed and edited world) and a small stock terrain to fill one |
 | 4 | `src/sim` | `kinetic` physics, `fluid` water, animation, audio, navigation, particles, vehicles, missions, time of day and weather |

@@ -55,27 +55,27 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Means:** Cody-Waite argument reduction by quarter turns, then the msun/fdlibm minimax kernels on [-pi/4, pi/4] (the code names "FreeBSD msun library (Sun's fdlibm)").
 - **Mathematics:** `n = round(x * 2/pi)` (`TRIG_INV_PIO2`); `r = ((x - n p1) - n p2) - n p3` with `pi/2 = p1 + p2 + p3` split so `n * p_i` is exact for `n < 2^20`; quadrant `n & 3` selects `sin`, `cos`, `-sin`, `-cos` of `r`. `sinKernel(r) = r + r z P(z)`, `z = r^2`, P a degree-5 polynomial in z; `cosKernel(r) = 1 - z/2 + z^2 Q(z)`, Q degree 5. Arguments beyond `1e6` are first wrapped by whole turns (accuracy then degrades with `|x|`).
 - **Instructions:** one multiply, one `round`, three fused-style multiply-subtracts, a 6-coefficient Horner polynomial (about 7 multiplies and 6 adds), a 4-way `match` on the quadrant. Only IEEE-754 add, multiply, divide are used, so results do not depend on libm. f32 `sin`/`cos` widen to f64, evaluate, round once.
-- **Cost:** O(1), no table, no memory. Header measurement (by `tests/src/math_trig.axle`): f64 within 1e-15 absolute (worst 4.5e-16) for |x| up to 1e3 in the sweep; f32 versions within 1.3e-7 absolute (`trig.axle:11-17`). No timing is stated for these exact versions; `atan2Quick` is said to be "about fifteen times cheaper" than the exact atan2 (`trig.axle:310`).
+- **Cost:** O(1), no table, no memory. Header measurement (before the code moved to calx): f64 within 1e-15 absolute (worst 4.5e-16) for |x| up to 1e3 in the sweep; f32 versions within 1.3e-7 absolute. No timing is stated for these exact versions; `FastMath32::atan2Coarse` is said to be "about fifteen times cheaper" than the exact atan2.
 - **Why this and not another:** the header says the C library's `sin`/`cos` "are allowed to differ between platforms and versions, which would make a replay or a lock-step simulation drift" (`trig.axle:3-6`). Deterministic-by-construction is the stated reason.
-- **Where:** `src/core/math/trig.axle:24-38`, `:57-132`, `:259-267`.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** `determinism` covers the policy in general (UNVERIFIED that it names these kernels); formulas MISSING.
 
 ### C-06. I want atan, atan2, acos, asin that never produce NaN and never trap
 - **Means:** msun atan argument reduction onto [0, 7/16] around atan(0.5), atan(1), atan(1.5), pi/2, then an odd+even polynomial split; `atan2` by dividing the smaller by the larger; `acos`/`asin` via `atan2` with `sqrt((1-x)(1+x))`.
 - **Mathematics:** breakpoints 0.4375, 0.6875, 1.1875, 2.4375. Reductions: `(2x-1)/(2+x)` (about atan 0.5), `(x-1)/(x+1)` (atan 1 = pi/4), `(x-1.5)/(1+1.5x)`, `-1/x` (pi/2). Result `hi - ((a (odd+even) - lo) - a)` with `hi`/`lo` the split angle constant. `atan2`: if `|x| >= |y|` use `atan(y/x)` and shift by `+-pi` when `x<0`; else `pi/2 - atan(x/y)` or `-pi/2 - atan(x/y)`. `acos(x) = atan2(sqrt((1-x)(1+x)), x)`; `asin(x) = atan2(x, sqrt((1-x)(1+x)))`. Edge answers: `atan2(0,0) = 0`; `acos` of `x >= 1` is 0; of `x <= -1` is pi; NaN input to `atan` is 0.
 - **Instructions:** one divide in the reduction, then a 6-term odd and a 5-term even Horner polynomial in `z = a^2`, `w = z^2`; branch on the interval. `sqrt` is the hardware instruction wrapped to return 0 for negative/NaN (`sqrt`, `sqrtD`).
-- **Cost:** O(1). Accuracy: within 1e-15 absolute in f64, f32 within 1.3e-7 (`trig.axle:11-17`).
-- **Why this and not another:** the quick version in C-07 exists because this one is too costly "for every pixel" (`trig.axle:296-297`).
-- **Where:** `src/core/math/trig.axle:40-54`, `:150-257`, `:274-292`.
+- **Cost:** O(1). Accuracy: within 1e-15 absolute in f64, f32 within 1.3e-7.
+- **Why this and not another:** the quick version in C-07 exists because this one is too costly "for every pixel".
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** MISSING.
 
 ### C-07. I want a cheap angle for a table lookup by direction (a sky map, a horizon), for every pixel
 - **Means:** Abramowitz and Stegun 4.4.47 five-term polynomial in f32 plus octant folding.
-- **Mathematics:** `atan(q) ~= q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)` for `0 <= q <= 1`, with `a1 = 0.9998660, a3 = -0.3302995, a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351`; error below `1.2e-5` rad (0.0006 degree). Folding: `q = min(|x|,|y|)/max(|x|,|y|)`; if `|y| > |x|` then `a = pi/2 - a`; if `x < 0` then `a = pi - a`; if `y < 0` then `a = -a`. `asinQuick(v) = atan2Quick(v, sqrt(1 - v^2))` with `v` clamped to [-1,1].
+- **Mathematics:** `atan(q) ~= q (a1 + a3 q^2 + a5 q^4 + a7 q^6 + a9 q^8)` for `0 <= q <= 1`, with `a1 = 0.9998660, a3 = -0.3302995, a5 = 0.1801410, a7 = -0.0851330, a9 = 0.0208351`; error below `1.2e-5` rad (0.0006 degree). Folding: `q = min(|x|,|y|)/max(|x|,|y|)`; if `|y| > |x|` then `a = pi/2 - a`; if `x < 0` then `a = pi - a`; if `y < 0` then `a = -a`. `asinQuick(v) = FastMath32::atan2Coarse(v, sqrt(1 - v^2))` with `v` clamped to [-1,1].
 - **Instructions:** one f32 division (`q = lo/hi`), about six multiplies (`q*q`, four in the Horner chain, one outer `q`), 4 adds, three conditional folds; origin returns 0 before the divide.
-- **Cost:** O(1); "about fifteen times cheaper than the exact one" (`trig.axle:310`); `sky` section 4 tabulates "f32, one division, five multiplications" against f64 minimax. No memory.
-- **Why this and not another:** not for "anything that integrates" (`trig.axle:311`). `hot-loop` R2/R8 add that the best option is not to need the angle at all: `dir.y` of a unit direction is `sin(elevation)` and sine is monotonic on [-90, 90] degrees.
-- **Where:** `src/core/math/trig.axle:294-361`.
+- **Cost:** O(1); "about fifteen times cheaper than the exact one"; `sky` section 4 tabulates "f32, one division, five multiplications" against f64 minimax. No memory.
+- **Why this and not another:** not for "anything that integrates". `hot-loop` R2/R8 add that the best option is not to need the angle at all: `dir.y` of a unit direction is `sin(elevation)` and sine is monotonic on [-90, 90] degrees.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** `sky` section 4 (`doc/handbook/render/06-sky.md:106-125`) and `hot-loop` R2/R8.
 
 ### C-08. I want a square root and a tangent that cannot return NaN or infinity
@@ -84,7 +84,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one compare plus the hardware `sqrtss/sqrtsd` (IEEE-fixed, so deterministic); `tan` is two kernel calls plus one divide.
 - **Cost:** O(1); `tan` costs about two `sin`/`cos` evaluations (derived).
 - **Why this and not another:** the header notes that pi/2 in floating point is not exactly pi/2, so the pole "rarely happens".
-- **Where:** `src/core/math/trig.axle:41-54`, `:138-148`.
+- **Where:** calx's `F32`, `PureTrig32`, `FastMath32`.
 - **Docs:** MISSING.
 
 ---
@@ -494,7 +494,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one 64-bit multiply-add per draw, two shifts, one xor, one rotate; no memory but 16 bytes of state.
 - **Cost:** O(1) per draw. No timing figure.
 - **Why this and not another:** a 128-bit Pcg64 is "not offered: Axle has no 128-bit integer". No global generator and no clock seeding: "where a seed comes from is a decision of the caller".
-- **Where:** `src/core/rng/pcg32.axle:25-57`.
+- **Where:** calx's `Pcg32`.
 - **Docs:** `determinism` section 2.1 (general policy; UNVERIFIED that it explains Pcg32 itself).
 
 ### C-51. I want unbiased random integers in a range and a fair shuffle
@@ -503,7 +503,7 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** one `u32` modulo for the threshold and one for the result (two integer divisions per call: this is not a hot-loop primitive); shuffle: `n-1` draws.
 - **Cost:** `nextBelow` expected under 2 draws; shuffle O(n); `permutation` allocates `n` `i32`.
 - **Why this and not another:** "without modulo bias" (doc comment).
-- **Where:** `src/core/rng/pcg32.axle:77-125`.
+- **Where:** calx's `Pcg32`.
 - **Docs:** MISSING.
 
 ### C-52. I want uniform floats in [0,1) that never reach 1.0
@@ -511,8 +511,8 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Mathematics:** `nextF32 = (u32 >>> 8) * 2^-24` (every value exactly representable); `nextF64 = ((u64) >>> 11) * 2^-53`; `rangeF32(lo,hi) = lo + (hi - lo) f`.
 - **Instructions:** a shift, an integer-to-float convert, one multiply. `nextF64` consumes two 32-bit draws.
 - **Cost:** O(1).
-- **Why this and not another:** "1.0 never occurs" is stated in the doc comment (`pcg32.axle:60`).
-- **Where:** `src/core/rng/pcg32.axle:16-21`, `:63-70`, `:100-103`.
+- **Why this and not another:** "1.0 never occurs" is stated in the doc comment (calx's `Pcg32`).
+- **Where:** calx's `Pcg32`.
 - **Docs:** MISSING.
 
 ### C-53. I want deterministic "random" per lattice point, cell or pixel with no stored state
@@ -521,16 +521,16 @@ mechanism chapter); `CORE_EXTRACTION` = `doc/handbook/history/core-extraction.md
 - **Instructions:** three multiplies and xors, then the 6-op mix; no table.
 - **Cost:** O(1), no memory.
 - **Why this and not another:** order-independence: "the order cells are visited in changes nothing, and a world needs no storage beyond its seed" (`partition.axle:11-13`).
-- **Where:** `src/core/noise/value_noise_gradient.axle:26-31`, `src/world/streaming/partition.axle:202-203`.
+- **Where:** calx's `LatticeNoise32`, `src/world/streaming/partition.axle:202-203`.
 - **Docs:** `determinism` (policy) and `view-layers` for the noise corner (UNVERIFIED that it names the constants).
 
 ### C-54. I want smooth 2D noise with its exact derivative
-- **Means:** value noise on a unit lattice with a cubic fade and an analytic gradient (`luxNoise2`).
+- **Means:** value noise on a unit lattice with a cubic fade and an analytic gradient (`LatticeNoise32::value2Grad`).
 - **Mathematics:** corners `a,b,c,d` hashed at (ix,iy), (ix+1,iy), (ix,iy+1), (ix+1,iy+1) in [0,1); `s(t) = t^2 (3 - 2t)`, `s'(t) = 6 t (1 - t)`; `top = a + (b-a) s(fx)`, `bottom = c + (d-c) s(fx)`, `n = top + (bottom - top) s(fy)`; `dn/dx = s'(fx) ((b-a) + ((d-c) - (b-a)) s(fy))`, `dn/dy = s'(fy)(bottom - top)`. The slope is at most `1.5` per lattice cell (`|s'| <= 1.5`, corners in [0,1)), exported as `LUX_NOISE_SLOPE`, the Lipschitz bound a domain warp needs.
 - **Instructions:** 4 hashes, 2 `floor`s (integer truncation with a fix-up for negatives), about 20 multiplies; the value and two derivatives are written into a caller `f32[]` ("a struct built per call is not kept in registers", F14).
 - **Cost:** O(1) per sample; "a gradient costs a few multiplies more than the value, not two more evaluations" (header). Measured: a field node "a noise octave 4 hashes" (`view-layers` section 5).
 - **Why this and not another:** exact gradients let a normal or a bend be taken from a composition without finite differences.
-- **Where:** `src/core/noise/value_noise_gradient.axle:1-66`.
+- **Where:** calx's `LatticeNoise32`.
 - **Docs:** `view-layers` sections 3.2-3.3 and 5 (`doc/handbook/render/15-view-layers.md`).
 
 ### C-55. I want to describe a wobbling quantity (a swirl, heat haze, wind) as data and evaluate it with its gradient at every hit
@@ -921,7 +921,7 @@ Nothing of this zone is covered by a dedicated handbook chapter except the job p
 
 | Mechanism | File | What is not written down |
 |---|---|---|
-| Exact trigonometry | `src/core/math/trig.axle` | the Cody-Waite split, the kernel polynomials and the atan breakpoints exist only in code comments; only the accuracy figures are in the header; `doc/handbook` has no chapter on determinism of `sin`/`cos` beyond policy |
+| Exact trigonometry | calx's `F32`, `PureTrig32`, `FastMath32` | the Cody-Waite split, the kernel polynomials and the atan breakpoints exist only in code comments; only the accuracy figures are in the header; `doc/handbook` has no chapter on determinism of `sin`/`cos` beyond policy |
 | Scalar helpers and f64 twins | `scalar.axle`, `tools/gen_math_f64.sh` | what is generated and what is hand-written (`trig`, `scalar`, `convert`, `frustum` are not generated); the `wrapAngle` closed form; the `approxEq` rule |
 | Vector, quaternion, matrix conventions | `vec3.axle`, `quat.axle`, `mat3.axle`, `mat4.axle` | the conventions are in file headers only; the slerp threshold `0.9995`, antiparallel threshold `-0.999999`, `fromMat3` branch rule, matrix inverse by 2x2 minors, the perspective/ortho/reversed-depth matrices (no derivation anywhere) |
 | TRS transform limits | `transform.axle`, `scene.axle` | when `Transform.mul`/`inverse` and the scene's world transforms are inexact (non-uniform scale under rotation) is stated only in a header |
@@ -935,7 +935,7 @@ Nothing of this zone is covered by a dedicated handbook chapter except the job p
 | `PalettedPool` | `collections/paletted_pool.axle` | the three forms, growth, compaction trigger (`garbage >= 256` and half the used pool), bytes per container and per width; measurements exist only in `doc/handbook/history/core-review.md` |
 | `Arena` | `mem/arena.axle` | its role; `doc/handbook/history/core-review.md:241` says it has no user besides its test |
 | Entity ids and the allocator | `id/entity_id.axle`, `id/id_allocator.axle` | generation rules (starts at 1, wrap skips 0, last-freed-first reuse) |
-| `Pcg32` | `rng/pcg32.axle` | the output function, stream selection, rejection sampling; `doc/handbook/concepts/02-determinism.md` states policy only |
+| `Pcg32` | calx's `Pcg32` | the output function, stream selection, rejection sampling; `doc/handbook/concepts/02-determinism.md` states policy only |
 | Value noise with exact gradient | `field/lux_noise.axle` | the corner hash constants (`73856093`, `19349663`, `2654435761`) and the `1.5` slope bound |
 | `FixedStep`, `Timer`, `Stopwatch` | `time/*.axle` | integer-nanosecond accumulator, `alpha`, drop counter, `atHertz` rounding |
 | `Profiler`, `Logger` | `profile/*.axle`, `log/*.axle` | ring layout, inclusive/self definitions, memory per sample |

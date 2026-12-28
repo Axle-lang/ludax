@@ -162,5 +162,5 @@ The SIMD lanes (`src/core/simd/lanes.axle`), measured on 2026-11-23, one thread,
 - `src/render/light/layers/lux_scheduler.axle`: `LuxScheduler`.
 - `src/render/light/layers/lux_budget.axle`: `LuxBudget`, `LUX_FRAME_60`.
 - `src/render/light/layers/lux_tiles.axle`: `LuxTiles`, `LuxTile`.
-- `src/core/simd/lanes.axle`: `luxExpNeg8`, `luxExp2Neg8`, `luxClamp8`, `luxMix8`, `luxMin8`, `luxMax8`.
+- `src/core/simd/lanes.axle`: `luxExpNeg8`, `luxExp2Neg8`; the other lane operations are calx's `LaneMath32`.
 - Tests: `tests/src/lux_graph.axle`, `tests/src/lux_schedule.axle`, `tests/src/lux_simd.axle`.

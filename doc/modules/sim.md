@@ -169,11 +169,11 @@ Read more: [the fluid specification](../spec/fluid.md).
 
 | File | What it does |
 |---|---|
-| `hydro_flux.axle` | the numerical flux of one face: limited reconstruction, hydrostatic correction, HLL. |
 | `hydro_grid.axle` | the state of the metric water engine: one padded, row-major structure-of-arrays grid. |
 | `hydro_params.axle` | every number that shapes the shallow-water engine and its overfall particles. |
 | `hydro_passes.axle` | the tile loops of one substep: faces, positivity, update, and the surface fields. |
 | `hydro_sample.axle` | reading the grid between cell centres, for a renderer, a boat or a sound. |
+| `hydro_scheme.axle` | the constants of one substep of the shallow-water solver, and why the scheme is the one it is. |
 | `hydro_sources.axle` | inflows and sinks: the declared places where the world gains and loses water. |
 
 ## `src/sim/kinetic`

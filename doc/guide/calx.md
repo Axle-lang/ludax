@@ -20,12 +20,21 @@ alone where it loses.
 | `java.util.Random` (blockland) | `JavaRandom` | call-for-call; the game's 1 614 Minecraft vectors pass |
 | Fourier transform of the ocean's grids | `Fft32` / `FftPlan` (`LuxFft` keeps its interface and owns the plan and scratch) | planar `f32`, blocked transposition for the columns; the one-stage form, which wins at `x86-64-v2` |
 | the ocean's time step (`h0 e^{iwt} + conj(h0(-k)) e^{-iwt}`) | `OceanRows32::heightRowsSinCos` on `SinCosPure::sincosX8` | `LuxOcean::update` 286 to about 145 µs for the three 64x64 cascades with the transform; the slopes moved by one ulp at most, three pinned hashes of `regress_water` refreshed |
-| CRC-32 of PNG chunks, regions, the command stream | `Crc32::crcSlice8` behind `core/bytes/byte_buf` `Crc32` (`ByteBuf` stores `u8[]`, the type calx takes) | 1.19 µs a KiB before, 0.35 after on 4 MiB, same sums; a range not starting at 0 is copied out (calx takes a prefix) |
+| CRC-32 and Adler-32 of PNG chunks, zlib streams, regions, the command stream | `Crc32::crcRange`, `Adler32::updateRange` on `ByteBuf::raw()` | same sums; no copy of the range |
 | FNV-1a of an asset's bytes | `Hash64::fnv1a64` through `ByteBuf::hash` | same function, same values |
-
-What stays in `core/math/trig.axle`, and why: `sqrt` / `sqrtD` (zero for a negative or not-a-number input: the shading takes the root of
-`1 - x*x`, which is -1e-8 now and then), `acos` / `asin` (+ D: the argument is clamped to -1..1, as a dot product of two unit vectors
-needs; calx's answer NaN outside the domain), and the quick pair `atan2Quick` / `asinQuick`.
+| square root that answers 0 below 0, arc functions clamped to -1..1, the coarse arctangent | `F32::sqrtOrZero`, `F64::sqrtOrZero`, `PureTrig32` / `PureTrig64` `acosClamped` `asinClamped`, `FastMath32::atan2Coarse` | same bits; the shading takes the root of `1 - x*x`, which is -1e-8 now and then |
+| value noise, its gradient, its sums, the sums faded by footprint | `LatticeNoise32`, `HashX4::lattice24Gamma`, `Dual2f` | same bits; a few per cent slower (see Speed) |
+| random numbers | `Pcg32` | same raw sequence. `range`, `shuffle` and `permutation` draw by Lemire's method, so a seed gives other integers than ludax's old ones; `nextBoundedReference` gives the old ones |
+| bits of a float, floor to an integer, floored division | `Bits32`, `IntMath` | same bits |
+| f64 world to f32 render | `Relative` (`core/math/convert` keeps the rotations) | same bits |
+| the unit vector or a fallback | `normalizedOr` on every vector | same bits |
+| integers packed in 64-bit words | `PackedInts` (`packed_cells` keeps the runs of `u16`) | same bits |
+| walk through the cells a ray crosses | `VoxelStride64` | same cells and distances, 5 % faster; differs for a null direction only |
+| albedo of the specular lobe, Gauss-Legendre rules | `DfgQuad`, `Dfg2`, `GaussRule` | same table. The nodes come in rising order: the sky and the harmonics read them from the last down, which keeps the pinned pictures |
+| flux of a shallow-water face | `ShallowFace32::flux` | same bits, same time |
+| reach and density of caustics | `Caustic32` | same bits |
+| islands of sleeping bodies, order of the render graph | `UnionFind`, `TopoOrder` | same rule: the lowest index first |
+| key search and cubic keys of an animation | `KeySearch32`, `QuatCurvef::hermite`, `Curve3f::hermite` | the positions of cubic tracks move in the last bit |
 
 ## Cross-checked (ludax keeps its own; `tests/src/calx_oracle.axle`)
 
@@ -36,17 +45,20 @@ They stay in ludax because they are written in the restricted subset the GLSL tr
 ## Left alone
 
 - `Fft32`'s fused form: loses to the scalar transform at the default target; `LuxFft` uses the one-stage form (see above).
-- `Adler32`: its batching is what `core/bytes/byte_buf` does, over `i32` sums in blocks of 2048 bytes; calx's takes a `u8[]` prefix, so the range copy of a non-zero start would be paid for nothing. The plain two-modulo loop it replaced cost 1.6 ns a byte, the batched one 0.18.
 - `VoxelWalker32`: 2.2 to 2.6 times slower than the hand-written walk; the renderer's walk is the hot loop.
 - The scalar `Fast` functions: slower than the hardware on the target the engine builds for.
-- ludax's `atan2Quick` / `asinQuick`: a coarser, cheaper point than calx's `atan2Fast` (1.2e-5 rad, for table lookups by direction).
+- `Pure32::expNegSaturatedX8`: 1.2e-7 from `luxExpNeg8`, which the pinned view from under the water would show. `core/simd/lanes` stays.
+- `AreaLight32::sphere`: up to 3.7e-6 from `lightSphereIlluminance`, which moves the pinned pictures. The f64 form is the reference of the suite.
+- `ColorSpace32` (YCoCg), `F32::remap`: another form of the same formula, so other last bits.
+- `maxComponent`: 60 % slower than `vec3MaxComponent`, because it carries a NaN through.
+- `BitSet`: of a fixed size, where ludax's grows. `SparseSet`: indices alone, where ludax's carries a value. `BoxGrid`, `ClipPoly`, `FlowField`: another order of answers, which the simulation depends on. `RotatedFan`: not compared.
+- `TwoBone3f`, `Fabrik3f`: over points, where `sim/animation/ik` works on a pose.
 
 ## Importing
 
 ludax re-exports **nothing** of calx. A program that uses a vector says `use calx::{Vec3f, Mat4f};` and its `axle.toml` carries
 `calx = { path = ".../vendor/smalt/vendor/calx" }` next to the `ludax` line. Inside `src/` the same `use calx::{…}` is written. A
-helper that calx lacks lives in `core/math/scalar` and is exported by `lib.axle`: `vec3NormalizedOr`, `vec2NormalizedOr`,
-`vec3MaxComponent` (the largest of x, y, z; calx's `maxAbs` is the largest absolute value, a different thing).
+helper that calx lacks lives in `core/math/scalar` and is exported by `lib.axle`: `vec3MaxComponent` (the largest of x, y, z).
 
 ## Where calx's contract differs from the one ludax had
 
@@ -56,16 +68,23 @@ helper that calx lacks lives in `core/math/scalar` and is exported by `lib.axle`
 | `Frustum::fromViewProjection` for a depth 0..1 matrix | `Frustumf::fromViewProjection` is OpenGL | `fromViewProjectionZo`, and `fromViewProjectionReversedZo` for reversed depth |
 | `Mat4::inverse`, `lookAt`, `perspective` of degenerate input answer the identity | NaN or infinity; the `…Checked` forms answer `null` | where the input is a user's (`SceneCamera`), use `perspectiveZoFlipYChecked` and fall back to the identity |
 | `normalized` of a tiny vector (below 1e-20) is zero | `normalizedOrZero` normalises it | the zero answer is for an exactly zero vector |
-| `Vec3::maxComponent` | none | `vec3MaxComponent` |
+| `Vec3::maxComponent` | `maxComponent`, slower and NaN for a NaN | `vec3MaxComponent` |
 | `Mat3::normalMatrix` | `inverseTransposed` | |
 | `Quat::fromEuler(yaw, pitch, roll)`, `Ry * Rx * Rz` | `Quatf::fromEulerYxz` (`fromEulerXyz` is another order) | |
 | `Quat::toMat3`, `toMat4` | `Mat3f::fromQuat(q)`, `Mat4f::fromQuat(q)`; a `Transformf` keeps `toMat4()` | |
 | `Aabb::halfSize`, `expandedToPoint`, `merged`, `inflated`, `containsBox`, `fromCenterHalfSize` | `extents`, `expandedToInclude`, `unionWith`, `expandedBy`, `containsAabb`, `fromCenterExtents` | an empty box counts as contained by `containsAabb` |
 | `Ray::at`, `Ray::between`, `Sphere::bounds`, `Plane::fromTriangle`, `Mat4::isInvertible` | `pointAt`, `fromPoints`, `boundingAabb`, `fromThreePointsChecked` (`null` when the points are in line), `inverseChecked` (`null` when singular) | |
 | `Sphere::enclosing` two spheres, in-place `set`, `mulAddIn`, `negateIn`, `crossIn`, `normalizeIn` | none | written out at the few call sites |
-| `Frustum {}`, `Plane {}`, `Ray {}`, `Aabb {}`, `Transform {}` default | no field defaults for these (a `Mat4f`, `Mat3f`, `Quatf` default is the identity) | give the fields, or hold a `Frustumf | null` |
+| `Plane {}`, `Aabb {}`, `Transform {}` default | the plane y = 0, the empty box, the identity | |
 
 ## Speed
+
+The move of December 2026 (noise, roots, random numbers, albedo table, water flux, 28 December): `dusk --bench --threads 8`, six runs of each binary,
+alternated. Trace of a ticking frame 29.5 ms before and 30.1 after (best), 29.6 and 30.7 (median); moving 20.6 and 21.4, 20.9 and 21.6. That is 2 to
+3.5 %, about half of it the noise, whose value form computes a gradient and drops it. A step of the shallow water costs the same.
+The pinned pictures of `dusk`, `lumen`, `river` and `geyser` are the same byte for byte.
+
+The move of the vectors:
 
 `dusk --bench` before and after the move of the f32 types, binaries alternated in one command (640x360 shown at 1280x720, 23 threads):
 ticking trace 11.7 and 12.3 ms before, 11.4 and 11.8 ms after (about 3 %); paced median 15.5 ms before and 15.4 and 16.0 after; the

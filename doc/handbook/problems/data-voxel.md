@@ -79,7 +79,7 @@ dedicated to `src/data` or to `src/render/light/{flood,bake,cells}`; those entri
 - **Instructions:** `pow2` by square-and-multiply on `f64`; `isFinite` tests the exponent field `== 255`; infinities and NaNs read as 0.
 - **Cost:** `toF32` O(log |e|) (about 5 squarings); `bitsOf` O(|e|) loop iterations each calling `pow2` (near 1.0 it is 0-2 iterations; a value near `2^-17` takes about 17). No measured figure.
 - **Why this and not another:** safe Axle has no reinterpreting cast, as the header says (the NBT reader uses an `unsafe` one; see Doubts 1).
-- **Where:** `src/core/bytes/ieee.axle:26`, `:45`, `:50`, `:69`.
+- **Where:** calx's `Bits32`.
 - **Docs:** MISSING.
 
 ### D-08. I want to read or write a part of a big file without loading it
@@ -236,7 +236,7 @@ dedicated to `src/data` or to `src/render/light/{flood,bake,cells}`; those entri
 
 ### D-24. I want to read a WAV file (PCM 8/16/24/32, float, extensible) without trusting its sizes
 - **Means:** `WavCodec::decode`: RIFF chunk walk by declared sizes with the pad byte after an odd chunk, `fmt ` parsed (plain or EXTENSIBLE), samples scaled to -1..1.
-- **Mathematics:** 8-bit unsigned `(v - 128) / 128`; 16-bit `signExtend(raw) / 32768`; 24-bit `/ 8388608`; 32-bit `/ 2^31` in `f64`; float via `Ieee::toF32` (D-07); `signExtend(raw, bit) = raw - ((raw & bit) << 1)`. Frames `= dataSize / blockAlign`. Limits 64 channels, 1 000 000 Hz.
+- **Mathematics:** 8-bit unsigned `(v - 128) / 128`; 16-bit `signExtend(raw) / 32768`; 24-bit `/ 8388608`; 32-bit `/ 2^31` in `f64`; float via `Bits32::fromBits` (D-07); `signExtend(raw, bit) = raw - ((raw & bit) << 1)`. Frames `= dataSize / blockAlign`. Limits 64 channels, 1 000 000 Hz.
 - **Instructions:** every size is compared with the bytes the buffer holds; unknown chunks (LIST, fact, cue) skipped; `data` before `fmt ` refused.
 - **Cost:** O(samples) with one `sampleAt` call (a branch ladder) per sample; `f32` memory 4 bytes per sample.
 - **Why this and not another:** not documented.
@@ -483,7 +483,7 @@ dedicated to `src/data` or to `src/render/light/{flood,bake,cells}`; those entri
 ### D-50. I want the numbers of a glTF accessor decoded and validated (strides, integer widths, normalised)
 - **Means:** `readAccessor` over `layoutOf`: every layer (accessor -> view -> buffer) bounds-checked in `i64` before a single read.
 - **Mathematics:** element bytes `elem = componentSize * components`; stride defaults to `elem` and must be `>= elem`; the last element must end inside the view: `accOff + stride * (count - 1) + elem <= viewLen`; `count <= 2^25 / components`. Normalised integers: unsigned `v / 255` or `v / 65535`; signed `max(v / 127, -1)`, `max(v / 32767, -1)` (the most negative value maps to -1).
-- **Instructions:** floats are checked finite via their bits (`Ieee::isFinite`); each component is stored both as `f32` and as `i32`; sparse accessors, accessors without a view and integer matrices are refused with a message.
+- **Instructions:** floats are checked finite via their bits (`isFinite`); each component is stored both as `f32` and as `i32`; sparse accessors, accessors without a view and integer matrices are refused with a message.
 - **Cost:** O(count * components) with a bounds-checked read per component; memory 8 bytes per component (one `f32[]` and one `i32[]` are allocated for every accessor).
 - **Why this and not another:** header lines 7-13.
 - **Where:** `src/data/model/importers/gltf_file.axle:506` (`readAccessor`), `:558` (`layoutOf`), `:657` (`normalize`).
@@ -688,7 +688,7 @@ dedicated to `src/data` or to `src/render/light/{flood,bake,cells}`; those entri
 - **Instructions:** only `+` and `*` on `f32` (exact IEEE), so no libm enters; `value2` 4 hashes, `value3` 8 hashes.
 - **Cost:** `fbm2` with `o` octaves = `4 o` hashes.
 - **Why this and not another:** header: "so no libm call enters the result".
-- **Where:** `src/core/noise/value_noise.axle` (`lnHash`, `lnValue2`, `lnFbm2`, `lnValue3`).
+- **Where:** calx's `LatticeNoise32` (`HashX4::lattice24Gamma`, `LatticeNoise32::value2Xz`, `LatticeNoise32::fbm2Xz`, `LatticeNoise32::value3`).
 - **Docs:** MISSING.
 
 ### D-73. I want terrain whose height, rivers and biomes come from noise, and each chunk generated alone
@@ -822,12 +822,12 @@ dedicated to `src/data` or to `src/render/light/{flood,bake,cells}`; those entri
 - **Docs:** MISSING.
 
 ### D-87. I want the cells a ray crosses, in order, with the face it entered through
-- **Means:** `VoxelDda`: the Amanatides and Woo traversal (named in the header), in `f64`.
+- **Means:** `VoxelStride64`: the Amanatides and Woo traversal (named in the header), in `f64`.
 - **Mathematics:** `step_a = sign(d_a)`, `tDelta_a = 1 / |d_a|`, `tMax_a = (c_a + [d_a > 0] - o_a) / d_a`; advance the axis with the smallest `tMax` (ties x, then y, then z, so the cell between two diagonal cells is visited and a thin diagonal wall does not leak); an axis the ray never moves along has `t = 10^12`; `t` is a distance because `dir` is unit length.
 - **Instructions:** a compare tree and three updates per step; `entryT`, `exitT`, `entryFace` available.
 - **Cost:** O(k) steps for `k` cells crossed; `f64` because "an `f32` would drift a cell off after a few hundred steps". `doc/handbook/concepts/04-complexity-ledger.md:32` lists the renderer's equivalent at 2 to 3 ns a cell.
 - **Why this and not another:** header lines 1-12.
-- **Where:** `src/world/spatial/voxel_dda.axle:51` (`start`), `:103` (`advance`), `:156` (`voxDdaFirst`), `:22` (`voxFloor`).
+- **Where:** calx's `VoxelStride64` and `IntMath::floorToInt`.
 - **Docs:** `doc/handbook/render/02-visibility.md:18-40` (the same walk, derived for the renderer's own code).
 
 ### D-88. I want the first solid cell along a ray crossing empty chunks without reading each cell
@@ -1017,7 +1017,7 @@ dedicated to `src/data` or to `src/render/light/{flood,bake,cells}`; those entri
 
 ## Doubts
 
-1. Resolved in the comment: `src/core/bytes/ieee.axle:3-5` now says safe Axle has no reinterpreting cast and that the NBT reader's `unsafe` pointer cast (`src/data/serial/nbt_reader.axle:425-440`, `readFloat`, `readDouble`) is the exception. `Ieee::bitsOf` also costs a loop of `pow2` calls per value (`ieee.axle:69-94`) where a cast would be O(1).
+1. Resolved in the comment: calx's `Bits32` now says safe Axle has no reinterpreting cast and that the NBT reader's `unsafe` pointer cast (`src/data/serial/nbt_reader.axle:425-440`, `readFloat`, `readDouble`) is the exception. `Ieee::bitsOf` also costs a loop of `pow2` calls per value (`ieee.axle:69-94`) where a cast would be O(1).
 2. Resolved in the comment: `src/render/light/flood/light_flood.axle:431-433` named `reached` and `through`, which do not exist; it now says the cells are left in `touched` and each cell's length and share are in the packed `path` plane (`pathLen`, `pathMult`).
 3. `src/world/cells/chunk/chunk_region.axle:71` and `:141` use the bit-at-a-time `Inflater` (D-09) for every chunk read, although `FastInflater` exists and `doc/handbook/history/core-review.md:285-291` already names this site as pending migration.
 4. `src/world/cells/grid/voxel_grid.axle:170-198`: a cell id is `slot * 4096 + local` in an `i32` (so at most 524 288 slots) while the chunk key allows 21 bits per axis; `ensureChunk` does not guard the slot count, so a grid past 2^31 cells would wrap silently.

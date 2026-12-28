@@ -1,7 +1,7 @@
 # What ludax asks of smalt
 
 Two parts. **Part A** (sections 1 to 5) is about memory access in hot loops. **Part B** (sections 6 to 15) is what the platform library
-lacks for an engine and its games, checked against smalt `7a07a50` (13 December 2026) by reading its sources, its `LIMITATIONS.md`, and what
+lacks for an engine and its games, checked against smalt `7a07a50` (13 December 2026; `b826d11`, pinned on 28 December, answers none of them yet) by reading its sources, its `LIMITATIONS.md`, and what
 ludax and its programs wrote for themselves in its absence.
 
 # Part A: checked, typed memory
