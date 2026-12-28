@@ -7,7 +7,8 @@
 // `lightBrdf`/`lightShade` code rather than by a copy of its algebra, so a compensation bug shows as lost or
 // gained energy. The furnace also runs uncompensated once, to prove the check can fail.
 
-use ludax::{Checks, LightGauss, LightMaterial, LightPrepared};
+use calx::{Dfg2, DfgQuad, F32, F64, GaussRule, Pcg32, PureTrig64, Trig64, Vec2d, Vec3f};
+use ludax::{Checks, LightMaterial, LightPrepared};
 use ludax::{LightBrdfTerms};
 use ludax::{LightDiffuseModel, LIGHT_ALPHA_MIN, lightAlpha, lightGgxD, lightGgxDD};
 use ludax::{clampD, PI_D};
@@ -15,11 +16,9 @@ use ludax::{lightFresnelWeight, lightFresnelWeightD, lightFresnel, lightPrepare,
 use ludax::{lightSmithV, lightSmithVD};
 use ludax::{vec3MaxComponent};
 
-use calx::{Dfg2, DfgQuad, F32, F64, GaussRule, Pcg32, PureTrig64, Trig64, Vec2d, Vec3f};
-
 use crate::light_support::{
-    LIGHT_TOL, LIGHT_TOL_COARSE, LIGHT_TOL_LOOSE, LIGHT_TOL_ULP, LightSum, LightWorst, lightDfgAlpha,
-    lightDfgBand, lightDfgNode, lightRel, lightText
+    LIGHT_TOL, LIGHT_TOL_COARSE, LIGHT_TOL_LOOSE, LIGHT_TOL_ULP, LightSum, LightWorst,
+    lightDfgAlpha, lightDfgBand, lightDfgNode, lightGaussAt, lightGaussWeight, lightRel, lightText
 };
 
 // An orthonormal setup: normal +Y, the view in the XY plane at cosine `nv`.
@@ -31,7 +30,7 @@ fn viewAt(nv : f32) : Vec3f {
 // per channel, integrated over the half-vector domain:
 // E = (1/2pi) integral 4 f (n.l)(v.h) / (D n.h) du dphi.
 fn shadedSpecular(p : LightPrepared, nv : f32, order : i32) : Vec3f {
-    let rule : LightGauss = new LightGauss(order);
+    let rule : GaussRule = new GaussRule(order);
     let v : Vec3f = viewAt(nv);
     let n : Vec3f = Vec3f::unitY();
     let sv : f64 = F64::sqrtOrZero(1.0 - (nv as f64) * (nv as f64));
@@ -45,12 +44,13 @@ fn shadedSpecular(p : LightPrepared, nv : f32, order : i32) : Vec3f {
         // clipped band with the cosine substitution that removes its square-root ends.
         let seg : i32 = i / order;
         let node : i32 = i % order;
-        let t : f64 = rule.at(node, 0.0, 1.0);
+        let t : f64 = lightGaussAt(rule, node, 0.0, 1.0);
         var u : f64 = band.x * t;
-        var du : f64 = band.x * rule.scaled(node, 0.0, 1.0);
+        var du : f64 = band.x * lightGaussWeight(rule, node, 0.0, 1.0);
         if (seg == 1) {
             u = band.x + (band.y - band.x) * 0.5 * (1.0 - Trig64::cos(PI_D * t));
-            du = rule.scaled(node, 0.0, 1.0) * (band.y - band.x) * 0.5 * PI_D * Trig64::sin(PI_D * t);
+            du = lightGaussWeight(rule, node, 0.0, 1.0) * (band.y - band.x) * 0.5 * PI_D
+                * Trig64::sin(PI_D * t);
         }
         let nh2 : f64 = (1.0 - u) / (1.0 + (a2 - 1.0) * u);
         let nh : f64 = F64::sqrtOrZero(nh2);
@@ -59,13 +59,17 @@ fn shadedSpecular(p : LightPrepared, nv : f32, order : i32) : Vec3f {
         var phi0 : f64 = PI_D;
         if (seg == 1) {
             if (reach > 0.000000000001) {
-                phi0 = PureTrig64::acosClamped(clampD(nv as f64 * (1.0 - 2.0 * nh2) / reach, -1.0, 1.0));
+                phi0 = PureTrig64::acosClamped(clampD(
+                    nv as f64 * (1.0 - 2.0 * nh2) / reach,
+                    -1.0,
+                    1.0
+                ));
             } else {
                 phi0 = 0.0;
             }
         }
         for (k of 0..order) {
-            let phi : f64 = rule.at(k, 0.0, phi0);
+            let phi : f64 = lightGaussAt(rule, k, 0.0, phi0);
             let h : Vec3f = Vec3f::make(
                 (sh * Trig64::cos(phi)) as f32,
                 nh as f32,
@@ -77,15 +81,7 @@ fn shadedSpecular(p : LightPrepared, nv : f32, order : i32) : Vec3f {
             if (nl > 0.0) {
                 let f : Vec3f = lightBrdf(p, n, v, l).specular;
                 let d : f64 = lightGgxDD(nh, p.alpha as f64);
-                let w : f64 = du
-                    * rule.scaled(
-                        k,
-                        0.0,
-                        phi0
-                    )
-                    * 2.0
-                    * 4.0
-                    * (nl as f64)
+                let w : f64 = du * lightGaussWeight(rule, k, 0.0, phi0) * 2.0 * 4.0 * (nl as f64)
                     * (vh as f64)
                     / (2.0 * PI_D * d * nh);
                 sx.add((f.x as f64) * w);
@@ -99,24 +95,26 @@ fn shadedSpecular(p : LightPrepared, nv : f32, order : i32) : Vec3f {
 
 // The albedo of the shaded diffuse lobe by quadrature over l (cosine-weighted measure t dt dphi, smooth).
 fn shadedDiffuse(p : LightPrepared, nv : f32, order : i32) : Vec3f {
-    let rule : LightGauss = new LightGauss(order);
+    let rule : GaussRule = new GaussRule(order);
     let v : Vec3f = viewAt(nv);
     let n : Vec3f = Vec3f::unitY();
     let sx : LightSum = new LightSum();
     let sy : LightSum = new LightSum();
     let sz : LightSum = new LightSum();
     for (i of 0..order) {
-        let t : f64 = rule.at(i, 0.0, 1.0);
+        let t : f64 = lightGaussAt(rule, i, 0.0, 1.0);
         let st : f64 = F64::sqrtOrZero(1.0 - t * t);
         for (k of 0..order) {
-            let phi : f64 = rule.at(k, 0.0, 2.0 * PI_D);
+            let phi : f64 = lightGaussAt(rule, k, 0.0, 2.0 * PI_D);
             let l : Vec3f = Vec3f::make(
                 (st * Trig64::cos(phi)) as f32,
                 t as f32,
                 (st * Trig64::sin(phi)) as f32
             );
             let f : Vec3f = lightBrdf(p, n, v, l).diffuse;
-            let w : f64 = rule.scaled(i, 0.0, 1.0) * rule.scaled(k, 0.0, 2.0 * PI_D) * t;
+            let w : f64 = lightGaussWeight(rule, i, 0.0, 1.0)
+                * lightGaussWeight(rule, k, 0.0, 2.0 * PI_D)
+                * t;
             sx.add((f.x as f64) * w);
             sy.add((f.y as f64) * w);
             sz.add((f.z as f64) * w);
@@ -168,7 +166,7 @@ pub class LightBrdfSuite {
     static fn terms(mut c : Checks) : void {
         // integral D (n.h) dwh = 2 pi integral_0^1 D(t) t dt, panels refined towards t = 1 where the spike
         // is.
-        let rule : LightGauss = new LightGauss(64);
+        let rule : GaussRule = new GaussRule(64);
         let edges : f64[] = new f64[8];
         var e : f64[] = edges;
         e[0] = 0.0;
@@ -193,12 +191,8 @@ pub class LightBrdfSuite {
             let sum : LightSum = new LightSum();
             for (seg of 0..7) {
                 for (i of 0..64) {
-                    let t : f64 = rule.at(i, e[seg as i64], e[(seg + 1) as i64]);
-                    sum.add(rule.scaled(
-                        i,
-                        e[seg as i64],
-                        e[(seg + 1) as i64]
-                    )
+                    let t : f64 = lightGaussAt(rule, i, e[seg as i64], e[(seg + 1) as i64]);
+                    sum.add(lightGaussWeight(rule, i, e[seg as i64], e[(seg + 1) as i64])
                         * lightGgxDD(t, alpha)
                         * t);
                 }
@@ -375,7 +369,11 @@ pub class LightBrdfSuite {
             let nv : f32 = rng.rangeF32(0.05, 1.0);
             let r : f32 = rng.rangeF32(0.0, 1.0);
             let got : Dfg2 = table.lookup(nv, r);
-            let want : Dfg2 = DfgQuad::integrate(GaussRule::make(48), nv as f64, lightDfgAlpha(r as f64));
+            let want : Dfg2 = DfgQuad::integrate(
+                GaussRule::make(48),
+                nv as f64,
+                lightDfgAlpha(r as f64)
+            );
             look.note(
                 (got.scale + got.bias - want.scale - want.bias) as f64,
                 "nv ${nv} r ${r}"
