@@ -26,7 +26,7 @@ The exit status is the number of checks that failed. On the reference machine a 
 
 | Idea | Where |
 |---|---|
-| Chunks of 16 x 16 x 16 blocks stored as a palette and 0, 4, 8 or 16 bit indices; a uniform chunk (open sky) has no array | `src/voxel/world/chunk.axle` |
+| Chunks of 16 x 16 x 16 blocks stored as a palette and 0, 4, 8 or 16 bit indices; a uniform chunk (open sky) has no array | `src/world/cells/chunk/chunk.axle` |
 | Terrain is a pure function of the cell, so chunks come out the same in any order and on any thread | `terrain.axle`, `loader.axle` |
 | Trees cross chunk borders by being re-evaluated in every chunk they touch | `terrain.axle` |
 | The streamer loads nearest first, unloads past a hysteresis radius, and obeys per-update budgets | `streamer.axle` |

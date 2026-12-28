@@ -1,0 +1,773 @@
+// pathlight_post — from radiance to pixels: exposure, bloom, vignette, tone curve, sRGB, upscale, dither.
+//
+// The renderer's picture is scene radiance, linear and unbounded (the sun's disc is a hundred thousand times
+// the lit ground). An eye adapts: the exposure follows the geometric mean of the picture's luminance, easing
+// toward it within about a tenth of a second: fast enough that turning toward the sun is not followed by a visible
+// drift of brightness, slow enough that a flash of lantern does not pump the whole picture. Light
+// above the display's white is not thrown away: it is blurred at four scales and added back as bloom, which is
+// how a lantern or the sun reads as bright when the monitor cannot be. Ludax's tone curve and sRGB transfer do
+// the last step, through small tables built from those very functions (the curve and the encode are
+// smooth, so interpolating a table of them is exact to well under one 8-bit code, and a table lookup is much
+// cheaper than a power function a million times a frame).
+//
+// Every stage that touches each pixel runs on the worker pool, one row range per job: the bright
+// pass and the first blur at half size, the composition at render size, the upscale and pack at output size.
+// The coarser bloom levels are a few thousand pixels and stay on one thread.
+//
+// The stage is split by what each part owns: `pathlight_post_pass` the passes, `pathlight_post_consts` the figures,
+// `pathlight_post_buffers` the arrays, `pathlight_post_meter` the exposure meter's sampling, `pathlight_post_bloom` the order
+// of the bloom's steps (its kernels are in `pathlight_bloom`), `pathlight_post_words` the arithmetic of the last step. This
+// file keeps the state of the stage, the size changes and the composition of the picture.
+
+use calx::{Vec3f};
+
+use crate::core::math::scalar::{saturate, max, min, maxI};
+use crate::core::math::scalar::{vec3MaxComponent};
+use crate::core::noise::value_noise::{lnFloor, lnUnit};
+use crate::render::image::post::pathlight_bloom::{
+    pkBilinear, pkBlurAcross, pkBlurDown, pkClamp, pkFoldRows, pkRead, pkShrink, pkShrinkRows
+};
+use crate::render::image::post::pathlight_post_bloom::PostBloom;
+use crate::render::image::post::pathlight_post_buffers::{PostDisplay, PostMeter, PostPlanes};
+use crate::render::image::post::pathlight_post_consts::{
+    POST_ADAPT, POST_BLOOM_CEILING, POST_BLOOM_GAIN, POST_BLOOM_W1, POST_BLOOM_W2, POST_BLOOM_W3,
+    POST_BLOOM_W4, POST_CLIP_DESAT, POST_CLIP_KNEE, POST_CLIP_RANGE, POST_DITHER_SEED, POST_DITHER_SIDE,
+    POST_EXPOSURE_FOLLOW, POST_EXPOSURE_MAX, POST_EXPOSURE_MIN, POST_GRADE, POST_KEY, POST_LUMA_B,
+    POST_LUMA_G, POST_LUMA_R, POST_METER_FLOOR, POST_METER_SAMPLES, POST_METER_STEP, POST_SHARPEN, POST_TABLE,
+    POST_TONE_MAX, POST_TONE_MIN, POST_VIGNETTE, POST_WORD_HIGH, POST_WORD_LOW, POST_WORD_SPLIT
+};
+use crate::render::image::post::pathlight_post_meter::PostMeterStage;
+use crate::render::image::post::pathlight_post_pass::LumenPass;
+use crate::render::image::post::pathlight_post_words::{pkCode, pkPack, pkSharp, pkWordIndex, pkWordValue};
+use crate::render::image::settings::pathlight_settings::LumenSettings;
+use crate::render::light::light_color::{lightToneCurve, lightSrgbEncode, LIGHT_TONE_KNEE};
+use crate::render::light::light_math::{lightLog2, lightExp2, lightPow};
+
+/** The display stage for a picture of `w` by `h`, shown at `scale` times that size. */
+pub class LumenPost {
+    w : i32;
+    h : i32;
+
+    // The size of the picture the bloom is taken from: the picture itself, or the smaller one an upscaled picture
+    // was rebuilt from (`fitUpscaled`). The bloom is blurred anyway: taking it from fewer pixels changes nothing seen.
+    bw : i32;
+    bh : i32;
+
+    /** How many output pixels each render pixel becomes, 0 when the output is not a whole multiple of the picture. */
+    pub scale : i32;
+
+    /** The size of the finished picture, pixels: `w * scale` by `h * scale`, or any size `fit` was given. */
+    pub ow : i32;
+    pub oh : i32;
+
+    /** The exposure the picture is shown with. */
+    pub exposure : f32 = 0.6;
+
+    /** Bloom strength for the coming frame. */
+    pub strength : f32 = 0.5;
+
+    /** True when the coming frame shows radiance clipped at 1 (the raw debug view); set it with `showRaw`. */
+    pub raw : bool = false;
+
+    // The bloom levels and the display picture, each replaced whole when it must grow (see `PostPlanes`).
+    planes  : PostPlanes;
+    display : PostDisplay;
+    tone    : f32[];
+    code    : f32[];
+
+    // The dither as a tile: the same noise for every frame, so a still picture does not shimmer, read with two masks
+    // instead of hashed for every output pixel.
+    dither : f32[];
+
+    // The same tile and the sRGB transfer as integers with eight more bits than a display code, for `composeWords`:
+    // `word` is 256 * (255 * code + 0.5) over the linear value (see `pkWordIndex`), `grain` is 256 * dither.
+    grain : i32[];
+    word  : i32[];
+
+    /** The words of the finished picture, `ow` by `oh` (its first `ow * oh` words: it may be larger). */
+    pub out : i32[];
+
+    // The exposure meter's samples when the pool took their logarithms (`meterBegin`): the distance between two, the rows
+    // and columns of them, and whether `adapt` should read them.
+    meter     : PostMeter;
+    meterStep : i32 = 0;
+    meterRows : i32 = 0;
+    meterCols : i32 = 0;
+    metered   : bool = false;
+
+    // The bilinear taps of `pack` for the output's columns and rows, worked out once per size: its sample position,
+    // its two pixels and the weight of the second, by the same arithmetic `pkBilinear` does per pixel.
+    pxa : i32[];
+    pxb : i32[];
+    ptx : f32[];
+    pya : i32[];
+    pyb : i32[];
+    pty : f32[];
+
+    /** A stage for `w` by `h` pictures (both multiples of 16) shown at `scale` times that size. */
+    constructor(w : i32, h : i32, scale : i32) {
+        self.w = w;
+        self.h = h;
+        self.bw = w;
+        self.bh = h;
+        self.scale = scale;
+        self.ow = w * scale;
+        self.oh = h * scale;
+        self.planes = new PostPlanes(w, h);
+        self.display = new PostDisplay(scale == 1 ? 1 : (w as i64) * h * 3);
+        self.out = new i32[(w as i64) * scale * h * scale];
+        self.dither = new f32[(POST_DITHER_SIDE * POST_DITHER_SIDE) as i64];
+        for (ty of 0..POST_DITHER_SIDE) {
+            for (tx of 0..POST_DITHER_SIDE) {
+                self.dither[(ty * POST_DITHER_SIDE + tx) as i64] = lnUnit(tx, ty, 0, POST_DITHER_SEED)
+                    - (0.5 as f32);
+            }
+        }
+        self.grain = new i32[(POST_DITHER_SIDE * POST_DITHER_SIDE) as i64];
+        for (i of 0..(POST_DITHER_SIDE * POST_DITHER_SIDE)) {
+            self.grain[i as i64] = lnFloor(self.dither[i as i64] * (256.0 as f32));
+        }
+        self.word = new i32[(POST_TABLE * 2 + 1) as i64];
+        for (i of 0..(POST_TABLE * 2 + 1)) {
+            let code : f32 = lightSrgbEncode(pkWordValue(i));
+            self.word[i as i64] = ((code * (255.0 as f32) + (0.5 as f32)) * (256.0 as f32)) as i32;
+        }
+        self.meter = new PostMeter(0);
+        self.pxa = new i32[0];
+        self.pxb = new i32[0];
+        self.ptx = new f32[0];
+        self.pya = new i32[0];
+        self.pyb = new i32[0];
+        self.pty = new f32[0];
+        self.packTables();
+        self.tone = new f32[(POST_TABLE + 1) as i64];
+        self.code = new f32[(POST_TABLE + 1) as i64];
+        // The tone table is T(m) / m over the largest channel m, so a colour is scaled by one lookup; the code
+        // table is the sRGB transfer indexed by the square root of the linear value, which spends its entries
+        // where the transfer is steep (near black).
+        for (i of 0..(POST_TABLE + 1)) {
+            let m : f32 = ((i as f32) / (POST_TABLE as f32)) * POST_TONE_MAX;
+            var gain : f32 = 1.0;
+            if (m > POST_TONE_MIN) {
+                gain = lightToneCurve(m, LIGHT_TONE_KNEE) / m;
+            }
+            self.tone[i as i64] = gain;
+            let root : f32 = (i as f32) / (POST_TABLE as f32);
+            self.code[i as i64] = lightSrgbEncode(root * root);
+        }
+    }
+
+    /**
+     * Gets the exposure meter's samples ready for the pass `Meter`: true when the meter runs (auto exposure is on) and the
+     * caller should run that pass over the picture before `adapt`, which then adds up what the pass wrote. The same samples,
+     * in the same order, as `adapt` would take itself.
+     */
+    pub fn meterBegin(mut self, s : LumenSettings) : bool {
+        if (!s.autoExposure) {
+            return false;
+        }
+        self.meterStep = PostMeterStage::step(self.w, self.h);
+        self.meterRows = PostMeterStage::count(self.h, self.meterStep);
+        self.meterCols = PostMeterStage::count(self.w, self.meterStep);
+        let need : i64 = (self.meterRows as i64) * self.meterCols;
+        if (need > self.meter.logs.length) {
+            self.meter = new PostMeter(need);
+        }
+        self.metered = true;
+        return true;
+    }
+
+    // The logarithms of the sample rows `begin` up to `end` (see `PostMeterStage::fill`).
+    fn meterLogs(mut self, hdr : f32[], begin : i32, end : i32) : void {
+        PostMeterStage::fill(hdr, self.w, self.meterStep, self.meterCols, mut self.meter.logs, begin, end);
+    }
+
+    /** Moves the exposure toward what the picture asks for; `seconds` is the time since the last call. */
+    pub fn adapt(mut self, hdr : f32[], s : LumenSettings, seconds : f32, instant : bool) : void {
+        self.strength = s.bloom;
+        if (!s.autoExposure) {
+            self.exposure = s.exposure * lightExp2(s.exposureBias);
+            return;
+        }
+        // One pixel in sixteen: the mean of a logarithm over 57 000 pixels of a 720p picture is the mean over all of
+        // them to the third digit, and this runs on the thread that waits for the frame. A larger picture is read
+        // more sparsely, so the meter never reads more than `POST_METER_SAMPLES` (a 1080p picture took 1.4 ms).
+        var sum : f32 = 0.0;
+        var n : i32 = 0;
+        if (self.metered) {
+            // The pool took the logarithms (`meterBegin`): added here in the order the unsampled path takes them.
+            self.metered = false;
+            n = self.meterRows * self.meterCols;
+            sum = PostMeterStage::sum(self.meter.logs, n);
+        } else {
+            let step : i32 = PostMeterStage::step(self.w, self.h);
+            n = PostMeterStage::count(self.h, step) * PostMeterStage::count(self.w, step);
+            sum = PostMeterStage::sampled(hdr, self.w, self.h, step);
+        }
+        let mean : f32 = lightExp2(sum / (maxI(n, 1) as f32));
+        // Only most of the way to the key: a dark cave is not brought up to the brightness of noon, so what glows in
+        // it still glows instead of going white.
+        var want : f32 = lightPow(POST_KEY / mean, POST_EXPOSURE_FOLLOW);
+        if (want < POST_EXPOSURE_MIN) {
+            want = POST_EXPOSURE_MIN;
+        }
+        if (want > POST_EXPOSURE_MAX) {
+            want = POST_EXPOSURE_MAX;
+        }
+        want = want * lightExp2(s.exposureBias);
+        if (instant) {
+            self.exposure = want;
+            return;
+        }
+        let blend : f32 = saturate(seconds * POST_ADAPT);
+        let current : f32 = lightLog2(self.exposure);
+        self.exposure = lightExp2(current + (lightLog2(want) - current) * blend);
+    }
+
+    /**
+     * From now on the picture is `w` by `h` (multiples of 16) and the finished picture `ow` by `oh`, any size: the
+     * window was resized, or the resolution governor chose another size. The buffers only grow, to the largest size
+     * asked so far, and are reused below it: changing size in a loop allocates nothing after the first time.
+     */
+    pub fn fit(mut self, w : i32, h : i32, ow : i32, oh : i32) : void {
+        self.size(w, h, ow, oh);
+        self.levelsFor(w, h);
+        self.displayIfPacked();
+    }
+
+    /**
+     * From now on the display composes an upscaled picture of `ow` by `oh` straight to words, its bloom taken from the
+     * `bw` by `bh` picture it was rebuilt from (multiples of 16): the pass `Bright` is given that picture, whose bloom
+     * costs a ninth of the output's and looks the same (it is blurred anyway). The levels are sized for it.
+     */
+    pub fn fitUpscaled(mut self, ow : i32, oh : i32, bw : i32, bh : i32) : void {
+        self.size(ow, oh, ow, oh);
+        self.bw = bw;
+        self.bh = bh;
+        self.levelsFor(bw, bh);
+        self.displayIfPacked();
+    }
+
+    /**
+     * Takes the coming frame's bloom from a `bw` by `bh` picture (multiples of 16), the one the pass `Bright` will be
+     * given: the levels grow to it if they must. Call between frames, after `fit` or `fitUpscaled`.
+     */
+    pub fn takeBloomFrom(mut self, bw : i32, bh : i32) : void {
+        self.bw = bw;
+        self.bh = bh;
+        self.levelsFor(bw, bh);
+    }
+
+    /** Shows the raw view (radiance clipped at 1) from the coming frame on, or the finished picture. */
+    pub fn showRaw(mut self, on : bool) : void {
+        self.raw = on;
+        self.displayIfPacked();
+    }
+
+    // The sizes, and the output words, which only grow.
+    fn size(mut self, w : i32, h : i32, ow : i32, oh : i32) : void {
+        if ((ow as i64) * oh > self.out.length) {
+            self.out = new i32[(ow as i64) * oh];
+        }
+        self.w = w;
+        self.h = h;
+        self.bw = w;
+        self.bh = h;
+        self.ow = ow;
+        self.oh = oh;
+        self.scale = 0;
+        if (ow % w == 0 && oh % h == 0 && ow / w == oh / h) {
+            self.scale = ow / w;
+        }
+        self.packTables();
+    }
+
+    // The taps `pack` reads for every output pixel, at the current sizes.
+    fn packTables(mut self) : void {
+        let w : i32 = self.w;
+        let h : i32 = self.h;
+        let ow : i32 = self.ow;
+        let oh : i32 = self.oh;
+        self.pxa = new i32[ow as i64];
+        self.pxb = new i32[ow as i64];
+        self.ptx = new f32[ow as i64];
+        for (ox of 0..ow) {
+            let u : f32 = ((ox as f32) + (0.5 as f32)) / (ow as f32);
+            let fx : f32 = u * (w as f32) - (0.5 as f32);
+            let x0 : i32 = lnFloor(fx);
+            self.ptx[ox as i64] = fx - (x0 as f32);
+            self.pxa[ox as i64] = pkClamp(x0, w);
+            self.pxb[ox as i64] = pkClamp(x0 + 1, w);
+        }
+        self.pya = new i32[oh as i64];
+        self.pyb = new i32[oh as i64];
+        self.pty = new f32[oh as i64];
+        for (oy of 0..oh) {
+            let v : f32 = ((oy as f32) + (0.5 as f32)) / (oh as f32);
+            let fy : f32 = v * (h as f32) - (0.5 as f32);
+            let y0 : i32 = lnFloor(fy);
+            self.pty[oy as i64] = fy - (y0 as f32);
+            self.pya[oy as i64] = pkClamp(y0, h);
+            self.pyb[oy as i64] = pkClamp(y0 + 1, h);
+        }
+    }
+
+    // Bloom levels for a `bw` by `bh` source, grown (never shrunk) to the largest asked so far.
+    fn levelsFor(mut self, bw : i32, bh : i32) : void {
+        if (((bw / 2) as i64) * (bh / 2) * 3 > self.planes.lv1.length) {
+            self.planes = new PostPlanes(bw, bh);
+        }
+    }
+
+    // The display picture, when the coming frames pack (`packRows`), at the picture's size; grown, never shrunk.
+    fn displayIfPacked(mut self) : void {
+        let need : i64 = (self.w as i64) * self.h * 3;
+        if (self.packRows() > 0 && need > self.display.disp.length) {
+            self.display = new PostDisplay(need);
+        }
+    }
+
+    /** Bytes the display stage holds: the bloom levels, the display picture, the pack taps and the tables. The output words belong to the surface they are shown on, which is counted with it. */
+    pub fn bytes(self) : i64 {
+        let levels : i64 = self.planes.lv1.length + self.planes.lv2.length + self.planes.lv3.length
+            + self.planes.lv4.length
+            + self.planes.tmp.length;
+        let tables : i64 = self.tone.length + self.code.length + self.dither.length + self.grain.length
+            + self.word.length;
+        let taps : i64 = self.pxa.length * 8 + self.pxb.length * 8 + self.ptx.length * 4 + self.pya.length * 8
+            + self.pyb.length * 8
+            + self.pty.length * 4;
+        return (levels + self.display.disp.length + tables) * 4 + taps;
+    }
+
+    /** How many rows of work the pass `pass` has: the jobs a pool shares out. */
+    pub fn rowsOf(self, pass : LumenPass) : i32 {
+        return match pass {
+            LumenPass::Bright => self.bh / 2,
+            LumenPass::BlurAcross => self.bh / 2,
+            LumenPass::BlurDown => self.bh / 2,
+            LumenPass::Fold => self.bh / 2,
+            LumenPass::ShrinkCoarse => self.bh / 4,
+            LumenPass::BlurAcrossCoarse => self.bh / 4,
+            LumenPass::BlurDownCoarse => self.bh / 4,
+            LumenPass::FoldCoarse => self.bh / 4,
+            LumenPass::Meter => self.meterRows,
+            LumenPass::Compose => self.h,
+            LumenPass::Pack => self.packRows(),
+        };
+    }
+
+    // At the picture's own size `compose` writes the finished words itself, and there is nothing left to pack.
+    fn packRows(self) : i32 {
+        if (self.scale == 1 && !self.raw) {
+            return 0;
+        }
+        return self.oh;
+    }
+
+    /** Runs rows `begin` up to `end` of `pass` over the radiance picture `hdr`. */
+    pub fn rows(mut self, pass : LumenPass, hdr : f32[], begin : i32, end : i32) : void {
+        match pass {
+            LumenPass::Bright => self.bright(hdr, begin, end),
+            LumenPass::BlurAcross => pkBlurAcross(
+                self.planes.lv1,
+                mut self.planes.tmp,
+                self.bw / 2,
+                begin,
+                end
+            ),
+            LumenPass::BlurDown => pkBlurDown(
+                self.planes.tmp,
+                mut self.planes.lv1,
+                self.bw / 2,
+                self.bh / 2,
+                begin,
+                end
+            ),
+            LumenPass::Fold => pkFoldRows(
+                mut self.planes.lv1,
+                self.bw / 2,
+                POST_BLOOM_W1,
+                self.planes.lv2,
+                self.bw / 4,
+                self.bh / 4,
+                1.0,
+                begin,
+                end
+            ),
+            LumenPass::ShrinkCoarse => pkShrinkRows(
+                self.planes.lv1,
+                self.bw / 2,
+                self.bh / 2,
+                mut self.planes.lv2,
+                begin,
+                end
+            ),
+            LumenPass::BlurAcrossCoarse => pkBlurAcross(
+                self.planes.lv2,
+                mut self.planes.tmp,
+                self.bw / 4,
+                begin,
+                end
+            ),
+            LumenPass::BlurDownCoarse => pkBlurDown(
+                self.planes.tmp,
+                mut self.planes.lv2,
+                self.bw / 4,
+                self.bh / 4,
+                begin,
+                end
+            ),
+            LumenPass::FoldCoarse => pkFoldRows(
+                mut self.planes.lv2,
+                self.bw / 4,
+                POST_BLOOM_W2,
+                self.planes.lv3,
+                self.bw / 8,
+                self.bh / 8,
+                1.0,
+                begin,
+                end
+            ),
+            LumenPass::Meter => self.meterLogs(hdr, begin, end),
+            LumenPass::Compose => self.composeRows(hdr, begin, end),
+            LumenPass::Pack => self.pack(begin, end),
+        }
+    }
+
+    /**
+     * The coarser bloom levels: small enough for one thread. The pass `Fold` must follow, once: it folds them into
+     * the half-size level the picture reads, and without it the bloom is that level alone.
+     */
+    pub fn coarse(mut self) : void {
+        PostBloom::coarse(self.bw, self.bh, mut self.planes);
+    }
+
+    /**
+     * The part of `coarse` that stays on one thread when the quarter-size level goes through the pool: after the pass
+     * `ShrinkCoarse` it makes the eighth and sixteenth sizes, from the quarter-size level not yet blurred, as `coarse` does.
+     * The passes `BlurAcrossCoarse`, `BlurDownCoarse` and `FoldCoarse` then finish the quarter-size level, and `Fold` the
+     * half-size one. The same operations in the same order per element as `coarse`, so the picture is the same.
+     */
+    pub fn coarseDeep(mut self) : void {
+        PostBloom::coarseDeep(self.bw, self.bh, mut self.planes);
+    }
+
+    // Half-size copy of the light above white in the exposed picture: the bloom's source.
+    fn bright(mut self, hdr : f32[], begin : i32, end : i32) : void {
+        PostBloom::bright(hdr, self.bw, self.exposure, mut self.planes, begin, end);
+    }
+
+    // The composition of rows `begin` up to `end`: straight to words when the picture is shown at its own size.
+    fn composeRows(mut self, hdr : f32[], begin : i32, end : i32) : void {
+        if (self.scale == 1 && !self.raw) {
+            self.composeWords(hdr, begin, end);
+        } else {
+            self.compose(hdr, begin, end);
+        }
+    }
+
+    // `compose` and `pack` in one pass, for a picture shown at its own size: sharpen, expose, bloom, vignette, grade,
+    // tone, encode, dither, pack. The same picture as the general path, written for the loop that runs it for every
+    // pixel of every frame:
+    //   - every field it reads is bound to a local before the loop (a store through `out` could change any of them for
+    //     all the compiler knows, so it would load them again for each pixel);
+    //   - the bloom is one level at exactly half the size, so a pixel's bilinear read has fixed weights (3/4 and 1/4
+    //     each way) and walks along the row: one new column of the level for every two pixels, no floor, no clamp;
+    //   - the sRGB code comes from a table over the linear value itself, as an integer with eight more bits, so the
+    //     dither is an integer add and the three channels are packed with shifts: no square root, no conversion back.
+    fn composeWords(mut self, hdr : f32[], begin : i32, end : i32) : void {
+        let w : i32 = self.w;
+        let h : i32 = self.h;
+        let hw : i32 = self.bw / 2;
+        let hh : i32 = self.bh / 2;
+        // A bloom of exactly half the picture is walked with fixed weights; one from a smaller picture is read
+        // bilinearly at each pixel.
+        let half : bool = self.bw == w && self.bh == h;
+        let bx : f32 = (hw as f32) / (w as f32);
+        let byScale : f32 = (hh as f32) / (h as f32);
+        let lv1 : f32[] = self.planes.lv1;
+        let tone : f32[] = self.tone;
+        let word : i32[] = self.word;
+        let grain : i32[] = self.grain;
+        var out : i32[] = self.out;
+        let exposure : f32 = self.exposure;
+        let bloom : bool = self.strength > 0.0;
+        let kb : f32 = self.strength * POST_BLOOM_GAIN;
+        let kNear : f32 = kb * (0.75 as f32);
+        let kFar : f32 = kb * (0.25 as f32);
+        let inv_w : f32 = (1.0 as f32) / (w as f32);
+        let inv_h : f32 = (1.0 as f32) / (h as f32);
+        let mask : i32 = POST_DITHER_SIDE - 1;
+        let row : i64 = (w * 3) as i64;
+        let toneScale : f32 = (POST_TABLE as f32) / POST_TONE_MAX;
+        for (y of begin..end) {
+            let dy : f32 = ((y as f32) + (0.5 as f32)) * inv_h - (0.5 as f32);
+            let dy2 : f32 = dy * dy;
+            let inner : bool = y > 0 && y < h - 1;
+            let ditherRow : i32 = (y & mask) * POST_DITHER_SIDE;
+
+            // The two rows of the bloom level this row lies between: its own with 3/4, the next one out with 1/4.
+            let by : i32 = y >> 1;
+            var rowA : i64 = ((pkClamp(by, hh) * hw) * 3) as i64;
+            var rowB : i64 = ((pkClamp(by + ((y & 1) * 2 - 1), hh) * hw) * 3) as i64;
+            var ty : f32 = 0.0;
+            if (!half) {
+                let fy : f32 = max(((y as f32) + (0.5 as f32)) * byScale - (0.5 as f32), 0.0);
+                let y0 : i32 = fy as i32;
+                ty = fy - y0 as f32;
+                rowA = ((pkClamp(y0, hh) * hw) * 3) as i64;
+                rowB = ((pkClamp(y0 + 1, hh) * hw) * 3) as i64;
+            }
+
+            // The level's columns before, at and after the pixel, each already blended down its two rows.
+            var pr : f32 = 0.0;
+            var pg : f32 = 0.0;
+            var pb : f32 = 0.0;
+            var cr : f32 = 0.0;
+            var cg : f32 = 0.0;
+            var cb : f32 = 0.0;
+            var nr : f32 = 0.0;
+            var ng : f32 = 0.0;
+            var nb : f32 = 0.0;
+            if (bloom && half) {
+                nr = lv1[rowA] * kNear + lv1[rowB] * kFar;
+                ng = lv1[rowA + 1] * kNear + lv1[rowB + 1] * kFar;
+                nb = lv1[rowA + 2] * kNear + lv1[rowB + 2] * kFar;
+                cr = nr;
+                cg = ng;
+                cb = nb;
+            }
+            var at : i64 = ((y * w) * 3) as i64;
+            var o : i64 = (y * w) as i64;
+            for (x of 0..w) {
+                var r : f32 = hdr[at];
+                var g : f32 = hdr[at + 1];
+                var b : f32 = hdr[at + 2];
+                if (inner && x > 0 && x < w - 1) {
+                    r = pkSharp(r, hdr[at - 3], hdr[at + 3], hdr[at - row], hdr[at + row]);
+                    g = pkSharp(g, hdr[at - 2], hdr[at + 4], hdr[at - row + 1], hdr[at + row + 1]);
+                    b = pkSharp(b, hdr[at - 1], hdr[at + 5], hdr[at - row + 2], hdr[at + row + 2]);
+                }
+                r = r * exposure;
+                g = g * exposure;
+                b = b * exposure;
+                if (bloom && !half) {
+                    let fx : f32 = max(((x as f32) + (0.5 as f32)) * bx - (0.5 as f32), 0.0);
+                    let x0 : i32 = fx as i32;
+                    let tx : f32 = fx - x0 as f32;
+                    let ka : i64 = (pkClamp(x0, hw) * 3) as i64;
+                    let kc : i64 = (pkClamp(x0 + 1, hw) * 3) as i64;
+                    let w00 : f32 = ((1.0 as f32) - tx) * ((1.0 as f32) - ty) * kb;
+                    let w10 : f32 = tx * ((1.0 as f32) - ty) * kb;
+                    let w01 : f32 = ((1.0 as f32) - tx) * ty * kb;
+                    let w11 : f32 = tx * ty * kb;
+                    r = r + lv1[rowA + ka] * w00 + lv1[rowA + kc] * w10 + lv1[rowB + ka] * w01
+                        + lv1[rowB + kc] * w11;
+                    g = g + lv1[rowA + ka + 1] * w00 + lv1[rowA + kc + 1] * w10 + lv1[rowB + ka + 1] * w01
+                        + lv1[rowB + kc + 1] * w11;
+                    b = b + lv1[rowA + ka + 2] * w00 + lv1[rowA + kc + 2] * w10 + lv1[rowB + ka + 2] * w01
+                        + lv1[rowB + kc + 2] * w11;
+                } else if (bloom) {
+                    if ((x & 1) == 0) {
+                        // A new pair of pixels: the columns move on by one.
+                        pr = cr;
+                        pg = cg;
+                        pb = cb;
+                        cr = nr;
+                        cg = ng;
+                        cb = nb;
+                        let k : i64 = (pkClamp((x >> 1) + 1, hw) * 3) as i64;
+                        nr = lv1[rowA + k] * kNear + lv1[rowB + k] * kFar;
+                        ng = lv1[rowA + k + 1] * kNear + lv1[rowB + k + 1] * kFar;
+                        nb = lv1[rowA + k + 2] * kNear + lv1[rowB + k + 2] * kFar;
+                        r = r + cr * (0.75 as f32) + pr * (0.25 as f32);
+                        g = g + cg * (0.75 as f32) + pg * (0.25 as f32);
+                        b = b + cb * (0.75 as f32) + pb * (0.25 as f32);
+                    } else {
+                        r = r + cr * (0.75 as f32) + nr * (0.25 as f32);
+                        g = g + cg * (0.75 as f32) + ng * (0.25 as f32);
+                        b = b + cb * (0.75 as f32) + nb * (0.25 as f32);
+                    }
+                }
+
+                // The grade, as in `grade`.
+                let dx : f32 = ((x as f32) + (0.5 as f32)) * inv_w - (0.5 as f32);
+                let dim : f32 = (1.0 as f32) - POST_VIGNETTE * (dx * dx + dy2);
+                r = r * dim;
+                g = g * dim;
+                b = b * dim;
+                let grey : f32 = POST_LUMA_R * r + POST_LUMA_G * g + POST_LUMA_B * b;
+                let peak : f32 = max(max(r, max(g, b)), 0.0);
+                if (peak > POST_CLIP_KNEE) {
+                    // Only a highlight loses saturation, so only a highlight pays for the division.
+                    let fade : f32 = min((peak - POST_CLIP_KNEE) / (peak + POST_CLIP_RANGE), 1.0)
+                        * POST_CLIP_DESAT;
+                    r = r + (grey - r) * fade;
+                    g = g + (grey - g) * fade;
+                    b = b + (grey - b) * fade;
+                }
+                r = grey + (r - grey) * POST_GRADE;
+                g = grey + (g - grey) * POST_GRADE;
+                b = grey + (b - grey) * POST_GRADE;
+                let m : f32 = max(max(r, max(g, b)), 0.0);
+                var gain : f32 = 0.0;
+                if (m >= POST_TONE_MAX) {
+                    gain = lightToneCurve(m, LIGHT_TONE_KNEE) / m;
+                } else {
+                    let f : f32 = m * toneScale;
+                    let k : i32 = f as i32;
+                    let lo : f32 = tone[k as i64];
+                    gain = lo + (tone[(k + 1) as i64] - lo) * (f - k as f32);
+                }
+                let n : i32 = grain[(ditherRow + (x & mask)) as i64];
+                out[o] = (((word[pkWordIndex(r * gain) as i64] + n) >> 8) << 16)
+                    | (((word[pkWordIndex(g * gain) as i64] + n) >> 8) << 8)
+                    | ((word[pkWordIndex(b * gain) as i64] + n) >> 8);
+                at = at + 3;
+                o = o + 1;
+            }
+        }
+    }
+
+    // Picture, bloom, vignette and grade into display values (encoded, 0..1) at render size.
+    fn compose(mut self, hdr : f32[], begin : i32, end : i32) : void {
+        let hw : i32 = self.bw / 2;
+        let hh : i32 = self.bh / 2;
+        let bloom : bool = self.strength > 0.0;
+        let kb : f32 = self.strength * POST_BLOOM_GAIN;
+        let inv_w : f32 = (1.0 as f32) / (self.w as f32);
+        let inv_h : f32 = (1.0 as f32) / (self.h as f32);
+        for (y of begin..end) {
+            let v : f32 = ((y as f32) + (0.5 as f32)) * inv_h;
+            let dy : f32 = v - (0.5 as f32);
+            for (x of 0..self.w) {
+                let u : f32 = ((x as f32) + (0.5 as f32)) * inv_w;
+                let at : i64 = ((y * self.w + x) * 3) as i64;
+                let c : Vec3f = self.sharpened(hdr, x, y);
+                if (self.raw) {
+                    self.display.disp[at] = saturate(c.x);
+                    self.display.disp[at + 1] = saturate(c.y);
+                    self.display.disp[at + 2] = saturate(c.z);
+                    continue;
+                }
+
+                var e : Vec3f = c.scaled(self.exposure);
+                if (bloom) {
+                    e = e.plus(pkBilinear(self.planes.lv1, hw, hh, u, v).scaled(kb));
+                }
+                let dx : f32 = u - (0.5 as f32);
+                let shown : Vec3f = self.grade(e, dx * dx + dy * dy);
+                self.display.disp[at] = shown.x;
+                self.display.disp[at + 1] = shown.y;
+                self.display.disp[at + 2] = shown.z;
+            }
+        }
+    }
+
+    // Vignette, highlight roll-off, grade and tone curve of the exposed colour `e`, as encoded display values in
+    // 0..1; `edge2` is the squared distance of the pixel from the middle of the picture.
+    fn grade(self, e : Vec3f, edge2 : f32) : Vec3f {
+        let dimmed : Vec3f = e.scaled((1.0 as f32) - POST_VIGNETTE * edge2);
+        let grey : f32 = POST_LUMA_R * dimmed.x + POST_LUMA_G * dimmed.y + POST_LUMA_B * dimmed.z;
+        let peak : f32 = max(vec3MaxComponent(dimmed), 0.0);
+        // Highlights lose their saturation as they clip, like film: a lantern on grass goes
+        // yellow-white, not neon.
+        let clipped : f32 = saturate((peak - POST_CLIP_KNEE) / (peak + POST_CLIP_RANGE));
+        let rolled : Vec3f = dimmed.lerp(Vec3f { x: grey, y: grey, z: grey }, clipped * POST_CLIP_DESAT);
+        let graded : Vec3f = Vec3f { x: grey, y: grey, z: grey }.lerp(rolled, POST_GRADE);
+        let m : f32 = max(vec3MaxComponent(graded), 0.0);
+        let gain : f32 = self.toneGain(m);
+        return Vec3f {
+            x: self.encode(max(graded.x, 0.0) * gain),
+            y: self.encode(max(graded.y, 0.0) * gain),
+            z: self.encode(max(graded.z, 0.0) * gain),
+        };
+    }
+
+    // The picture at (x, y) with its detail brought back: the pixel plus a share of its difference from the mean
+    // of its four neighbours, kept inside the range of those neighbours so no edge grows a halo. A picture drawn
+    // at half the output size and scaled up, with history that resamples it, is softer than the same one drawn
+    // directly; this takes back about what that cost.
+    fn sharpened(self, hdr : f32[], x : i32, y : i32) : Vec3f {
+        let at : i64 = ((y * self.w + x) * 3) as i64;
+        let c : Vec3f = Vec3f { x: hdr[at], y: hdr[at + 1], z: hdr[at + 2] };
+        if (x == 0 || y == 0 || x == self.w - 1 || y == self.h - 1) {
+            return c;
+        }
+        let row : i64 = (self.w * 3) as i64;
+        let l : Vec3f = Vec3f { x: hdr[at - 3], y: hdr[at - 2], z: hdr[at - 1] };
+        let r : Vec3f = Vec3f { x: hdr[at + 3], y: hdr[at + 4], z: hdr[at + 5] };
+        let u : Vec3f = Vec3f { x: hdr[at - row], y: hdr[at - row + 1], z: hdr[at - row + 2] };
+        let d : Vec3f = Vec3f { x: hdr[at + row], y: hdr[at + row + 1], z: hdr[at + row + 2] };
+        let mean : Vec3f = l.plus(r).plus(u).plus(d).scaled((0.25 as f32));
+        let lo : Vec3f = l.minWith(r).minWith(u).minWith(d);
+        let hi : Vec3f = l.maxWith(r).maxWith(u).maxWith(d);
+        let sharp : Vec3f = c.plus(c.minus(mean).scaled(POST_SHARPEN));
+        return sharp.maxWith(lo.minWith(c)).minWith(hi.maxWith(c));
+    }
+
+    // T(m) / m by table.
+    fn toneGain(self, m : f32) : f32 {
+        if (m >= POST_TONE_MAX) {
+            return lightToneCurve(m, LIGHT_TONE_KNEE) / m;
+        }
+        let f : f32 = m * ((POST_TABLE as f32) / POST_TONE_MAX);
+        let i : i32 = f as i32;
+        let t : f32 = f - i as f32;
+        return self.tone[i as i64] + (self.tone[(i + 1) as i64] - self.tone[i as i64]) * t;
+    }
+
+    // The sRGB encoding of a linear value in 0..1, by table over its square root.
+    fn encode(self, x : f32) : f32 {
+        let s : f32 = saturate(x).sqrt() * (POST_TABLE as f32);
+        var i : i32 = s as i32;
+        if (i >= POST_TABLE) {
+            i = POST_TABLE - 1;
+        }
+        let t : f32 = s - i as f32;
+        return self.code[i as i64] + (self.code[(i + 1) as i64] - self.code[i as i64]) * t;
+    }
+
+    // Output rows: the display values bilinearly scaled to the output size, dithered under one code and packed.
+    fn pack(mut self, begin : i32, end : i32) : void {
+        let ow : i32 = self.ow;
+        let oh : i32 = self.oh;
+        let w : i32 = self.w;
+        let h : i32 = self.h;
+        let same : bool = self.scale == 1;
+        let disp : f32[] = self.display.disp;
+        let dither : f32[] = self.dither;
+        var out : i32[] = self.out;
+        let mask : i32 = POST_DITHER_SIDE - 1;
+        let pxa : i32[] = self.pxa;
+        let pxb : i32[] = self.pxb;
+        let ptx : f32[] = self.ptx;
+        let pya : i32[] = self.pya;
+        let pyb : i32[] = self.pyb;
+        let pty : f32[] = self.pty;
+        for (oy of begin..end) {
+            let ditherRow : i32 = (oy & mask) * POST_DITHER_SIDE;
+            let ya : i32 = pya[oy as i64];
+            let yb : i32 = pyb[oy as i64];
+            let ty : f32 = pty[oy as i64];
+            for (ox of 0..ow) {
+                let n : f32 = dither[(ditherRow + (ox & mask)) as i64];
+                var c : Vec3f = Vec3f::zero();
+                if (same) {
+                    let at : i64 = ((oy * w + ox) * 3) as i64;
+                    c = Vec3f { x: disp[at], y: disp[at + 1], z: disp[at + 2] };
+                } else {
+                    // The same positions and weights the bilinear read works out per pixel, from the tables.
+                    let tx : f32 = ptx[ox as i64];
+                    let xa : i32 = pxa[ox as i64];
+                    let xb : i32 = pxb[ox as i64];
+                    let top : Vec3f = pkRead(disp, w, xa, ya).lerp(pkRead(disp, w, xb, ya), tx);
+                    let bottom : Vec3f = pkRead(disp, w, xa, yb).lerp(pkRead(disp, w, xb, yb), tx);
+                    c = top.lerp(bottom, ty);
+                }
+                out[(oy * ow + ox) as i64] = pkPack(pkCode(c.x, n), pkCode(c.y, n), pkCode(c.z, n));
+            }
+        }
+    }
+}

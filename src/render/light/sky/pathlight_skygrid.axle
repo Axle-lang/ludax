@@ -1,0 +1,174 @@
+// pathlight_skygrid — a latitude-longitude grid of sky radiance: the one picture the sky is looked up in.
+//
+// Three interleaved f32 channels per cell, azimuth along x (it wraps) and elevation along y (it is clamped).
+// The sky bakes one grid per moment of the day and blurs it into coarser grids, so everything here is plain
+// array work that a job pool may run on different rows at the same time: a row is written by one job only.
+
+use calx::{Vec2f, Vec3f};
+
+use crate::core::math::scalar::{clamp, max};
+use crate::core::noise::value_noise::lnFloor;
+
+/** A grid of RGB radiance, `w` cells around and `h` cells from the nadir to the zenith. */
+pub class SkyGrid {
+    data : f32[];
+
+    /** Cells around the horizon. */
+    pub w : i32;
+
+    /** Cells from the nadir to the zenith. */
+    pub h : i32;
+
+    /** An empty (all zero) grid of `w` x `h` cells. */
+    constructor(w : i32, h : i32) {
+        self.data = new f32[(w as i64) * h * 3];
+        self.w = w;
+        self.h = h;
+    }
+
+    // The index of the red channel of cell (x, y).
+    fn channel(self, x : i32, y : i32) : i64 {
+        return ((y * self.w + x) * 3) as i64;
+    }
+
+    /** Stores the radiance `c` in the cell (`x`, `y`). */
+    pub fn put(mut self, x : i32, y : i32, c : Vec3f) : void {
+        let at : i64 = self.channel(x, y);
+        self.data[at] = c.x;
+        self.data[at + 1] = c.y;
+        self.data[at + 2] = c.z;
+    }
+
+    /** The radiance stored in the cell (`x`, `y`). */
+    pub fn texel(self, x : i32, y : i32) : Vec3f {
+        let at : i64 = self.channel(x, y);
+        return Vec3f { x: self.data[at], y: self.data[at + 1], z: self.data[at + 2] };
+    }
+
+    /**
+     * The radiance at `place` as (u, v) in 0..1: linear around the azimuth, which wraps, and Catmull-Rom along the
+     * elevation, which is clamped. A plain linear blend between the rows leaves a visible band every row (a slope
+     * break each 2.8 degrees, some 25 pixels on screen); the cubic is smooth through every row.
+     *
+     * This is read for every sky pixel, every haze and every reflection, so it is written out in scalars: the wrap is
+     * a comparison (an integer remainder costs more than the eight texels), the two azimuth weights are folded into
+     * the four row weights, and each channel is one sum of eight products.
+     */
+    pub fn look(self, place : Vec2f) : Vec3f {
+        let w : i32 = self.w;
+        let h : i32 = self.h;
+        let fx : f32 = place.x * (w as f32) - (0.5 as f32);
+        let fy : f32 = clamp(place.y * (h as f32) - (0.5 as f32), 0.0, (h - 1) as f32);
+        let x0 : i32 = lnFloor(fx);
+        let y0 : i32 = lnFloor(fy);
+        let tx : f32 = fx - x0 as f32;
+        let ty : f32 = fy - y0 as f32;
+
+        // `place.x` is in 0..1, so x0 is in -1..w - 1 and one step either way wraps it.
+        var xa : i32 = x0;
+        if (xa < 0) {
+            xa = xa + w;
+        } else if (xa >= w) {
+            xa = xa - w;
+        }
+        var xb : i32 = xa + 1;
+        if (xb >= w) {
+            xb = 0;
+        }
+
+        let t2 : f32 = ty * ty;
+        let t3 : f32 = t2 * ty;
+        let half : f32 = 0.5;
+        let w0 : f32 = half * (-t3 + (2.0 as f32) * t2 - ty);
+        let w1 : f32 = half * ((3.0 as f32) * t3 - (5.0 as f32) * t2 + (2.0 as f32));
+        let w2 : f32 = half * (-(3.0 as f32) * t3 + (4.0 as f32) * t2 + ty);
+        let w3 : f32 = half * (t3 - t2);
+        let sa : f32 = (1.0 as f32) - tx;
+
+        let row0 : i64 = (clampRow(y0 - 1, h) * w) as i64;
+        let row1 : i64 = (y0 * w) as i64;
+        let row2 : i64 = (clampRow(y0 + 1, h) * w) as i64;
+        let row3 : i64 = (clampRow(y0 + 2, h) * w) as i64;
+        let a : i64 = xa as i64;
+        let b : i64 = xb as i64;
+        let a0 : i64 = (row0 + a) * 3;
+        let b0 : i64 = (row0 + b) * 3;
+        let a1 : i64 = (row1 + a) * 3;
+        let b1 : i64 = (row1 + b) * 3;
+        let a2 : i64 = (row2 + a) * 3;
+        let b2 : i64 = (row2 + b) * 3;
+        let a3 : i64 = (row3 + a) * 3;
+        let b3 : i64 = (row3 + b) * 3;
+        let d : f32[] = self.data;
+        let ka0 : f32 = w0 * sa;
+        let kb0 : f32 = w0 * tx;
+        let ka1 : f32 = w1 * sa;
+        let kb1 : f32 = w1 * tx;
+        let ka2 : f32 = w2 * sa;
+        let kb2 : f32 = w2 * tx;
+        let ka3 : f32 = w3 * sa;
+        let kb3 : f32 = w3 * tx;
+        let r : f32 = d[a0] * ka0 + d[b0] * kb0 + d[a1] * ka1 + d[b1] * kb1 + d[a2] * ka2 + d[b2] * kb2
+            + d[a3] * ka3
+            + d[b3] * kb3;
+        let g : f32 = d[a0 + 1] * ka0 + d[b0 + 1] * kb0 + d[a1 + 1] * ka1 + d[b1 + 1] * kb1 + d[a2 + 1] * ka2
+            + d[b2 + 1] * kb2
+            + d[a3 + 1] * ka3
+            + d[b3 + 1] * kb3;
+        let bl : f32 = d[a0 + 2] * ka0 + d[b0 + 2] * kb0 + d[a1 + 2] * ka1 + d[b1 + 2] * kb1 + d[a2 + 2] * ka2
+            + d[b2 + 2] * kb2
+            + d[a3 + 2] * ka3
+            + d[b3 + 2] * kb3;
+        return Vec3f { x: max(r, 0.0), y: max(g, 0.0), z: max(bl, 0.0) };
+    }
+
+    /** Overwrites this grid's cells with `other`'s; both must have the same size. */
+    pub fn copyFrom(mut self, other : SkyGrid) : void {
+        let n : i64 = (self.w as i64) * self.h * 3;
+        for (i of 0..n) {
+            self.data[i] = other.data[i];
+        }
+    }
+
+    /** Overwrites this grid's cells with the blend of `a` (at `t` 0) and `b` (at `t` 1); all three the same size. */
+    pub fn mixInto(mut self, a : SkyGrid, b : SkyGrid, t : f32) : void {
+        let n : i64 = (self.w as i64) * self.h * 3;
+        for (i of 0..n) {
+            self.data[i] = a.data[i] + (b.data[i] - a.data[i]) * t;
+        }
+    }
+
+    /** Fills `coarse` with the mean of each block of this grid's cells; `coarse` must divide this grid evenly. */
+    pub fn downsampleInto(self, mut coarse : SkyGrid) : void {
+        let blockW : i32 = self.w / coarse.w;
+        let blockH : i32 = self.h / coarse.h;
+        let share : f32 = (1.0 as f32) / ((blockW * blockH) as f32);
+        for (j of 0..coarse.h) {
+            for (i of 0..coarse.w) {
+                var r : f32 = 0.0;
+                var g : f32 = 0.0;
+                var b : f32 = 0.0;
+                for (v of 0..blockH) {
+                    for (u of 0..blockW) {
+                        let c : Vec3f = self.texel(i * blockW + u, j * blockH + v);
+                        r = r + c.x;
+                        g = g + c.y;
+                        b = b + c.z;
+                    }
+                }
+                coarse.put(i, j, Vec3f { x: r * share, y: g * share, z: b * share });
+            }
+        }
+    }
+}
+
+// A row index held to the grid.
+fn clampRow(y : i32, h : i32) : i32 {
+    if (y < 0) {
+        return 0;
+    }
+    if (y >= h) {
+        return h - 1;
+    }
+    return y;
+}

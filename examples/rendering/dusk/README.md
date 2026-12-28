@@ -1,6 +1,6 @@
 # dusk
 
-A harbour at sunset, ray traced on the CPU: the showcase of `ludax`'s layered light (`src/render/lux`). A city of
+A harbour at sunset, ray traced on the CPU: the showcase of `ludax`'s layered light (`src/render/{layers,environment,surface,image}`). A city of
 towers with mirror and glass curtain walls on the west shore, a suspension bridge across the bay, a pier with warm
 lanterns on the east shore, palms along both quays. The sun goes down in the west-south-west, so from the pier the
 skyline stands in silhouette against the glow and the water between mirrors it.

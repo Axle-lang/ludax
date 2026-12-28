@@ -1,0 +1,188 @@
+// voxworld_custom — a cell world with a program's own blocks and own generator, at its own height.
+//
+// The stock terrain is one way to fill a world, not the only one. Here the blocks are ids the library has never heard of,
+// the generator is a class of this file and the world is three chunks high; streaming, editing, pointing, meshing,
+// saving and light must all follow without a stock block anywhere.
+
+use calx::{Ray3d, Vec3d};
+use ludax::{
+    BlockLight, BlockLightTable, CELL_EMPTY, CellKinds, Checks, ChunkBatch, RangeKernel, VoxChunk,
+    VoxChunkAt, VoxChunkLoader, VoxHit, VoxInteract, VoxLightBridge, VoxMesh, VoxMesher,
+    VoxStreamBudget, VoxStreamer, VoxWorld, VoxWorldFiles, VW_CELLS
+};
+
+/** The blocks of this world: a brick floor, glass above it, a lantern to place. */
+const CUSTOM_BRICK : i32 = 40;
+const CUSTOM_GLASS : i32 = 41;
+const CUSTOM_LANTERN : i32 = 42;
+const CUSTOM_IDS : i32 = 43;
+
+/** The world's height: chunks, then blocks. */
+const CUSTOM_CHUNKS_HIGH : i32 = 3;
+const CUSTOM_BLOCKS_HIGH : i32 = 48;
+
+/** Cells in one layer of a chunk. */
+const CUSTOM_LAYER : i32 = 256;
+
+/** The streamer's radius, and the chunk columns within it: the centre, its four neighbours. */
+const CUSTOM_RADIUS : i32 = 1;
+const CUSTOM_COLUMNS : i32 = 5;
+
+// A floor of brick at y = 0 with a pane of glass on it.
+class CustomFloor : RangeKernel {
+    batch : Shared<ChunkBatch>;
+
+    constructor(own batch : Shared<ChunkBatch>) {
+        self.batch = batch;
+    }
+
+    pub fn runRange(mut self, begin : i32, end : i32) : void {
+        for (i of begin..end) {
+            let at : VoxChunkAt = self.batch.at(i);
+            let cells : i32[] = new i32[VW_CELLS as i64];
+            for (c of 0..VW_CELLS) {
+                cells[c as i64] = CELL_EMPTY;
+            }
+            if (at.cy == 0) {
+                for (c of 0..CUSTOM_LAYER) {
+                    cells[c as i64] = CUSTOM_BRICK;
+                    cells[(CUSTOM_LAYER + c) as i64] = CUSTOM_GLASS;
+                }
+            }
+            self.batch.out[i as i64].fromCells(cells);
+        }
+    }
+}
+
+/** Checks a world that shares nothing with the stock one. */
+pub class VoxWorldCustomSuite {
+    static fn world(workers : i32) : VoxWorld {
+        let batch : Shared<ChunkBatch> = share new ChunkBatch();
+        let floor : Shared<CustomFloor> = share new CustomFloor(batch);
+        return new VoxWorld(new VoxChunkLoader(batch, floor, workers), CUSTOM_CHUNKS_HIGH);
+    }
+
+    static fn kinds() : CellKinds {
+        let kinds : CellKinds = new CellKinds(CUSTOM_IDS);
+        kinds.seenThrough(CUSTOM_GLASS);
+        kinds.pointedThrough(CUSTOM_GLASS);
+        return kinds;
+    }
+
+    static fn light() : BlockLightTable {
+        let t : BlockLightTable = new BlockLightTable(CUSTOM_IDS);
+        t.define(CUSTOM_BRICK, BlockLight::solid(150, 70, 60));
+        t.define(CUSTOM_GLASS, BlockLight::tinted(0, 0, 0));
+        t.define(CUSTOM_LANTERN, BlockLight::lamp(255, 220, 150));
+        return t;
+    }
+
+    static fn kindTable(mut c : Checks) : void {
+        let k : CellKinds = VoxWorldCustomSuite::kinds();
+        c.that(
+            "custom: empty space is clear and a pointer passes it",
+            !k.isSolid(CELL_EMPTY) && !k.stopsPointer(CELL_EMPTY)
+        );
+        c.that(
+            "custom: an id nobody declared is solid",
+            k.isSolid(CUSTOM_BRICK) && k.isSolid(CUSTOM_IDS) && k.isSolid(-1)
+        );
+        c.that(
+            "custom: brick shows through glass, not through brick",
+            k.faceShows(CUSTOM_BRICK, CUSTOM_GLASS) && !k.faceShows(CUSTOM_BRICK, CUSTOM_BRICK)
+        );
+        c.that("custom: glass has no wall against glass", !k.faceShows(CUSTOM_GLASS, CUSTOM_GLASS));
+    }
+
+    /** Runs the checks. */
+    pub static fn run(mut c : Checks) : void {
+        VoxWorldCustomSuite::kindTable(mut c);
+
+        // Streaming fills every column to the world's own height, and no further.
+        let w : VoxWorld = VoxWorldCustomSuite::world(2);
+        let s : VoxStreamer = new VoxStreamer(CUSTOM_RADIUS, 0);
+        s.update(mut w, 8.0, 8.0, VoxStreamBudget::unlimited(true));
+        c.sameInt(
+            "custom: columns times the world's height are loaded",
+            w.store.count() as i64,
+            (CUSTOM_COLUMNS * CUSTOM_CHUNKS_HIGH) as i64
+        );
+        c.sameInt(
+            "custom: the height in blocks",
+            w.blocksHigh() as i64,
+            (CUSTOM_BLOCKS_HIGH) as i64
+        );
+        c.that(
+            "custom: nothing above the top",
+            !w.loadChunk(0, CUSTOM_CHUNKS_HIGH, 0)
+                && !w.setBlock(0, CUSTOM_BLOCKS_HIGH, 0, CUSTOM_BRICK)
+        );
+        c.that(
+            "custom: the generator's blocks",
+            w.blockAt(3, 0, 3) == CUSTOM_BRICK && w.blockAt(3, 1, 3) == CUSTOM_GLASS
+        );
+
+        // The pointer goes through the glass to the brick, and a lantern takes the glass's place.
+        let touch : VoxInteract = new VoxInteract(share VoxWorldCustomSuite::kinds());
+        let down : Ray3d = Ray3d::make(Vec3d { x: 8.5, y: 20.5, z: 8.5 }, Vec3d {
+            x: 0.0,
+            y: -1.0,
+            z: 0.0,
+        });
+        let hit : VoxHit = touch.cast(w, down, 40.0);
+        c.that(
+            "custom: the ray stops at the brick",
+            hit.hit && hit.y == 0 && hit.block == CUSTOM_BRICK
+        );
+        c.that(
+            "custom: a lantern replaces the glass",
+            touch.placeBlock(mut w, hit, CUSTOM_LANTERN) && w.blockAt(8, 1, 8) == CUSTOM_LANTERN
+        );
+
+        // Meshing and light use this world's tables.
+        let mesher : VoxMesher = new VoxMesher(share VoxWorldCustomSuite::kinds());
+        let mesh : VoxMesh = new VoxMesh();
+        mesher.build(w.store, 0, 0, 0, mut mesh, true);
+        c.sameInt(
+            "custom: exposed faces equal the brute-force count",
+            mesh.exposedFaces() as i64,
+            VoxMesher::bruteExposed(VoxWorldCustomSuite::kinds(), w.store, 0, 0, 0) as i64
+        );
+        let bridge : VoxLightBridge = new VoxLightBridge(
+            share VoxWorldCustomSuite::light(),
+            1,
+            24,
+            1
+        );
+        bridge.rebuild(w, 0, 0);
+        c.that(
+            "custom: the lantern lights the cell above it",
+            bridge.sample(8, 2, 8).blockLight.x > 0.0
+        );
+        c.that(
+            "custom: the light window is as high as the world",
+            bridge.covers(0, CUSTOM_BLOCKS_HIGH - 1, 0) && !bridge.covers(0, CUSTOM_BLOCKS_HIGH, 0)
+        );
+        bridge.close();
+
+        // The edit survives a save into a second world.
+        let copy : VoxWorld = VoxWorldCustomSuite::world(1);
+        c.that(
+            "custom: the save loads",
+            VoxWorldFiles::fromBytes(mut copy, VoxWorldFiles::toBytes(mut w))
+        );
+        c.that(
+            "custom: the lantern came back",
+            copy.loadChunk(0, 0, 0) && copy.blockAt(8, 1, 8) == CUSTOM_LANTERN
+        );
+
+        // A closed world makes no chunk, and says so.
+        copy.close();
+        c.that("custom: a closed world loads nothing new", !copy.loadChunk(5, 0, 5));
+        c.that(
+            "custom: a closed world still reads its edits",
+            copy.unloadChunk(0, 0, 0) && copy.loadChunk(0, 0, 0)
+        );
+        w.close();
+    }
+}
