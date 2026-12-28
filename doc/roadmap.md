@@ -24,7 +24,8 @@ the limits of each part are written next to it, and in the part's own README or 
    a path-tracing reference for shortcuts is not written.
 5. **GPU**: Vulkan backend on smalt, lighting v2, shadow maps. [not started: blocked on offscreen render targets in
    smalt, which are an upstream change. The command stream and the render graph are the interface it will implement.]
-6. **Simulation** (layer 4): [done, with limits]
+6. **Simulation** (layer 4): [done, with limits]. `sim/kinetic` and `sim/fluid` are to move to a repository of their own: both import only
+   `core` and calx, and nothing in the engine may come to import them.
    - `kinetic` physics: sphere, box, capsule, plane; contact manifolds; sequential-impulse solver; ball-socket,
      distance and hinge joints; sleeping; ray and overlap queries; a state hash. Limits: no triangle meshes or
      continuous collision;

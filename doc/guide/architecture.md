@@ -22,6 +22,8 @@ when), `render/environment` (water, media), `render/surface` (textures, looks) a
 
 ## Where a brick goes
 
+- `sim/kinetic` and `sim/fluid` are to leave for a repository of their own. They import `core` and calx only, and no other folder of `src`
+  imports them: keep it so.
 - A file goes to the lowest layer its imports allow, in the folder named for what it *does*, not for its first user.
 - There is no folder for a kind of game. A world of blocks is made of general bricks: cells and chunks in `world/cells`, their
   light in `render/light`, their triangles in `render/scene/cells`, their look in `render/surface/material`.
